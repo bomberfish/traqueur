@@ -14,7 +14,7 @@ use crate::audio::RenderSettings;
 use crate::mpt::Interpolation;
 
 /// Family name of the bundled font.
-pub const BUNDLED_FONT: &str = "Berkeley Mono Retina Condensed";
+pub const BUNDLED_FONT: &str = "Berkeley Mono";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -79,6 +79,9 @@ pub struct UiConfig {
     pub channel_colours: bool,
     /// Row numbers in hexadecimal.
     pub hex_rows: bool,
+    /// How much of each pattern cell to show: `auto` (as much as fits),
+    /// `full`, `medium`, `compact` or `note`.
+    pub columns: String,
     /// Show frames/s in the status bar.
     pub fps_meter: bool,
 }
@@ -103,6 +106,7 @@ impl Default for UiConfig {
             smooth_scroll: true,
             channel_colours: false,
             hex_rows: false,
+            columns: "auto".into(),
             fps_meter: false,
         }
     }

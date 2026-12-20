@@ -73,6 +73,8 @@ pub struct TrackInfo {
     pub samples: Vec<String>,
     pub channel_names: Vec<String>,
     pub subsongs: Vec<String>,
+    /// Length of each subsong in seconds.
+    pub subsong_durations: Vec<f64>,
     /// Which channels have an oscilloscope voice.
     pub voiced: Vec<bool>,
     /// Why per-channel scopes are unavailable, if they are.
@@ -278,6 +280,20 @@ pub fn load(path: &Path, generation: u64, scopes: bool) -> Result<Loaded, String
         }
     }
 
+    // Measure each subsong on a throwaway instance so the selection of the
+    // modules that play and answer queries is left alone.
+    let mut subsong_durations = Vec::new();
+    if main.num_subsongs() > 1 {
+        if let Ok(mut scratch) =
+            Module::load(&data, &[("load.skip_samples", "1"), ("load.skip_plugins", "1")])
+        {
+            for subsong in 0..main.num_subsongs() {
+                scratch.select_subsong(subsong);
+                subsong_durations.push(scratch.duration());
+            }
+        }
+    }
+
     let info = TrackInfo {
         generation,
         path: path.to_path_buf(),
@@ -300,6 +316,7 @@ pub fn load(path: &Path, generation: u64, scopes: bool) -> Result<Loaded, String
         samples: names(main.num_samples(), |index| main.sample_name(index)),
         channel_names: names(channels as i32, |index| main.channel_name(index)),
         subsongs: names(main.num_subsongs(), |index| main.subsong_name(index)),
+        subsong_durations,
         voiced,
         scope_note,
         data,

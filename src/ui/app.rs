@@ -1,0 +1,1626 @@
+//! The main view: state, playback control, actions, key bindings, render().
+//!
+//! The regions of the window are split out into `app/*.rs` as further
+//! `impl Traqueur` blocks.
+
+mod chrome;
+mod detail;
+mod pattern;
+mod playlist;
+mod scopes;
+mod settings;
+mod welcome;
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures::StreamExt;
+use gpui::{
+    App, Bounds, ClipboardItem, Context, Div, DragMoveEvent, ExternalPaths, FocusHandle, Focusable,
+    Hsla, KeyBinding, MouseButton, PathPromptOptions, Pixels, ScrollStrategy, SharedString,
+    UniformListScrollHandle, Window, actions, div, prelude::*, px,
+};
+
+use crate::audio::{Command, Engine, Event, Shared, Snapshot};
+use crate::config::{ConfigFile, Repeat, Session};
+use crate::dsp::Spectrum;
+use crate::theme::{Theme, resolve_palette, theme_names};
+use crate::track::{self, Probe, TrackInfo};
+use crate::ui::glyphs::Mono;
+use crate::ui::tip::mod_key;
+
+actions!(
+    traqueur,
+    [
+        PlayPause,
+        Stop,
+        NextTrack,
+        PrevTrack,
+        SeekForward,
+        SeekBackward,
+        NextOrder,
+        PrevOrder,
+        VolumeUp,
+        VolumeDown,
+        CycleRepeat,
+        ToggleShuffle,
+        OpenFiles,
+        OpenFolder,
+        ClearPlaylist,
+        ToggleSidebar,
+        ToggleDetail,
+        ToggleScopes,
+        ToggleSettings,
+        ToggleHelp,
+        NextTheme,
+        PrevTheme,
+        FontBigger,
+        FontSmaller,
+        TempoUp,
+        TempoDown,
+        PitchUp,
+        PitchDown,
+        ResetTempoPitch,
+        UnmuteAll,
+        ExportWav,
+        RevealFile,
+        OpenConfig,
+        Dismiss,
+        Minimize,
+        Zoom,
+        ToggleFullscreen,
+        Quit,
+        MuteChannel1,
+        MuteChannel2,
+        MuteChannel3,
+        MuteChannel4,
+        MuteChannel5,
+        MuteChannel6,
+        MuteChannel7,
+        MuteChannel8,
+        MuteChannel9,
+        MuteChannel10,
+    ]
+);
+
+pub const ROOT_CONTEXT: &str = "Traqueur";
+
+pub(crate) const TITLEBAR_HEIGHT: f32 = 26.;
+pub(crate) const TRAFFIC_LIGHTS_WIDTH: f32 = 70.;
+
+pub fn bind_keys(cx: &mut App) {
+    let root = Some(ROOT_CONTEXT);
+    cx.bind_keys([
+        KeyBinding::new("space", PlayPause, root),
+        KeyBinding::new(".", Stop, root),
+        KeyBinding::new("n", NextTrack, root),
+        KeyBinding::new("p", PrevTrack, root),
+        KeyBinding::new(mod_key!("-right"), NextTrack, root),
+        KeyBinding::new(mod_key!("-left"), PrevTrack, root),
+        KeyBinding::new("right", SeekForward, root),
+        KeyBinding::new("left", SeekBackward, root),
+        KeyBinding::new("shift-right", NextOrder, root),
+        KeyBinding::new("shift-left", PrevOrder, root),
+        KeyBinding::new("up", VolumeUp, root),
+        KeyBinding::new("down", VolumeDown, root),
+        KeyBinding::new("r", CycleRepeat, root),
+        KeyBinding::new("s", ToggleShuffle, root),
+        KeyBinding::new(mod_key!("-o"), OpenFiles, root),
+        KeyBinding::new(mod_key!("-shift-o"), OpenFolder, root),
+        KeyBinding::new(mod_key!("-backspace"), ClearPlaylist, root),
+        KeyBinding::new(mod_key!("-b"), ToggleSidebar, root),
+        KeyBinding::new(mod_key!("-i"), ToggleDetail, root),
+        KeyBinding::new("v", ToggleScopes, root),
+        KeyBinding::new(mod_key!("-,"), ToggleSettings, root),
+        KeyBinding::new("?", ToggleHelp, root),
+        KeyBinding::new(mod_key!("-t"), NextTheme, root),
+        KeyBinding::new(mod_key!("-shift-t"), PrevTheme, root),
+        KeyBinding::new(mod_key!("-="), FontBigger, root),
+        KeyBinding::new(mod_key!("--"), FontSmaller, root),
+        KeyBinding::new("]", TempoUp, root),
+        KeyBinding::new("[", TempoDown, root),
+        KeyBinding::new("=", PitchUp, root),
+        KeyBinding::new("-", PitchDown, root),
+        KeyBinding::new("backspace", ResetTempoPitch, root),
+        KeyBinding::new("u", UnmuteAll, root),
+        KeyBinding::new(mod_key!("-e"), ExportWav, root),
+        KeyBinding::new(mod_key!("-shift-r"), RevealFile, root),
+        KeyBinding::new("escape", Dismiss, root),
+        KeyBinding::new(mod_key!("-q"), Quit, None),
+        KeyBinding::new(mod_key!("-w"), Quit, root),
+        KeyBinding::new("1", MuteChannel1, root),
+        KeyBinding::new("2", MuteChannel2, root),
+        KeyBinding::new("3", MuteChannel3, root),
+        KeyBinding::new("4", MuteChannel4, root),
+        KeyBinding::new("5", MuteChannel5, root),
+        KeyBinding::new("6", MuteChannel6, root),
+        KeyBinding::new("7", MuteChannel7, root),
+        KeyBinding::new("8", MuteChannel8, root),
+        KeyBinding::new("9", MuteChannel9, root),
+        KeyBinding::new("0", MuteChannel10, root),
+    ]);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pane {
+    Sidebar,
+    Detail,
+    Scopes,
+}
+
+/// Drag payload for the dividers between panes.
+#[derive(Clone)]
+struct ResizeDrag(Pane);
+
+/// Drags show nothing under the cursor; the divider itself moves.
+struct DragGhost;
+
+impl Render for DragGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DetailTab {
+    Info,
+    Samples,
+    Instruments,
+    Message,
+}
+
+/// How much of each pattern cell is shown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Columns {
+    /// Note, instrument, volume and effect.
+    Full,
+    /// Note, instrument and effect.
+    Medium,
+    /// Note and instrument.
+    Compact,
+    /// Note only.
+    Note,
+}
+
+pub(crate) struct Entry {
+    pub path: PathBuf,
+    pub name: SharedString,
+    pub probe: Option<Probe>,
+    pub failed: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoticeLevel {
+    Info,
+    Error,
+}
+
+pub(crate) struct Notice {
+    pub text: SharedString,
+    pub level: NoticeLevel,
+}
+
+/// What the mouse is dragging, for sliders drawn on canvases.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Drag {
+    Seek,
+    Volume,
+}
+
+/// Per-frame visual state shared with the paint closures.
+pub(crate) struct Visuals {
+    pub spectrum: Spectrum,
+    /// Peak follower per channel, for scope auto-gain.
+    pub scope_peak: Vec<f32>,
+    /// Smoothed VU per channel, 0.0..=1.0.
+    pub vu: Vec<f32>,
+    /// Master peak meters with hold, left and right.
+    pub master: [f32; 2],
+    pub master_hold: [f32; 2],
+    /// Peak followers for the master scope and vectorscope auto-gain.
+    pub master_peak: f32,
+    pub vector_peak: f32,
+    /// Activity flash per instrument or sample row, 1.0 fading to 0.0.
+    pub flash: Vec<f32>,
+    /// Horizontal scroll of the pattern view in pixels.
+    pub pattern_scroll: f32,
+    /// Horizontal scroll of the order strip in cells, eased.
+    pub order_scroll: f32,
+    pub last_frame: Instant,
+    /// Seconds since the previous frame.
+    pub dt: f32,
+    pub scratch: Vec<f32>,
+    pub samples: Vec<f32>,
+    pub samples_right: Vec<f32>,
+    /// Where the seek bar and volume slider were last painted.
+    pub seek_bounds: Bounds<Pixels>,
+    pub volume_bounds: Bounds<Pixels>,
+}
+
+pub struct Traqueur {
+    focus: FocusHandle,
+    cfg: ConfigFile,
+    cfg_dirty: bool,
+    engine: Engine,
+    shared: Arc<Shared>,
+    mono: Option<Rc<Mono>>,
+    measured_font: Option<(SharedString, Pixels)>,
+    applied_square: Option<bool>,
+    started: Instant,
+
+    playlist: Vec<Entry>,
+    current: Option<usize>,
+    /// Indices played so far, for "previous" while shuffling.
+    history: Vec<usize>,
+    playlist_scroll: UniformListScrollHandle,
+    random: u64,
+
+    track: Option<Arc<TrackInfo>>,
+    overview: Option<Arc<Vec<[f32; 2]>>>,
+    /// Generation of the newest load request.
+    generation: u64,
+    loading: bool,
+    failures: usize,
+    mutes: Vec<bool>,
+    /// Selected subsong, -1 for all.
+    subsong: i32,
+    tempo: f64,
+    pitch_semitones: i32,
+
+    snap: Snapshot,
+    /// Output frame at which the current row started, and the length of
+    /// the row before it, for gliding between rows.
+    row_start: u64,
+    row_frames: u64,
+    /// The next row's start frame, once the engine has rendered that far.
+    next_row: Option<(u64, i32, i32)>,
+    /// Keep animating until this time even if nothing is playing.
+    wake_until: Instant,
+
+    visuals: Rc<RefCell<Visuals>>,
+    tab: DetailTab,
+    show_settings: bool,
+    show_help: bool,
+    notice: Option<Notice>,
+    drag: Option<Drag>,
+    /// Position shown while dragging the seek bar, in seconds.
+    seek_preview: Option<f64>,
+    bar_drag: bool,
+    device: SharedString,
+    exporting: Option<Arc<std::sync::atomic::AtomicU32>>,
+    frames: FrameMeter,
+    debug_at: Option<Instant>,
+}
+
+/// Counts frames drawn per second.
+#[derive(Default)]
+struct FrameMeter {
+    count: u32,
+    since: Option<Instant>,
+    fps: u32,
+}
+
+impl FrameMeter {
+    fn frame(&mut self) {
+        let now = Instant::now();
+        let since = *self.since.get_or_insert(now);
+        self.count += 1;
+        if now.duration_since(since) >= Duration::from_secs(1) {
+            self.fps = self.count;
+            self.count = 0;
+            self.since = Some(now);
+        }
+    }
+}
+
+pub(crate) fn format_time(seconds: f64) -> String {
+    let seconds = seconds.max(0.0) as u64;
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+impl Traqueur {
+    pub fn new(cfg: ConfigFile, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (events, mut receiver) = futures::channel::mpsc::unbounded();
+        let engine = Engine::new(events);
+        let shared = engine.shared.clone();
+
+        cx.spawn(async move |this, cx| {
+            while let Some(event) = receiver.next().await {
+                if this.update(cx, |this, cx| this.engine_event(event, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let now = Instant::now();
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0x9e37_79b9_7f4a_7c15, |elapsed| elapsed.as_nanos() as u64 | 1);
+
+        let mut this = Traqueur {
+            focus: cx.focus_handle(),
+            cfg,
+            cfg_dirty: false,
+            engine,
+            shared,
+            mono: None,
+            measured_font: None,
+            applied_square: None,
+            started: now,
+            playlist: Vec::new(),
+            current: None,
+            history: Vec::new(),
+            playlist_scroll: UniformListScrollHandle::new(),
+            random: seed,
+            track: None,
+            overview: None,
+            generation: 0,
+            loading: false,
+            failures: 0,
+            mutes: Vec::new(),
+            subsong: -1,
+            tempo: 1.0,
+            pitch_semitones: 0,
+            snap: Snapshot::default(),
+            row_start: 0,
+            row_frames: 0,
+            next_row: None,
+            wake_until: now,
+            visuals: Rc::new(RefCell::new(Visuals {
+                spectrum: Spectrum::new(),
+                scope_peak: Vec::new(),
+                vu: Vec::new(),
+                master: [0.0; 2],
+                master_hold: [0.0; 2],
+                master_peak: 0.0,
+                vector_peak: 0.0,
+                flash: Vec::new(),
+                pattern_scroll: 0.0,
+                order_scroll: 0.0,
+                last_frame: now,
+                dt: 0.016,
+                scratch: Vec::new(),
+                samples: Vec::new(),
+                samples_right: Vec::new(),
+                seek_bounds: Bounds::default(),
+                volume_bounds: Bounds::default(),
+            })),
+            tab: DetailTab::Info,
+            show_settings: false,
+            show_help: false,
+            notice: None,
+            drag: None,
+            seek_preview: None,
+            bar_drag: false,
+            device: "".into(),
+            exporting: None,
+            frames: FrameMeter::default(),
+            debug_at: None,
+        };
+
+        this.apply_config(cx);
+        if let Some(error) = this.cfg.error.clone() {
+            this.error(format!("config.toml: {error}"));
+        }
+
+        if !paths.is_empty() {
+            this.add_paths(paths, true, cx);
+        } else if this.cfg.config.playback.restore_session {
+            let session = Session::load();
+            let existing: Vec<PathBuf> =
+                session.playlist.into_iter().filter(|path| path.is_file()).collect();
+            if !existing.is_empty() {
+                this.add_paths(existing, false, cx);
+                this.current = session.current.filter(|index| *index < this.playlist.len());
+            }
+        }
+
+        // The welcome screen's logo turns slowly; nothing else needs frames
+        // while no module is loaded.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(66)).await;
+                let alive = this.update(cx, |this, cx| {
+                    if this.track.is_none() {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // Settings changed with the keyboard are written out lazily.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let alive = this.update(cx, |this, _| {
+                    if std::mem::take(&mut this.cfg_dirty) {
+                        this.cfg.save();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        #[cfg(debug_assertions)]
+        if std::env::var_os("TRAQUEUR_DEBUG").is_some() {
+            let ticks: u64 = std::env::var("TRAQUEUR_DEBUG_AT")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(90);
+            this.debug_at = Some(now + Duration::from_millis(ticks * 1000 / 30));
+            this.wake_until = now + Duration::from_secs(3600);
+        }
+
+        window.focus(&this.focus, cx);
+        this
+    }
+
+    // ---- configuration ---------------------------------------------------
+
+    /// Pushes the config into the theme global and the engine.
+    fn apply_config(&mut self, cx: &mut Context<Self>) {
+        let config = &self.cfg.config;
+        let (palette, problems) = resolve_palette(config);
+        let mut theme = Theme::build(config, palette, config.ui.font.clone().into());
+        if let Some(previous) = cx.try_global::<Theme>() {
+            if previous.font == theme.font && previous.font_size == theme.font_size {
+                theme.ch = previous.ch;
+            }
+        }
+        cx.set_global(theme);
+        for problem in problems {
+            self.error(problem);
+        }
+        let volume = self.cfg.config.audio.volume.clamp(0.0, 1.0);
+        // Perceptual taper: the slider's midpoint is about -12 dB.
+        self.shared.set_volume(volume * volume);
+        self.send_settings();
+        cx.notify();
+    }
+
+    fn send_settings(&self) {
+        let pitch = 2f64.powf(self.pitch_semitones as f64 / 12.0);
+        self.engine.send(Command::SetSettings(self.cfg.config.render_settings(self.tempo, pitch)));
+    }
+
+    /// Call after changing `self.cfg.config` from the UI.
+    pub(crate) fn config_changed(&mut self, cx: &mut Context<Self>) {
+        self.apply_config(cx);
+        self.cfg_dirty = true;
+    }
+
+    fn save_session(&self) {
+        Session {
+            playlist: self.playlist.iter().map(|entry| entry.path.clone()).collect(),
+            current: self.current,
+        }
+        .save();
+    }
+
+    pub(crate) fn info(&mut self, text: impl Into<SharedString>) {
+        self.notice = Some(Notice { text: text.into(), level: NoticeLevel::Info });
+    }
+
+    pub(crate) fn error(&mut self, text: impl Into<SharedString>) {
+        self.notice = Some(Notice { text: text.into(), level: NoticeLevel::Error });
+    }
+
+    fn wake(&mut self, cx: &mut Context<Self>) {
+        self.wake_until = self.wake_until.max(Instant::now() + Duration::from_millis(400));
+        cx.notify();
+    }
+
+    // ---- playlist ----------------------------------------------------------
+
+    /// Adds files (and the modules inside folders) to the playlist. With
+    /// `play`, the first of them starts playing, whether or not it was in
+    /// the playlist already.
+    pub(crate) fn add_paths(&mut self, paths: Vec<PathBuf>, play: bool, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let modules = cx
+                .background_executor()
+                .spawn(async move { track::collect_modules(&paths) })
+                .await;
+            let mut to_probe = Vec::new();
+            this.update(cx, |this, cx| {
+                let first = modules.first().cloned();
+                for path in modules {
+                    if this.playlist.iter().any(|entry| entry.path == path) {
+                        continue;
+                    }
+                    let name = path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    to_probe.push(path.clone());
+                    this.playlist.push(Entry { path, name: name.into(), probe: None, failed: false });
+                }
+                let added = to_probe.len();
+                let target = first
+                    .and_then(|first| this.playlist.iter().position(|entry| entry.path == first));
+                match target {
+                    None => this.info("no modules found"),
+                    Some(index) => {
+                        if added > 0 {
+                            this.info(format!("added {added} module{}", if added == 1 { "" } else { "s" }));
+                        }
+                        if play {
+                            this.play_index(index, true, cx);
+                        } else if this.current.is_none() {
+                            this.current = Some(index);
+                        }
+                    }
+                }
+                this.save_session();
+                cx.notify();
+            })
+            .ok();
+
+            // Titles and durations arrive as each file is read.
+            for path in to_probe {
+                let probe_path = path.clone();
+                let probe = cx
+                    .background_executor()
+                    .spawn(async move { track::probe(&probe_path) })
+                    .await;
+                let alive = this.update(cx, |this, cx| {
+                    if let Some(entry) = this.playlist.iter_mut().find(|entry| entry.path == path) {
+                        entry.failed = probe.is_none();
+                        entry.probe = probe;
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn remove_index(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.playlist.len() {
+            return;
+        }
+        self.playlist.remove(index);
+        self.history.clear();
+        match self.current {
+            Some(current) if current == index => {
+                self.current = None;
+                self.unload(cx);
+            }
+            Some(current) if current > index => self.current = Some(current - 1),
+            _ => {}
+        }
+        self.save_session();
+        cx.notify();
+    }
+
+    fn unload(&mut self, cx: &mut Context<Self>) {
+        self.generation += 1;
+        self.loading = false;
+        self.track = None;
+        self.overview = None;
+        self.snap = Snapshot::default();
+        self.engine.send(Command::Unload);
+        self.wake(cx);
+    }
+
+    fn next_random(&mut self) -> u64 {
+        // xorshift64
+        self.random ^= self.random << 13;
+        self.random ^= self.random >> 7;
+        self.random ^= self.random << 17;
+        self.random
+    }
+
+    /// The entry after (or before) the current one. `automatic` is set when
+    /// a song ended on its own, where the end of the list stops playback
+    /// unless the playlist repeats.
+    fn neighbour(&mut self, forward: bool, automatic: bool) -> Option<usize> {
+        let count = self.playlist.len();
+        if count == 0 {
+            return None;
+        }
+        let Some(current) = self.current else { return Some(0) };
+        if !forward {
+            if self.cfg.config.playback.shuffle {
+                // The top of the history is the current track.
+                self.history.pop();
+                if let Some(previous) = self.history.pop() {
+                    return Some(previous.min(count - 1));
+                }
+            }
+            return Some((current + count - 1) % count);
+        }
+        if self.cfg.config.playback.shuffle && count > 1 {
+            let mut pick = (self.next_random() % (count as u64 - 1)) as usize;
+            if pick >= current {
+                pick += 1;
+            }
+            return Some(pick);
+        }
+        if current + 1 < count {
+            Some(current + 1)
+        } else if !automatic || self.cfg.config.playback.repeat == Repeat::All {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    /// Loads and plays a playlist entry. `flush` cuts off what is playing;
+    /// without it the previous song's tail plays out first.
+    pub(crate) fn play_index(&mut self, index: usize, flush: bool, cx: &mut Context<Self>) {
+        let Some(entry) = self.playlist.get(index) else { return };
+        let path = entry.path.clone();
+        self.current = Some(index);
+        self.history.push(index);
+        if self.history.len() > 512 {
+            self.history.remove(0);
+        }
+        self.generation += 1;
+        let generation = self.generation;
+        self.loading = true;
+        let scopes = self.cfg.config.audio.channel_scopes;
+        self.playlist_scroll.scroll_to_item(index, ScrollStrategy::Center);
+        self.save_session();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { track::load(&path, generation, scopes) })
+                .await;
+            this.update(cx, |this, cx| this.loaded(generation, index, result, flush, cx)).ok();
+        })
+        .detach();
+        self.wake(cx);
+    }
+
+    fn loaded(
+        &mut self,
+        generation: u64,
+        index: usize,
+        result: Result<track::Loaded, String>,
+        flush: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.generation {
+            // A newer request superseded this one.
+            return;
+        }
+        self.loading = false;
+        match result {
+            Ok(track::Loaded { track, info }) => {
+                self.failures = 0;
+                self.engine.send(Command::Load { track, flush, play: true });
+                info.prewarm();
+                if let Some(entry) = self.playlist.get_mut(index) {
+                    entry.failed = false;
+                    entry.probe = Some(Probe {
+                        title: info.title.clone(),
+                        format: info.format.clone(),
+                        duration: info.duration,
+                        channels: info.channels,
+                    });
+                }
+                self.mutes = vec![false; info.channels];
+                self.subsong = -1;
+                self.overview = None;
+                self.seek_preview = None;
+                self.snap = Snapshot { generation, ..Snapshot::default() };
+                self.row_start = 0;
+                self.row_frames = 0;
+                self.next_row = None;
+                {
+                    let mut visuals = self.visuals.borrow_mut();
+                    visuals.scope_peak = vec![0.0; info.channels];
+                    visuals.vu = vec![0.0; info.channels];
+                    visuals.flash = vec![0.0; info.instruments.len().max(info.samples.len())];
+                    visuals.pattern_scroll = 0.0;
+                }
+                if !info.warnings.is_empty() {
+                    self.info(info.warnings.lines().next().unwrap_or_default().to_string());
+                } else if let Some(note) = &info.scope_note {
+                    self.info(note.clone());
+                } else {
+                    self.notice = None;
+                }
+
+                let data = info.data.clone();
+                cx.spawn(async move |this, cx| {
+                    let overview = cx
+                        .background_executor()
+                        .spawn(async move { track::overview(&data, 1200) })
+                        .await;
+                    this.update(cx, |this, cx| {
+                        if this.generation == generation {
+                            this.overview = overview.map(Arc::new);
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                })
+                .detach();
+
+                self.track = Some(info);
+            }
+            Err(error) => {
+                let name = self.playlist.get(index).map(|entry| entry.name.clone()).unwrap_or_default();
+                if let Some(entry) = self.playlist.get_mut(index) {
+                    entry.failed = true;
+                }
+                self.error(format!("{name}: {error}"));
+                self.failures += 1;
+                // Skip files that will not load, but not around in circles.
+                if self.failures < self.playlist.len().min(8) {
+                    if let Some(next) = self.neighbour(true, true) {
+                        self.play_index(next, flush, cx);
+                    }
+                }
+            }
+        }
+        self.wake(cx);
+    }
+
+    fn engine_event(&mut self, event: Event, cx: &mut Context<Self>) {
+        match event {
+            Event::Finished(generation) => {
+                if self.track.as_ref().is_some_and(|track| track.generation == generation) {
+                    match self.neighbour(true, true) {
+                        Some(next) => self.play_index(next, false, cx),
+                        None => self.engine.send(Command::Stop),
+                    }
+                }
+            }
+            Event::DeviceReady { name, rate, channels } => {
+                self.device = format!("{name} {:.1}k {channels}ch", rate as f32 / 1000.0).into();
+                if self.notice.as_ref().is_some_and(|notice| notice.level == NoticeLevel::Error) {
+                    self.notice = None;
+                }
+            }
+            Event::DeviceError(error) => {
+                self.device = "no audio".into();
+                self.error(error);
+            }
+        }
+        self.wake(cx);
+    }
+
+    // ---- transport ---------------------------------------------------------
+
+    pub(crate) fn is_playing(&self) -> bool {
+        self.track.is_some() && self.shared.is_playing()
+    }
+
+    pub(crate) fn toggle_play(&mut self, cx: &mut Context<Self>) {
+        if self.track.is_some() {
+            if self.shared.is_playing() {
+                self.engine.send(Command::Pause);
+            } else {
+                self.engine.send(Command::Play);
+            }
+        } else if !self.playlist.is_empty() && !self.loading {
+            self.play_index(self.current.unwrap_or(0), true, cx);
+        }
+        self.wake(cx);
+    }
+
+    pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
+        self.engine.send(Command::Stop);
+        self.wake(cx);
+    }
+
+    pub(crate) fn step_track(&mut self, forward: bool, cx: &mut Context<Self>) {
+        // Like a CD player: "previous" restarts a song that is under way.
+        if !forward && self.snap.seconds > 3.0 && self.track.is_some() {
+            self.seek_to(0.0, cx);
+            return;
+        }
+        if let Some(index) = self.neighbour(forward, false) {
+            self.play_index(index, true, cx);
+        }
+    }
+
+    pub(crate) fn duration(&self) -> f64 {
+        let Some(track) = &self.track else { return 0.0 };
+        if self.subsong >= 0 {
+            if let Some(duration) = track.subsong_durations.get(self.subsong as usize) {
+                return *duration;
+            }
+        }
+        track.duration
+    }
+
+    pub(crate) fn position(&self) -> f64 {
+        self.seek_preview.unwrap_or(self.snap.seconds)
+    }
+
+    pub(crate) fn seek_to(&mut self, seconds: f64, cx: &mut Context<Self>) {
+        if self.track.is_none() {
+            return;
+        }
+        let seconds = seconds.clamp(0.0, (self.duration() - 0.05).max(0.0));
+        self.engine.send(Command::SeekSeconds(seconds));
+        self.snap.seconds = seconds;
+        self.wake(cx);
+    }
+
+    pub(crate) fn seek_order(&mut self, order: i32, row: i32, cx: &mut Context<Self>) {
+        let Some(track) = &self.track else { return };
+        let order = order.clamp(0, track.orders.len().saturating_sub(1) as i32);
+        self.engine.send(Command::SeekOrderRow(order, row.max(0)));
+        self.wake(cx);
+    }
+
+    pub(crate) fn set_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
+        self.cfg.config.audio.volume = volume.clamp(0.0, 1.0);
+        self.config_changed(cx);
+    }
+
+    pub(crate) fn toggle_mute(&mut self, channel: usize, solo: bool, cx: &mut Context<Self>) {
+        if channel >= self.mutes.len() {
+            return;
+        }
+        if solo {
+            let already = self.mutes.iter().enumerate().all(|(index, mute)| *mute == (index != channel));
+            for (index, mute) in self.mutes.iter_mut().enumerate() {
+                *mute = !already && index != channel;
+            }
+        } else {
+            self.mutes[channel] = !self.mutes[channel];
+        }
+        self.engine.send(Command::SetMutes(self.mutes.clone()));
+        self.wake(cx);
+    }
+
+    pub(crate) fn select_subsong(&mut self, subsong: i32, cx: &mut Context<Self>) {
+        self.subsong = subsong;
+        self.engine.send(Command::SelectSubsong(subsong));
+        self.wake(cx);
+    }
+
+    pub(crate) fn audition(&mut self, instrument: usize, cx: &mut Context<Self>) {
+        if self.track.is_none() {
+            return;
+        }
+        // Middle C; notes only sound while the engine is rendering.
+        self.engine.send(Command::PlayNote { instrument: instrument as i32, note: 60 });
+        if !self.shared.is_playing() {
+            self.engine.send(Command::Play);
+        }
+        self.wake(cx);
+    }
+
+    pub(crate) fn set_tempo(&mut self, tempo: f64, cx: &mut Context<Self>) {
+        self.tempo = (tempo * 20.0).round().clamp(5.0, 80.0) / 20.0;
+        self.send_settings();
+        self.info(format!("tempo {:.0}%", self.tempo * 100.0));
+        self.wake(cx);
+    }
+
+    pub(crate) fn set_pitch(&mut self, semitones: i32, cx: &mut Context<Self>) {
+        self.pitch_semitones = semitones.clamp(-24, 24);
+        self.send_settings();
+        self.info(format!("pitch {:+} st", self.pitch_semitones));
+        self.wake(cx);
+    }
+
+    // ---- frame sync ----------------------------------------------------------
+
+    /// Brings the view's idea of the song position up to the audible
+    /// playhead, and advances the per-frame visual state.
+    fn sync(&mut self) -> u64 {
+        let playhead = self.shared.playhead();
+        let generation = self.track.as_ref().map_or(0, |track| track.generation);
+        let mut row_changed = false;
+        {
+            let mut timeline = self.shared.timeline.lock();
+            while timeline.front().is_some_and(|snapshot| snapshot.frame <= playhead) {
+                let Some(snapshot) = timeline.pop_front() else { break };
+                if snapshot.generation != generation {
+                    continue;
+                }
+                if snapshot.order != self.snap.order || snapshot.row != self.snap.row {
+                    let length = snapshot.frame.saturating_sub(self.row_start);
+                    // A plausible row lasts between a few ms and two seconds.
+                    let rate = self.shared.rate() as u64;
+                    self.row_frames = if length > 0 && length < rate * 2 { length } else { 0 };
+                    self.row_start = snapshot.frame;
+                    row_changed = true;
+                }
+                self.snap = snapshot;
+            }
+            // Peek ahead for the start of the next row.
+            self.next_row = timeline
+                .iter()
+                .filter(|snapshot| snapshot.generation == generation)
+                .find(|snapshot| snapshot.order != self.snap.order || snapshot.row != self.snap.row)
+                .map(|snapshot| (snapshot.frame, snapshot.order, snapshot.row));
+        }
+
+        let now = Instant::now();
+        let mut visuals = self.visuals.borrow_mut();
+        let dt = now.duration_since(visuals.last_frame).as_secs_f32().clamp(0.0, 0.1);
+        visuals.last_frame = now;
+        visuals.dt = dt;
+
+        let playing = self.shared.is_playing();
+        let channels = self.snap.vu.len();
+        if visuals.vu.len() != channels {
+            visuals.vu.resize(channels, 0.0);
+        }
+        for (channel, level) in visuals.vu.iter_mut().enumerate() {
+            let target = if playing {
+                let [left, right] = self.snap.vu[channel];
+                left.max(right).min(1.0)
+            } else {
+                0.0
+            };
+            *level = if target > *level { target } else { (*level - dt * 2.2).max(target) };
+        }
+        for flash in &mut visuals.flash {
+            *flash = (*flash - dt * 2.5).max(0.0);
+        }
+        if row_changed && playing {
+            if let Some(track) = &self.track {
+                if let Some(pattern) = track.pattern(self.snap.pattern) {
+                    let row = self.snap.row.max(0) as usize;
+                    if row < pattern.rows {
+                        for channel in 0..pattern.channels {
+                            let cell = pattern.cell(row, channel);
+                            if cell.note && cell.instrument > 0 {
+                                if let Some(flash) = visuals.flash.get_mut(cell.instrument as usize - 1) {
+                                    *flash = 1.0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        playhead
+    }
+
+    /// How far through the current row playback is, 0.0..1.0, for gliding.
+    pub(crate) fn row_fraction(&self, playhead: u64) -> f32 {
+        if !self.cfg.config.ui.smooth_scroll || self.track.is_none() {
+            return 0.0;
+        }
+        let Some(track) = &self.track else { return 0.0 };
+        let rows = track.rows_in_pattern(self.snap.pattern) as i32;
+        let (length, glides) = match self.next_row {
+            Some((frame, order, row)) => {
+                let consecutive = (order == self.snap.order && row == self.snap.row + 1)
+                    || (order == self.snap.order + 1 && row == 0 && self.snap.row + 1 >= rows);
+                (frame.saturating_sub(self.row_start), consecutive)
+            }
+            None => (self.row_frames, true),
+        };
+        if !glides || length == 0 {
+            return 0.0;
+        }
+        (playhead.saturating_sub(self.row_start) as f32 / length as f32).clamp(0.0, 1.0)
+    }
+
+    // ---- debug hooks -----------------------------------------------------------
+
+    /// Debug builds read `TRAQUEUR_DEBUG` and put the UI into a state a few
+    /// seconds after launch, for screenshots without synthetic input.
+    #[cfg(debug_assertions)]
+    fn debug_hook(&mut self, cx: &mut Context<Self>) {
+        let Ok(value) = std::env::var("TRAQUEUR_DEBUG") else { return };
+        for part in value.split(',') {
+            match part.split_once(':').unwrap_or((part, "")) {
+                ("settings", _) => self.show_settings = true,
+                ("help", _) => self.show_help = true,
+                ("tab", "samples") => self.tab = DetailTab::Samples,
+                ("tab", "instruments") => self.tab = DetailTab::Instruments,
+                ("tab", "message") => self.tab = DetailTab::Message,
+                ("seek", seconds) => {
+                    if let Ok(seconds) = seconds.parse() {
+                        self.seek_to(seconds, cx);
+                    }
+                }
+                ("pause", _) => self.engine.send(Command::Pause),
+                ("mute", channel) => {
+                    if let Ok(channel) = channel.parse() {
+                        self.toggle_mute(channel, false, cx);
+                    }
+                }
+                ("solo", channel) => {
+                    if let Ok(channel) = channel.parse() {
+                        self.toggle_mute(channel, true, cx);
+                    }
+                }
+                ("theme", name) => {
+                    self.cfg.config.ui.theme = name.to_string();
+                    self.apply_config(cx);
+                }
+                ("unload", _) => {
+                    self.current = None;
+                    self.unload(cx);
+                }
+                _ => {}
+            }
+        }
+        cx.notify();
+    }
+
+    // ---- actions ---------------------------------------------------------------
+
+    fn on_play_pause(&mut self, _: &PlayPause, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_play(cx);
+    }
+
+    fn on_stop(&mut self, _: &Stop, _: &mut Window, cx: &mut Context<Self>) {
+        self.stop(cx);
+    }
+
+    fn on_next_track(&mut self, _: &NextTrack, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_track(true, cx);
+    }
+
+    fn on_prev_track(&mut self, _: &PrevTrack, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_track(false, cx);
+    }
+
+    fn on_seek_forward(&mut self, _: &SeekForward, _: &mut Window, cx: &mut Context<Self>) {
+        self.seek_to(self.snap.seconds + 5.0, cx);
+    }
+
+    fn on_seek_backward(&mut self, _: &SeekBackward, _: &mut Window, cx: &mut Context<Self>) {
+        self.seek_to(self.snap.seconds - 5.0, cx);
+    }
+
+    fn on_next_order(&mut self, _: &NextOrder, _: &mut Window, cx: &mut Context<Self>) {
+        self.seek_order(self.snap.order + 1, 0, cx);
+    }
+
+    fn on_prev_order(&mut self, _: &PrevOrder, _: &mut Window, cx: &mut Context<Self>) {
+        // Restart the pattern first, then step back.
+        let order = if self.snap.row > 8 { self.snap.order } else { self.snap.order - 1 };
+        self.seek_order(order, 0, cx);
+    }
+
+    fn on_volume_up(&mut self, _: &VolumeUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_volume(self.cfg.config.audio.volume + 0.05, cx);
+    }
+
+    fn on_volume_down(&mut self, _: &VolumeDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_volume(self.cfg.config.audio.volume - 0.05, cx);
+    }
+
+    fn on_cycle_repeat(&mut self, _: &CycleRepeat, _: &mut Window, cx: &mut Context<Self>) {
+        self.cfg.config.playback.repeat = self.cfg.config.playback.repeat.next();
+        self.config_changed(cx);
+    }
+
+    fn on_toggle_shuffle(&mut self, _: &ToggleShuffle, _: &mut Window, cx: &mut Context<Self>) {
+        self.cfg.config.playback.shuffle = !self.cfg.config.playback.shuffle;
+        self.config_changed(cx);
+    }
+
+    pub(crate) fn open_dialog(&mut self, folders: bool, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: !folders,
+            directories: folders,
+            multiple: true,
+            prompt: Some(if folders { "Add Folder".into() } else { "Add Modules".into() }),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                this.update(cx, |this, cx| this.add_paths(paths, true, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    fn on_open_files(&mut self, _: &OpenFiles, _: &mut Window, cx: &mut Context<Self>) {
+        self.open_dialog(false, cx);
+    }
+
+    fn on_open_folder(&mut self, _: &OpenFolder, _: &mut Window, cx: &mut Context<Self>) {
+        self.open_dialog(true, cx);
+    }
+
+    fn on_clear_playlist(&mut self, _: &ClearPlaylist, _: &mut Window, cx: &mut Context<Self>) {
+        self.playlist.clear();
+        self.history.clear();
+        self.current = None;
+        self.unload(cx);
+        self.save_session();
+    }
+
+    fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
+        self.cfg.config.ui.sidebar = !self.cfg.config.ui.sidebar;
+        self.config_changed(cx);
+    }
+
+    fn on_toggle_detail(&mut self, _: &ToggleDetail, _: &mut Window, cx: &mut Context<Self>) {
+        self.cfg.config.ui.detail = !self.cfg.config.ui.detail;
+        self.config_changed(cx);
+    }
+
+    fn on_toggle_scopes(&mut self, _: &ToggleScopes, _: &mut Window, cx: &mut Context<Self>) {
+        self.cfg.config.ui.scopes = !self.cfg.config.ui.scopes;
+        self.config_changed(cx);
+    }
+
+    fn on_toggle_settings(&mut self, _: &ToggleSettings, _: &mut Window, cx: &mut Context<Self>) {
+        self.show_settings = !self.show_settings;
+        self.show_help = false;
+        cx.notify();
+    }
+
+    fn on_toggle_help(&mut self, _: &ToggleHelp, _: &mut Window, cx: &mut Context<Self>) {
+        self.show_help = !self.show_help;
+        self.show_settings = false;
+        cx.notify();
+    }
+
+    fn on_dismiss(&mut self, _: &Dismiss, _: &mut Window, cx: &mut Context<Self>) {
+        self.show_help = false;
+        self.show_settings = false;
+        cx.notify();
+    }
+
+    pub(crate) fn step_theme(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let names = theme_names(&self.cfg.config);
+        let current = names.iter().position(|name| *name == self.cfg.config.ui.theme).unwrap_or(0);
+        let next = (current as isize + delta).rem_euclid(names.len() as isize) as usize;
+        self.cfg.config.ui.theme = names[next].clone();
+        self.info(format!("theme: {}", names[next]));
+        self.config_changed(cx);
+    }
+
+    fn on_next_theme(&mut self, _: &NextTheme, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_theme(1, cx);
+    }
+
+    fn on_prev_theme(&mut self, _: &PrevTheme, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_theme(-1, cx);
+    }
+
+    fn on_font_bigger(&mut self, _: &FontBigger, _: &mut Window, cx: &mut Context<Self>) {
+        self.cfg.config.ui.font_size = (self.cfg.config.ui.font_size + 1.0).min(24.0);
+        self.config_changed(cx);
+    }
+
+    fn on_font_smaller(&mut self, _: &FontSmaller, _: &mut Window, cx: &mut Context<Self>) {
+        self.cfg.config.ui.font_size = (self.cfg.config.ui.font_size - 1.0).max(8.0);
+        self.config_changed(cx);
+    }
+
+    fn on_tempo_up(&mut self, _: &TempoUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_tempo(self.tempo + 0.05, cx);
+    }
+
+    fn on_tempo_down(&mut self, _: &TempoDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_tempo(self.tempo - 0.05, cx);
+    }
+
+    fn on_pitch_up(&mut self, _: &PitchUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_pitch(self.pitch_semitones + 1, cx);
+    }
+
+    fn on_pitch_down(&mut self, _: &PitchDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_pitch(self.pitch_semitones - 1, cx);
+    }
+
+    fn on_reset_tempo_pitch(&mut self, _: &ResetTempoPitch, _: &mut Window, cx: &mut Context<Self>) {
+        self.tempo = 1.0;
+        self.pitch_semitones = 0;
+        self.send_settings();
+        self.info("tempo and pitch reset");
+        self.wake(cx);
+    }
+
+    fn on_unmute_all(&mut self, _: &UnmuteAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.mutes.iter_mut().for_each(|mute| *mute = false);
+        self.engine.send(Command::SetMutes(self.mutes.clone()));
+        self.wake(cx);
+    }
+
+    fn on_reveal_file(&mut self, _: &RevealFile, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(track) = &self.track {
+            cx.reveal_path(&track.path);
+        }
+    }
+
+    fn on_open_config(&mut self, _: &OpenConfig, _: &mut Window, cx: &mut Context<Self>) {
+        self.cfg_dirty = false;
+        self.cfg.save();
+        if self.cfg.path.exists() {
+            cx.open_with_system(&self.cfg.path);
+        }
+    }
+
+    fn on_export_wav(&mut self, _: &ExportWav, _: &mut Window, cx: &mut Context<Self>) {
+        self.export_wav(cx);
+    }
+
+    fn export_wav(&mut self, cx: &mut Context<Self>) {
+        let Some(track) = self.track.clone() else { return };
+        if self.exporting.is_some() {
+            return;
+        }
+        let stem = track
+            .path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "export".into());
+        let directory = track.path.parent().map(PathBuf::from).unwrap_or_default();
+        let receiver = cx.prompt_for_new_path(&directory, Some(&format!("{stem}.wav")));
+        let settings = self.cfg.config.render_settings(self.tempo, 2f64.powf(self.pitch_semitones as f64 / 12.0));
+        let subsong = self.subsong;
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = receiver.await else { return };
+            let progress = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            this.update(cx, |this, cx| {
+                this.exporting = Some(progress.clone());
+                this.wake_until = Instant::now() + Duration::from_secs(3600);
+                cx.notify();
+            })
+            .ok();
+            let target = path.clone();
+            let data = track.data.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::export::wav(&data, &target, settings, subsong, &progress) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.exporting = None;
+                this.wake_until = Instant::now();
+                match result {
+                    Ok(seconds) => this.info(format!(
+                        "exported {} ({})",
+                        path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(),
+                        format_time(seconds)
+                    )),
+                    Err(error) => this.error(format!("export failed: {error}")),
+                }
+                this.wake(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn on_minimize(&mut self, _: &Minimize, window: &mut Window, _: &mut Context<Self>) {
+        window.minimize_window();
+    }
+
+    fn on_zoom(&mut self, _: &Zoom, window: &mut Window, _: &mut Context<Self>) {
+        window.zoom_window();
+    }
+
+    fn on_toggle_fullscreen(&mut self, _: &ToggleFullscreen, window: &mut Window, _: &mut Context<Self>) {
+        window.toggle_fullscreen();
+    }
+
+    fn on_quit(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.cfg_dirty) {
+            self.cfg.save();
+        }
+        self.save_session();
+        cx.quit();
+    }
+
+    fn mute_key(&mut self, channel: usize, cx: &mut Context<Self>) {
+        self.toggle_mute(channel, false, cx);
+    }
+
+    pub(crate) fn copy(&mut self, text: String, what: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.info(format!("copied {what}"));
+        cx.notify();
+    }
+
+    // ---- small view helpers ------------------------------------------------------
+
+    pub(crate) fn chip(&self, label: impl Into<SharedString>, active: bool, t: &Theme) -> Div {
+        self.chip_base(active, t).child(label.into())
+    }
+
+    /// A chip with an icon and an optional label. Active icon chips are lit
+    /// rather than filled: several sit side by side in the top bar, and a
+    /// row of solid blocks would outweigh everything around them.
+    pub(crate) fn icon_chip(
+        &self,
+        kind: crate::ui::icons::Icon,
+        label: Option<SharedString>,
+        active: bool,
+        t: &Theme,
+    ) -> Div {
+        let hover = t.bg_hover;
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(t.row)
+            .px(t.pad)
+            .gap(t.pad)
+            .rounded(t.radius)
+            .cursor_pointer()
+            .occlude()
+            .text_color(if active { t.fg } else { t.fg_dim })
+            .when(active, |d| d.bg(t.bg_sel))
+            .hover(move |s| s.bg(hover))
+            .child(crate::ui::icons::icon(kind, if active { t.accent } else { t.fg_faint }, t.font_size))
+            .children(label)
+    }
+
+    pub(crate) fn chip_base(&self, active: bool, t: &Theme) -> Div {
+        let hover = t.bg_hover;
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(t.row)
+            .px(t.pad)
+            .rounded(t.radius)
+            .cursor_pointer()
+            // Buttons swallow the mouse so the top bar under them never drags or zooms.
+            .occlude()
+            .when(active, |d| d.bg(t.accent).text_color(t.bg))
+            .when(!active, |d| d.text_color(t.fg_dim).hover(move |s| s.bg(hover)))
+    }
+
+    pub(crate) fn stat(
+        &self,
+        value: impl Into<SharedString>,
+        unit: &'static str,
+        color: Hsla,
+        t: &Theme,
+    ) -> Div {
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(3.))
+            .child(div().text_color(t.fg_faint).child(unit))
+            .child(div().text_color(color).child(value.into()))
+    }
+
+    pub(crate) fn sep(&self, t: &Theme) -> Div {
+        div().flex_none().w(px(1.)).h(t.row * 0.7).bg(t.border)
+    }
+
+    fn resize_handle(&self, pane: Pane, t: &Theme) -> impl IntoElement {
+        let hover = t.accent;
+        let horizontal = pane == Pane::Scopes;
+        div()
+            .id(match pane {
+                Pane::Sidebar => "resize-sidebar",
+                Pane::Detail => "resize-detail",
+                Pane::Scopes => "resize-scopes",
+            })
+            .flex_none()
+            .bg(t.border)
+            .when(horizontal, |d| d.h(px(3.)).w_full().cursor_row_resize())
+            .when(!horizontal, |d| d.w(px(3.)).h_full().cursor_col_resize())
+            .hover(move |s| s.bg(hover))
+            .on_drag(ResizeDrag(pane), |_, _, _, cx| cx.new(|_| DragGhost))
+    }
+}
+
+impl Focusable for Traqueur {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for Traqueur {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.frames.frame();
+
+        let square = self.cfg.config.ui.square_corners;
+        if self.applied_square != Some(square) {
+            self.applied_square = Some(square);
+            crate::corners::set_square(window, square);
+        }
+
+        // Measure the character cell once per font and size so columns line up.
+        let key = {
+            let t = Theme::get(cx);
+            (t.font.clone(), t.font_size)
+        };
+        if self.measured_font.as_ref() != Some(&key) {
+            let mono = Mono::new(key.0.clone(), window);
+            let ch = mono.advance(key.1, window);
+            if ch > px(1.) {
+                let mut theme = Theme::get(cx).clone();
+                theme.ch = ch;
+                cx.set_global(theme);
+            }
+            self.mono = Some(Rc::new(mono));
+            self.measured_font = Some(key);
+        }
+        let t = Theme::get(cx).clone();
+
+        #[cfg(debug_assertions)]
+        if self.debug_at.is_some_and(|at| Instant::now() >= at) {
+            self.debug_at = None;
+            self.debug_hook(cx);
+        }
+
+        let playhead = self.sync();
+        let animating = self.is_playing() || self.loading || Instant::now() < self.wake_until;
+        if animating {
+            window.request_animation_frame();
+        }
+
+        let title = match &self.track {
+            Some(track) => format!("{} - traqueur", track.display_title()),
+            None => "traqueur".to_string(),
+        };
+        window.set_window_title(&title);
+
+        let ui = self.cfg.config.ui.clone();
+        let mut main = div().flex().flex_1().min_h_0().w_full();
+        if ui.sidebar {
+            main = main
+                .child(self.render_sidebar(&t, cx).w(px(ui.sidebar_width.clamp(140., 600.))))
+                .child(self.resize_handle(Pane::Sidebar, &t));
+        }
+        let mut centre = div().flex().flex_col().flex_1().min_w_0().h_full();
+        if let Some(track) = self.track.clone() {
+            let voiced = track.voiced.iter().any(|voiced| *voiced);
+            if ui.scopes {
+                let share = ui.scope_share.clamp(0.1, 0.8);
+                centre = centre
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .w_full()
+                            .h(gpui::relative(share))
+                            .child(self.render_scopes(&track, voiced, playhead, &t, cx)),
+                    )
+                    .child(self.resize_handle(Pane::Scopes, &t));
+            }
+            centre = centre
+                .child(self.render_orders(&track, &t, cx))
+                .child(self.render_pattern(&track, playhead, &t, cx));
+        } else {
+            centre = centre.child(self.render_welcome(&t, cx));
+        }
+        main = main.child(centre);
+        if ui.detail {
+            main = main
+                .child(self.resize_handle(Pane::Detail, &t))
+                .child(self.render_detail(playhead, &t, cx).w(px(ui.detail_width.clamp(200., 700.))));
+        }
+
+        let drop_tint = {
+            let mut tint = t.accent;
+            tint.a = 0.08;
+            tint
+        };
+        let mut root = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(t.bg)
+            .text_color(t.fg)
+            .font_family(t.font.clone())
+            .font_features(gpui::FontFeatures::disable_ligatures())
+            .text_size(t.font_size)
+            .line_height(t.row)
+            .key_context(ROOT_CONTEXT)
+            .track_focus(&self.focus)
+            .on_action(cx.listener(Self::on_play_pause))
+            .on_action(cx.listener(Self::on_stop))
+            .on_action(cx.listener(Self::on_next_track))
+            .on_action(cx.listener(Self::on_prev_track))
+            .on_action(cx.listener(Self::on_seek_forward))
+            .on_action(cx.listener(Self::on_seek_backward))
+            .on_action(cx.listener(Self::on_next_order))
+            .on_action(cx.listener(Self::on_prev_order))
+            .on_action(cx.listener(Self::on_volume_up))
+            .on_action(cx.listener(Self::on_volume_down))
+            .on_action(cx.listener(Self::on_cycle_repeat))
+            .on_action(cx.listener(Self::on_toggle_shuffle))
+            .on_action(cx.listener(Self::on_open_files))
+            .on_action(cx.listener(Self::on_open_folder))
+            .on_action(cx.listener(Self::on_clear_playlist))
+            .on_action(cx.listener(Self::on_toggle_sidebar))
+            .on_action(cx.listener(Self::on_toggle_detail))
+            .on_action(cx.listener(Self::on_toggle_scopes))
+            .on_action(cx.listener(Self::on_toggle_settings))
+            .on_action(cx.listener(Self::on_toggle_help))
+            .on_action(cx.listener(Self::on_dismiss))
+            .on_action(cx.listener(Self::on_next_theme))
+            .on_action(cx.listener(Self::on_prev_theme))
+            .on_action(cx.listener(Self::on_font_bigger))
+            .on_action(cx.listener(Self::on_font_smaller))
+            .on_action(cx.listener(Self::on_tempo_up))
+            .on_action(cx.listener(Self::on_tempo_down))
+            .on_action(cx.listener(Self::on_pitch_up))
+            .on_action(cx.listener(Self::on_pitch_down))
+            .on_action(cx.listener(Self::on_reset_tempo_pitch))
+            .on_action(cx.listener(Self::on_unmute_all))
+            .on_action(cx.listener(Self::on_export_wav))
+            .on_action(cx.listener(Self::on_reveal_file))
+            .on_action(cx.listener(Self::on_open_config))
+            .on_action(cx.listener(Self::on_minimize))
+            .on_action(cx.listener(Self::on_zoom))
+            .on_action(cx.listener(Self::on_toggle_fullscreen))
+            .on_action(cx.listener(Self::on_quit))
+            .on_action(cx.listener(|this, _: &MuteChannel1, _, cx| this.mute_key(0, cx)))
+            .on_action(cx.listener(|this, _: &MuteChannel2, _, cx| this.mute_key(1, cx)))
+            .on_action(cx.listener(|this, _: &MuteChannel3, _, cx| this.mute_key(2, cx)))
+            .on_action(cx.listener(|this, _: &MuteChannel4, _, cx| this.mute_key(3, cx)))
+            .on_action(cx.listener(|this, _: &MuteChannel5, _, cx| this.mute_key(4, cx)))
+            .on_action(cx.listener(|this, _: &MuteChannel6, _, cx| this.mute_key(5, cx)))
+            .on_action(cx.listener(|this, _: &MuteChannel7, _, cx| this.mute_key(6, cx)))
+            .on_action(cx.listener(|this, _: &MuteChannel8, _, cx| this.mute_key(7, cx)))
+            .on_action(cx.listener(|this, _: &MuteChannel9, _, cx| this.mute_key(8, cx)))
+            .on_action(cx.listener(|this, _: &MuteChannel10, _, cx| this.mute_key(9, cx)))
+            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<ResizeDrag>, window, cx| {
+                let position = event.event.position;
+                let viewport = window.viewport_size();
+                match event.drag(cx).0 {
+                    Pane::Sidebar => {
+                        this.cfg.config.ui.sidebar_width = (position.x / px(1.)).clamp(140., 600.)
+                    }
+                    Pane::Detail => {
+                        this.cfg.config.ui.detail_width =
+                            ((viewport.width - position.x) / px(1.)).clamp(200., 700.)
+                    }
+                    Pane::Scopes => {
+                        let t = Theme::get(cx);
+                        let top = px(TITLEBAR_HEIGHT) + chrome::seek_height(t);
+                        let height = viewport.height - top - t.row;
+                        if height > px(1.) {
+                            this.cfg.config.ui.scope_share = ((position.y - top) / height).clamp(0.1, 0.8);
+                        }
+                    }
+                }
+                this.cfg_dirty = true;
+                cx.notify();
+            }))
+            // Sliders drawn on canvases track the mouse from here, so a drag
+            // keeps working after the cursor leaves the slider.
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
+                if this.drag.is_some() {
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        this.drag_to(event.position, cx);
+                    } else {
+                        this.end_drag(cx);
+                    }
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_drag(cx)))
+            .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(drop_tint))
+            // Dropping modules (or folders of them) opens the first one.
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.add_paths(paths.paths().to_vec(), true, cx);
+            }))
+            .child(self.render_top_bar(&t, window, cx))
+            .child(self.render_seek_bar(&t, cx))
+            .child(main)
+            .child(self.render_status_bar(&t));
+
+        if self.show_settings {
+            root = root.child(self.render_settings(&t, cx));
+        }
+        if self.show_help {
+            root = root.child(self.render_help(&t, cx));
+        }
+        root
+    }
+}

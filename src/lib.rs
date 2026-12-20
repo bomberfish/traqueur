@@ -4,6 +4,7 @@ pub mod audio;
 pub mod config;
 pub mod corners;
 pub mod dsp;
+pub mod export;
 pub mod mpt;
 pub mod theme;
 pub mod track;

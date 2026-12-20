@@ -13,7 +13,9 @@ use gpui::{Font, FontId, GlyphId, Hsla, Pixels, Point, SharedString, TextRun, Wi
 pub struct Mono {
     font: Font,
     font_id: FontId,
-    glyphs: RefCell<HashMap<char, Option<GlyphId>>>,
+    /// The font and glyph that shaping picks for each character. The font
+    /// is usually the configured one, or a fallback for characters it lacks.
+    glyphs: RefCell<HashMap<char, Option<(FontId, GlyphId)>>>,
 }
 
 impl Mono {
@@ -23,17 +25,21 @@ impl Mono {
         Mono { font, font_id, glyphs: RefCell::new(HashMap::new()) }
     }
 
-    pub fn font_id(&self) -> FontId {
-        self.font_id
-    }
-
-    /// Advance of one character cell at `size`.
+    /// Advance of one character cell at `size`, measured from a shaped run
+    /// so it is exactly what text laid out by GPUI uses.
     pub fn advance(&self, size: Pixels, window: &Window) -> Pixels {
-        window
-            .text_system()
-            .advance(self.font_id, size, '0')
-            .map(|advance| advance.width)
-            .unwrap_or(size * 0.6)
+        const SAMPLE: &str = "0000000000";
+        let run = TextRun {
+            len: SAMPLE.len(),
+            font: self.font.clone(),
+            color: gpui::black(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let layout = window.text_system().layout_line(SAMPLE, size, &[run], None);
+        let advance = layout.width / SAMPLE.len() as f32;
+        if advance > px(1.) { advance } else { size * 0.6 }
     }
 
     /// Distance from the top of a `row`-high line to the baseline.
@@ -44,7 +50,7 @@ impl Mono {
         (row - ascent - descent) / 2.0 + ascent
     }
 
-    fn glyph(&self, character: char, window: &Window) -> Option<GlyphId> {
+    fn glyph(&self, character: char, window: &Window) -> Option<(FontId, GlyphId)> {
         if let Some(glyph) = self.glyphs.borrow().get(&character) {
             return *glyph;
         }
@@ -64,11 +70,7 @@ impl Mono {
         let glyph = layout
             .runs
             .first()
-            // A different font means the character is missing and a
-            // fallback stepped in; its metrics would not fit the grid.
-            .filter(|run| run.font_id == self.font_id)
-            .and_then(|run| run.glyphs.first())
-            .map(|glyph| glyph.id);
+            .and_then(|run| run.glyphs.first().map(|glyph| (run.font_id, glyph.id)));
         self.glyphs.borrow_mut().insert(character, glyph);
         glyph
     }
@@ -86,8 +88,8 @@ impl Mono {
         if character == ' ' {
             return;
         }
-        if let Some(glyph) = self.glyph(character, window) {
-            let _ = window.paint_glyph(origin, self.font_id, glyph, size, color);
+        if let Some((font_id, glyph)) = self.glyph(character, window) {
+            let _ = window.paint_glyph(origin, font_id, glyph, size, color);
         }
     }
 

@@ -1,0 +1,595 @@
+//! The window's fixed furniture: top bar (which doubles as the title bar),
+//! the waveform seek bar, the status bar and the key reference.
+
+use gpui::{
+    Bounds, Div, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollEvent,
+    WindowControlArea, canvas, fill, point, size,
+};
+
+use super::*;
+use crate::config::Repeat;
+use crate::ui::icons::{Icon, icon};
+use crate::ui::tip::{MOD, mod_key, tip};
+
+/// Height of the waveform seek bar.
+pub(crate) fn seek_height(t: &Theme) -> Pixels {
+    (t.row * 1.5).round()
+}
+
+/// Snaps a length to whole device pixels so hairlines stay crisp.
+pub(crate) fn snap(value: Pixels, scale: f32) -> Pixels {
+    px(((value / px(1.)) * scale).round() / scale)
+}
+
+impl Traqueur {
+    // ---- top bar -------------------------------------------------------------
+
+    pub(super) fn render_top_bar(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> Div {
+        let playing = self.is_playing();
+        let repeat = self.cfg.config.playback.repeat;
+        let shuffle = self.cfg.config.playback.shuffle;
+        let ui = &self.cfg.config.ui;
+
+        let transport = |id: &'static str,
+                         kind: Icon,
+                         title: &'static str,
+                         keys: &'static str,
+                         t: &Theme| {
+            self.icon_chip(kind, None, false, t).id(id).tooltip(tip(title, Some(keys), None))
+        };
+
+        let (title, artist): (SharedString, SharedString) = match (&self.track, self.loading) {
+            (Some(track), _) => (track.display_title().to_string().into(), track.artist.clone().into()),
+            (None, true) => ("loading".into(), "".into()),
+            (None, false) => ("traqueur".into(), "".into()),
+        };
+        let format: Option<SharedString> = self
+            .track
+            .as_ref()
+            .map(|track| format!("{} {}ch", track.format.to_lowercase(), track.channels).into());
+
+        let position = format_time(self.position());
+        let duration = format_time(self.duration());
+        let volume = self.cfg.config.audio.volume;
+
+        let mut bar = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(t.pad)
+            .px(t.pad)
+            .min_h(px(TITLEBAR_HEIGHT))
+            .bg(t.bg_alt)
+            .border_b_1()
+            .border_color(t.border)
+            // Doubles as the window title bar. Buttons in it occlude it, so
+            // pressing them never drags or zooms the window.
+            .window_control_area(WindowControlArea::Drag)
+            .when(cfg!(target_os = "macos"), |d| {
+                d.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseDownEvent, window, _| {
+                        if event.click_count == 2 {
+                            this.bar_drag = false;
+                            window.titlebar_double_click();
+                        } else {
+                            this.bar_drag = true;
+                        }
+                    }),
+                )
+                .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, _| {
+                    if this.bar_drag && event.pressed_button == Some(MouseButton::Left) {
+                        this.bar_drag = false;
+                        window.start_window_move();
+                    }
+                }))
+                .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.bar_drag = false))
+            })
+            .when(cfg!(target_os = "macos") && !window.is_fullscreen(), |d| {
+                d.pl(px(TRAFFIC_LIGHTS_WIDTH))
+            });
+
+        bar = bar
+            .child(
+                transport("prev", Icon::Prev, "previous", "p", t).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.step_track(false, cx)),
+                ),
+            )
+            .child(
+                transport(
+                    "play",
+                    if playing { Icon::Pause } else { Icon::Play },
+                    if playing { "pause" } else { "play" },
+                    "space",
+                    t,
+                )
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.toggle_play(cx))),
+            )
+            .child(
+                transport("stop", Icon::Stop, "stop", ".", t)
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.stop(cx))),
+            )
+            .child(
+                transport("next", Icon::Next, "next", "n", t).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.step_track(true, cx)),
+                ),
+            )
+            .child(self.sep(t))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .gap(px(3.))
+                    .child(div().text_color(t.fg).child(position))
+                    .child(div().text_color(t.fg_faint).child("/"))
+                    .child(div().text_color(t.fg_dim).child(duration)),
+            )
+            .child(self.sep(t))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(t.ch)
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_shrink(1.)
+                            .min_w_0()
+                            .truncate()
+                            .text_color(if self.track.is_some() { t.fg } else { t.fg_dim })
+                            .child(title),
+                    )
+                    .when(!artist.is_empty(), |d| {
+                        d.child(div().flex_shrink(1.).min_w_0().truncate().text_color(t.fg_dim).child(artist))
+                    })
+                    .children(format.map(|format| div().flex_none().text_color(t.fg_faint).child(format))),
+            );
+
+        // Right-hand side.
+        bar = bar
+            .child(
+                self.icon_chip(
+                    Icon::Repeat,
+                    (repeat != Repeat::Off).then(|| repeat.label().into()),
+                    repeat != Repeat::Off,
+                    t,
+                )
+                .id("repeat")
+                .tooltip(tip(
+                    format!("repeat: {}", repeat.label()),
+                    Some("r"),
+                    Some("off, all (loop the playlist) or one (loop this song seamlessly)"),
+                ))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| this.on_cycle_repeat(&CycleRepeat, window, cx)),
+                ),
+            )
+            .child(
+                self.icon_chip(Icon::Shuffle, None, shuffle, t)
+                    .id("shuffle")
+                    .tooltip(tip("shuffle", Some("s"), None))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| this.on_toggle_shuffle(&ToggleShuffle, window, cx)),
+                    ),
+            )
+            .child(self.sep(t))
+            .child(self.render_volume(volume, t, cx))
+            .child(self.sep(t))
+            .child(
+                self.icon_chip(Icon::PanelLeft, None, ui.sidebar, t)
+                    .id("toggle-sidebar")
+                    .tooltip(tip("playlist", Some(mod_key!("-b")), None))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| this.on_toggle_sidebar(&ToggleSidebar, window, cx)),
+                    ),
+            )
+            .child(
+                self.icon_chip(Icon::Wave, None, ui.scopes, t)
+                    .id("toggle-scopes")
+                    .tooltip(tip("oscilloscopes", Some("v"), None))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| this.on_toggle_scopes(&ToggleScopes, window, cx)),
+                    ),
+            )
+            .child(
+                self.icon_chip(Icon::PanelRight, None, ui.detail, t)
+                    .id("toggle-detail")
+                    .tooltip(tip("details", Some(mod_key!("-i")), None))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| this.on_toggle_detail(&ToggleDetail, window, cx)),
+                    ),
+            )
+            .child(self.sep(t))
+            .child(
+                self.icon_chip(Icon::Help, None, self.show_help, t)
+                    .id("help")
+                    .tooltip(tip("keys", Some("?"), None))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| this.on_toggle_help(&ToggleHelp, window, cx)),
+                    ),
+            )
+            .child(
+                self.icon_chip(Icon::Gear, None, self.show_settings, t)
+                    .id("settings")
+                    .tooltip(tip("settings", Some(mod_key!("-,")), None))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| this.on_toggle_settings(&ToggleSettings, window, cx)),
+                    ),
+            );
+        bar
+    }
+
+    /// Speaker icon, a segmented level bar that drags and scrolls, and the
+    /// level in percent.
+    fn render_volume(&self, volume: f32, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let visuals = self.visuals.clone();
+        let (lit, unlit) = (t.fg, t.border);
+        let bar = canvas(
+            |_, _, _| (),
+            move |bounds: Bounds<Pixels>, _, window, _| {
+                visuals.borrow_mut().volume_bounds = bounds;
+                let scale = window.scale_factor();
+                let segments = 16;
+                let pitch = snap(bounds.size.width / segments as f32, scale);
+                let width = (pitch - px(1.)).max(px(1.));
+                let height = snap(bounds.size.height * 0.5, scale);
+                let top = snap(bounds.top() + (bounds.size.height - height) / 2.0, scale);
+                let lit_segments = (volume * segments as f32).round() as usize;
+                for segment in 0..segments {
+                    let origin = point(snap(bounds.left(), scale) + pitch * segment as f32, top);
+                    let color = if segment < lit_segments { lit } else { unlit };
+                    window.paint_quad(fill(Bounds::new(origin, size(width, height)), color));
+                }
+            },
+        )
+        .w(t.ch * 10.)
+        .h(t.row);
+
+        div()
+            .id("volume")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(t.pad)
+            .h(t.row)
+            .px(t.pad)
+            .cursor_pointer()
+            .occlude()
+            .tooltip(tip("volume", Some("up / down"), None))
+            .child(icon(Icon::Volume, t.fg_dim, t.font_size))
+            .child(bar)
+            .child(
+                div()
+                    .w(t.ch * 3.)
+                    .flex()
+                    .justify_end()
+                    .text_color(t.fg_dim)
+                    .child(format!("{:.0}", volume * 100.0)),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.drag = Some(Drag::Volume);
+                    this.drag_to(event.position, cx);
+                }),
+            )
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                let delta = event.delta.pixel_delta(px(16.));
+                let step = (delta.y / px(1.)) + (delta.x / px(1.));
+                if step.abs() > 0.01 {
+                    this.set_volume(this.cfg.config.audio.volume + step.signum() * 0.02, cx);
+                }
+            }))
+    }
+
+    // ---- seek bar --------------------------------------------------------------
+
+    /// A bar-graph outline of the whole song; click or drag to seek.
+    pub(super) fn render_seek_bar(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let overview = self.overview.clone();
+        let duration = self.duration();
+        let fraction = if duration > 0.0 { (self.position() / duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        let loaded = self.track.is_some();
+        let visuals = self.visuals.clone();
+        let (played, pending, line, faint) = (t.fg, t.fg_faint, t.accent, t.border);
+
+        let bars = canvas(
+            |_, _, _| (),
+            move |bounds: Bounds<Pixels>, _, window, _| {
+                visuals.borrow_mut().seek_bounds = bounds;
+                let scale = window.scale_factor();
+                let width = bounds.size.width;
+                let middle = snap(bounds.top() + bounds.size.height / 2.0, scale);
+                let half = bounds.size.height / 2.0 - px(3.);
+                let pitch = px(3.);
+                let columns = ((width / pitch).floor() as usize).max(1);
+                let head = snap(bounds.left() + width * fraction, scale);
+
+                match overview.as_deref() {
+                    Some(overview) if !overview.is_empty() => {
+                        for column in 0..columns {
+                            let from = column * overview.len() / columns;
+                            let to = ((column + 1) * overview.len() / columns).clamp(from + 1, overview.len());
+                            let (mut low, mut high) = (0.0f32, 0.0f32);
+                            for [bucket_low, bucket_high] in &overview[from..to] {
+                                low = low.min(*bucket_low);
+                                high = high.max(*bucket_high);
+                            }
+                            // A square-root curve lifts quiet passages into view.
+                            let up = snap(half * high.max(0.0).sqrt(), scale).max(px(0.5));
+                            let down = snap(half * (-low).max(0.0).sqrt(), scale).max(px(0.5));
+                            let x = snap(bounds.left() + pitch * column as f32, scale);
+                            let color = if x < head { played } else { pending };
+                            window.paint_quad(fill(
+                                Bounds::new(point(x, middle - up), size(px(2.), up + down)),
+                                color,
+                            ));
+                        }
+                    }
+                    _ => {
+                        window.paint_quad(fill(
+                            Bounds::new(point(bounds.left(), middle), size(width, px(1.))),
+                            faint,
+                        ));
+                        if loaded {
+                            window.paint_quad(fill(
+                                Bounds::new(point(bounds.left(), middle), size(head - bounds.left(), px(1.))),
+                                played,
+                            ));
+                        }
+                    }
+                }
+                if loaded {
+                    window.paint_quad(fill(
+                        Bounds::new(point(head, bounds.top()), size(px(1.), bounds.size.height)),
+                        line,
+                    ));
+                }
+            },
+        )
+        .size_full();
+
+        div()
+            .flex_none()
+            .w_full()
+            .h(seek_height(t))
+            .bg(t.bg)
+            .border_b_1()
+            .border_color(t.border)
+            .when(loaded, |d| d.cursor_pointer())
+            .child(bars)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    if this.track.is_some() {
+                        this.drag = Some(Drag::Seek);
+                        this.drag_to(event.position, cx);
+                    }
+                }),
+            )
+    }
+
+    /// Moves whichever slider is being dragged to the mouse position.
+    pub(super) fn drag_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let fraction = |bounds: Bounds<Pixels>| {
+            if bounds.size.width <= px(0.) {
+                return 0.0;
+            }
+            ((position.x - bounds.left()) / bounds.size.width).clamp(0.0, 1.0)
+        };
+        match self.drag {
+            Some(Drag::Seek) => {
+                let bounds = self.visuals.borrow().seek_bounds;
+                let seconds = fraction(bounds) as f64 * self.duration();
+                // Scrub: the engine follows the cursor as it moves.
+                if self.seek_preview.is_none_or(|previous| (previous - seconds).abs() > 0.05) {
+                    self.seek_preview = Some(seconds);
+                    self.seek_to(seconds, cx);
+                }
+            }
+            Some(Drag::Volume) => {
+                let bounds = self.visuals.borrow().volume_bounds;
+                self.set_volume(fraction(bounds), cx);
+            }
+            None => {}
+        }
+    }
+
+    pub(super) fn end_drag(&mut self, cx: &mut Context<Self>) {
+        if self.drag.take().is_some() {
+            self.seek_preview = None;
+            self.wake(cx);
+        }
+    }
+
+    // ---- status bar ------------------------------------------------------------
+
+    pub(super) fn render_status_bar(&self, t: &Theme) -> Div {
+        let (text, color): (SharedString, Hsla) = match (&self.notice, &self.exporting) {
+            (_, Some(progress)) => {
+                let done = progress.load(std::sync::atomic::Ordering::Relaxed) as f32 / 10.0;
+                (format!("exporting wav {done:.0}%").into(), t.yellow)
+            }
+            (Some(notice), None) => (
+                notice.text.clone(),
+                if notice.level == NoticeLevel::Error { t.red } else { t.fg_dim },
+            ),
+            (None, None) => (self.device.clone(), t.fg_faint),
+        };
+
+        let mut right = div().flex().flex_none().items_center().gap(t.ch * 1.5);
+        if let Some(track) = &self.track {
+            let snap = &self.snap;
+            let rows = track.rows_in_pattern(snap.pattern);
+            let number = |value: i32| {
+                if self.cfg.config.ui.hex_rows { format!("{value:02X}") } else { format!("{value:02}") }
+            };
+            right = right
+                .child(self.stat(format!("{:02}/{:02}", snap.order, track.orders.len()), "ord", t.fg_dim, t))
+                .child(self.stat(format!("{:02}", snap.pattern), "pat", t.fg_dim, t))
+                .child(self.stat(
+                    format!("{}/{}", number(snap.row), number(rows as i32)),
+                    "row",
+                    t.fg_dim,
+                    t,
+                ))
+                .child(self.stat(format!("{}", snap.speed), "spd", t.fg_dim, t))
+                .child(self.stat(format!("{:.0}", snap.bpm), "bpm", t.fg_dim, t))
+                .child(self.stat(
+                    format!("{:>2}/{}", snap.playing_channels, track.channels),
+                    "ch",
+                    t.fg_dim,
+                    t,
+                ));
+            if self.tempo != 1.0 {
+                right = right.child(self.stat(format!("{:.0}%", self.tempo * 100.0), "tempo", t.yellow, t));
+            }
+            if self.pitch_semitones != 0 {
+                right = right.child(self.stat(format!("{:+}", self.pitch_semitones), "pitch", t.yellow, t));
+            }
+        }
+        let load = self.shared.load() * 100.0;
+        right = right.child(self.stat(format!("{load:.1}%"), "cpu", t.fg_faint, t));
+        let underruns = self.shared.underruns.load(std::sync::atomic::Ordering::Relaxed);
+        if underruns > 0 {
+            right = right.child(self.stat(format!("{underruns}"), "xruns", t.orange, t));
+        }
+        if self.cfg.config.ui.fps_meter {
+            right = right.child(self.stat(format!("{}", self.frames.fps), "fps", t.fg_faint, t));
+        }
+
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(t.row)
+            .px(t.pad)
+            .gap(t.pad * 2.)
+            .bg(t.bg_alt)
+            .border_t_1()
+            .border_color(t.border)
+            .child(div().flex_1().min_w_0().truncate().text_color(color).child(text))
+            .child(right)
+    }
+
+    // ---- key reference -----------------------------------------------------------
+
+    pub(super) fn render_help(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let m = MOD;
+        let playback: Vec<(String, &str)> = vec![
+            ("space".into(), "play / pause"),
+            (".".into(), "stop"),
+            ("n  p".into(), "next / previous module"),
+            ("left  right".into(), "seek 5 seconds"),
+            ("shift-left  shift-right".into(), "previous / next pattern"),
+            ("up  down".into(), "volume"),
+            ("r".into(), "repeat: off, all, one"),
+            ("s".into(), "shuffle"),
+            ("[  ]".into(), "tempo"),
+            ("-  =".into(), "pitch, in semitones"),
+            ("backspace".into(), "reset tempo and pitch"),
+            ("1 .. 0".into(), "mute channel 1 .. 10"),
+            ("u".into(), "unmute all"),
+        ];
+        let window_keys: Vec<(String, &str)> = vec![
+            (format!("{m}-o"), "add modules"),
+            (format!("{m}-shift-o"), "add a folder"),
+            (format!("{m}-backspace"), "clear the playlist"),
+            (format!("{m}-e"), "export to wav"),
+            (format!("{m}-shift-r"), "reveal the module on disk"),
+            (format!("{m}-b"), "playlist"),
+            ("v".into(), "oscilloscopes"),
+            (format!("{m}-i"), "details"),
+            (format!("{m}-t"), "next theme"),
+            (format!("{m}-=  {m}--"), "text size"),
+            (format!("{m}-,"), "settings"),
+            ("?".into(), "this reference"),
+            ("esc".into(), "close"),
+        ];
+        let mouse: Vec<(String, &str)> = vec![
+            ("drop files".into(), "open modules or folders"),
+            ("click a channel".into(), "mute it"),
+            ("alt-click a channel".into(), "solo it"),
+            ("double-click a row".into(), "play from there"),
+            ("click an order".into(), "jump to that pattern"),
+            ("click a sample".into(), "audition it"),
+            ("drag a divider".into(), "resize a pane"),
+        ];
+
+        let column = |title: &'static str, rows: Vec<(String, &'static str)>, t: &Theme| {
+            let mut column = div().flex().flex_col().child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(t.ch)
+                    .pb(t.pad)
+                    .text_color(t.fg_faint)
+                    .child(title)
+                    .child(div().flex_1().h(px(1.)).bg(t.border)),
+            );
+            for (keys, action) in rows {
+                column = column.child(
+                    div()
+                        .flex()
+                        .gap(t.ch * 2.)
+                        .h(t.row)
+                        .whitespace_nowrap()
+                        .child(div().w(t.ch * 24.).flex_none().text_color(t.yellow).child(keys))
+                        .child(div().text_color(t.fg_dim).child(action)),
+                );
+            }
+            column
+        };
+
+        let mut scrim = t.bg;
+        scrim.a = 0.7;
+        div()
+            .id("help-scrim")
+            .absolute()
+            .top(px(TITLEBAR_HEIGHT))
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(scrim)
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.show_help = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(t.ch * 4.)
+                    .p(t.pad * 3.)
+                    .bg(t.bg_alt)
+                    .border_1()
+                    .border_color(t.border)
+                    .rounded(t.radius)
+                    .child(column("playback", playback, t))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(t.pad * 3.)
+                            .child(column("window", window_keys, t))
+                            .child(column("mouse", mouse, t)),
+                    ),
+            )
+    }
+}

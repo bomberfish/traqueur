@@ -1,0 +1,275 @@
+//! The settings popover under the gear.
+
+use gpui::{Div, MouseButton};
+
+use super::*;
+use crate::config::Config;
+use crate::mpt::Interpolation;
+use crate::ui::tip::tip;
+
+impl Traqueur {
+    pub(super) fn render_settings(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let config = &self.cfg.config;
+
+        // A chip that flips one boolean in the config.
+        let toggle = |label: &'static str,
+                      active: bool,
+                      hint: Option<&'static str>,
+                      t: &Theme,
+                      cx: &mut Context<Self>,
+                      apply: fn(&mut Config)| {
+            let chip = self.chip(label, active, t).id(label).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    apply(&mut this.cfg.config);
+                    this.config_changed(cx);
+                }),
+            );
+            match hint {
+                Some(hint) => chip.tooltip(tip(label, None, Some(hint))),
+                None => chip,
+            }
+        };
+
+        let stepper = |label: &'static str,
+                       value: String,
+                       t: &Theme,
+                       cx: &mut Context<Self>,
+                       apply: fn(&mut Config, f32)| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .child(self.chip("-", false, t).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        apply(&mut this.cfg.config, -1.0);
+                        this.config_changed(cx);
+                    }),
+                ))
+                .child(div().w(t.ch * 6.).flex().justify_center().text_color(t.fg).child(value))
+                .child(self.chip("+", false, t).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        apply(&mut this.cfg.config, 1.0);
+                        this.config_changed(cx);
+                    }),
+                ))
+                .child(div().pl(t.ch).text_color(t.fg_faint).child(label))
+        };
+
+        let line = |label: &'static str, t: &Theme| {
+            div()
+                .flex()
+                .items_center()
+                .min_h(t.row)
+                .gap(t.ch)
+                .child(div().w(t.ch * 12.).flex_none().whitespace_nowrap().text_color(t.fg_dim).child(label))
+        };
+        let chips = || div().flex().flex_wrap().flex_1().gap(px(2.));
+        let section = |title: &'static str, t: &Theme| {
+            div()
+                .flex()
+                .items_center()
+                .gap(t.ch)
+                .pt(t.pad)
+                .text_color(t.fg_faint)
+                .child(title)
+                .child(div().flex_1().h(px(1.)).bg(t.border))
+        };
+
+        let mut themes = chips();
+        for name in theme_names(config) {
+            let active = name == config.ui.theme;
+            let chosen = name.clone();
+            themes = themes.child(self.chip(name, active, t).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.cfg.config.ui.theme = chosen.clone();
+                    this.config_changed(cx);
+                }),
+            ));
+        }
+
+        let mut columns = chips();
+        for name in ["auto", "full", "medium", "compact", "note"] {
+            columns = columns.child(self.chip(name, config.ui.columns == name, t).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.cfg.config.ui.columns = name.to_string();
+                    this.config_changed(cx);
+                }),
+            ));
+        }
+
+        let mut interpolation = chips();
+        for mode in Interpolation::ALL {
+            interpolation = interpolation.child(
+                self.chip(mode.label(), config.audio.interpolation == mode, t).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.cfg.config.audio.interpolation = mode;
+                        this.config_changed(cx);
+                    }),
+                ),
+            );
+        }
+
+        let ramping = match config.audio.ramping {
+            value if value < 0 => "auto".to_string(),
+            value => format!("{value}"),
+        };
+
+        div()
+            .absolute()
+            .top(px(TITLEBAR_HEIGHT + 2.))
+            .right(t.pad)
+            .w(t.ch * 62.)
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .p(t.pad * 2.)
+            .bg(t.bg_alt)
+            .border_1()
+            .border_color(t.border)
+            .rounded(t.radius)
+            .occlude()
+            .child(section("look", t))
+            .child(line("theme", t).items_start().child(themes))
+            .child(
+                line("text", t)
+                    .child(stepper("size", format!("{:.0}", config.ui.font_size), t, cx, |config, delta| {
+                        config.ui.font_size = (config.ui.font_size + delta).clamp(8.0, 24.0);
+                    }))
+                    .child(stepper(
+                        "rows",
+                        format!("{:.2}", config.ui.line_height),
+                        t,
+                        cx,
+                        |config, delta| {
+                            config.ui.line_height = (config.ui.line_height + delta * 0.05).clamp(1.0, 2.5);
+                        },
+                    )),
+            )
+            .child(
+                line("window", t).child(
+                    chips()
+                        .child(toggle(
+                            "square corners",
+                            config.ui.square_corners,
+                            Some("square off the window's corners (macOS)"),
+                            t,
+                            cx,
+                            |config| config.ui.square_corners = !config.ui.square_corners,
+                        ))
+                        .child(toggle("fps", config.ui.fps_meter, None, t, cx, |config| {
+                            config.ui.fps_meter = !config.ui.fps_meter
+                        })),
+                ),
+            )
+            .child(
+                line("panes", t).child(
+                    chips()
+                        .child(toggle("playlist", config.ui.sidebar, None, t, cx, |config| {
+                            config.ui.sidebar = !config.ui.sidebar
+                        }))
+                        .child(toggle("scopes", config.ui.scopes, None, t, cx, |config| {
+                            config.ui.scopes = !config.ui.scopes
+                        }))
+                        .child(toggle("details", config.ui.detail, None, t, cx, |config| {
+                            config.ui.detail = !config.ui.detail
+                        }))
+                        .child(toggle(
+                            "master",
+                            config.ui.master,
+                            Some("spectrum, level meters, stereo scope and vectorscope in the details pane"),
+                            t,
+                            cx,
+                            |config| config.ui.master = !config.ui.master,
+                        )),
+                ),
+            )
+            .child(section("pattern", t))
+            .child(line("columns", t).child(columns))
+            .child(
+                line("rows", t).child(
+                    chips()
+                        .child(toggle(
+                            "glide",
+                            config.ui.smooth_scroll,
+                            Some("scroll smoothly between rows instead of stepping"),
+                            t,
+                            cx,
+                            |config| config.ui.smooth_scroll = !config.ui.smooth_scroll,
+                        ))
+                        .child(toggle("hex numbers", config.ui.hex_rows, None, t, cx, |config| {
+                            config.ui.hex_rows = !config.ui.hex_rows
+                        }))
+                        .child(toggle(
+                            "channel colours",
+                            config.ui.channel_colours,
+                            Some("give each channel its own colour in the scopes and headers"),
+                            t,
+                            cx,
+                            |config| config.ui.channel_colours = !config.ui.channel_colours,
+                        )),
+                ),
+            )
+            .child(section("sound", t))
+            .child(line("interpolation", t).child(interpolation))
+            .child(
+                line("stereo", t)
+                    .child(stepper(
+                        "separation",
+                        format!("{}%", config.audio.separation),
+                        t,
+                        cx,
+                        |config, delta| {
+                            config.audio.separation = (config.audio.separation + delta as i32 * 10).clamp(0, 200);
+                        },
+                    ))
+                    .child(stepper("ramping", ramping, t, cx, |config, delta| {
+                        config.audio.ramping = (config.audio.ramping + delta as i32).clamp(-1, 10);
+                    })),
+            )
+            .child(
+                line("emulation", t).child(
+                    chips()
+                        .child(toggle(
+                            "amiga",
+                            config.audio.amiga,
+                            Some("emulate the Amiga's sound chip and filter for MOD files"),
+                            t,
+                            cx,
+                            |config| config.audio.amiga = !config.audio.amiga,
+                        ))
+                        .child(toggle(
+                            "channel scopes",
+                            config.audio.channel_scopes,
+                            Some("load a copy of the module per channel to drive its oscilloscope. Applies from the next module"),
+                            t,
+                            cx,
+                            |config| config.audio.channel_scopes = !config.audio.channel_scopes,
+                        )),
+                ),
+            )
+            .child(section("session", t))
+            .child(
+                line("on launch", t).child(
+                    chips()
+                        .child(toggle(
+                            "restore playlist",
+                            config.playback.restore_session,
+                            None,
+                            t,
+                            cx,
+                            |config| config.playback.restore_session = !config.playback.restore_session,
+                        ))
+                        .child(self.chip("open config.toml", false, t).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| this.on_open_config(&OpenConfig, window, cx)),
+                        )),
+                ),
+            )
+    }
+}
