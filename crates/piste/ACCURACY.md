@@ -16,6 +16,20 @@ render. "Closer" means a score at least 0.02 higher.
 | IT | it2play (Impulse Tracker 2.15, SB16 driver) | 116 | 10 | 103 | 3 |
 | S3M | st3play (Scream Tracker 3.21) | 22 | 1 | 20 | 1 |
 
+The same comparison on the XM, S3M and IT files outside the core corpus,
+mostly OpenMPT's and libxmp's test files, scored on sixth-octave spectra:
+
+| Format | Reference | Files | piste closer | Tied | libopenmpt closer |
+|---|---|---|---|---|---|
+| XM | ft2play | 143 | 32 | 107 | 4 |
+| S3M | st3play | 43 | 4 | 34 | 5 |
+| IT | it2play | 227 | 36 | 184 | 7 |
+
+S3M AdLib instruments play on an emulated OPL2 chip, ported from
+st3play's, which matches st3play sample for sample. On OpenMPT's AdLib
+tests piste's waveforms correlate 0.98 to 1.00 with st3play's, against
+0.005 to 0.09 for libopenmpt.
+
 How each format is scored:
 
 - **MOD** is scored on waveform correlation, so it must match sample for
