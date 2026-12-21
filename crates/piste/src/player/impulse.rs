@@ -137,12 +137,17 @@ impl Player {
         if note > NOTE_MAX {
             // Note off, cut or fade: an instrument number beside it only
             // recalls the default volume, unless "old effects" is on.
-            if number != 0 {
+            if number != 0 && self.quirks.has(Quirk::ModPlugLevels) {
                 let last = self.channels[channel].last_note;
                 let sample = self.sample_number(module, number, last);
                 if let Some(sample) = module.samples.get(sample.wrapping_sub(1)) {
                     self.channels[channel].volume = sample.volume as i32;
                 }
+            } else if number != 0 {
+                // Impulse Tracker reads the number as a sample's, whatever
+                // the instrument holds; there being no such sample, the
+                // volume falls to nothing.
+                self.channels[channel].volume = module.samples.get(number - 1).map_or(0, |sample| sample.volume as i32);
             }
             if !module.old_effects {
                 number = 0;
