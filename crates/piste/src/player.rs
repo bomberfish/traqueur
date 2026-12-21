@@ -2204,6 +2204,13 @@ impl Player {
                 let hertz = crate::tables::PERIOD_CLOCK as u64 / period as u64;
                 let speed = (hertz << 16) / mix_rate as u64;
                 ((speed * mix_rate as u64) << (FRAC_BITS - 16)) / self.rate as u64
+            } else if module.format == Format::Xm
+                && matches!(module.type_name.as_str(), "xm" | "mo3")
+                && !self.quirks.has(Quirk::ModPlugPeriods)
+                && self.pitch_factor == 1.0
+            {
+                // FastTracker's mixer steps in sixteenths of sixteen bits.
+                ((frequency.max(0.0) * 65536.0 / self.rate as f64) as u64) << (FRAC_BITS - 16)
             } else if module.format == Format::It && !self.quirks.has(Quirk::ModPlugPeriods) {
                 // Impulse Tracker's mixers step through a sample in
                 // sixteenths of sixteen bits, from a frequency in whole
@@ -3872,9 +3879,9 @@ mod tests {
         assert_eq!(player.voices[0].cursor.increment, 11418 << (FRAC_BITS - 16));
         // Scream Tracker's from its clock over a whole period, 14317056 /
         // 1712 = 8362 Hz, stepped at its own 22000 Hz: 24909 steps there.
-        let mut module = module(Format::S3m, vec![note(61)]);
-        module.mix_rate = Some(22_000);
-        let mut player = Player::new(Song::new(module), 48_000);
+        let mut scream = module(Format::S3m, vec![note(61)]);
+        scream.mix_rate = Some(22_000);
+        let mut player = Player::new(Song::new(scream), 48_000);
         render(&mut player, 960);
         assert_eq!(player.voices[0].cursor.increment, ((24909u64 * 22_000) << (FRAC_BITS - 16)) / 48_000);
     }
