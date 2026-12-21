@@ -23,6 +23,16 @@ How each format is scored:
   - 29 of the 31 files score 0.95 or more with piste, against 2 with
     libopenmpt. libopenmpt keeps a PC clock, not the Amiga's, and drifts
     out of step within seconds.
+  - A second set of 34 files, OpenMPT's ProTracker tests and Aminet
+    songs, was scored the same way. piste is closer on 33 and tied on
+    one; 31 of the 34 score 0.95 or more, against 2 with libopenmpt.
+    The clone renders them with 128 KB samples, as piste plays them.
+  - The ProTracker behaviour this covers includes per-channel finetune,
+    its vibrato table worked in whole periods, glide targets that stick,
+    sample offsets that stack, arpeggios that wrap into the next
+    finetune's table, delayed notes that never play but still set the
+    period, and a loop from the sample's start playing the whole sample
+    first.
   - 17 more files were left out: test files the clone cannot read,
     His Master's NoiseTracker files (it reads their finetune its own way),
     and ModPlug's packed samples, which ProTracker cannot decode.
