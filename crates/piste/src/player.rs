@@ -3631,6 +3631,28 @@ mod tests {
     }
 
     #[test]
+    fn impulse_tracker_glides_onto_another_sample_start_the_filter_afresh() {
+        // Without instruments: a filtered note, the filter opened wide,
+        // then a glide onto sample 2.
+        let glide = Cell { note: 61, instrument: 2, effect: 7, param: 1, ..Cell::default() };
+        let mut module = module(Format::It, vec![note(61), Cell::default(), glide]);
+        module.samples.push(module.samples[0].clone());
+        let mut player = Player::new(Song::new(module), 48_000);
+        let speed = player.speed as usize;
+        player.channels[0].cutoff = 32;
+        render(&mut player, 960 * speed);
+        assert!(player.voices[0].filter.enabled);
+        // Opening it wide while the note sounds leaves it as it was...
+        player.channels[0].cutoff = 127;
+        render(&mut player, 960 * speed);
+        assert!(player.voices[0].filter.enabled);
+        // ...but the new sample is a new note to the mixer.
+        render(&mut player, 960 * speed);
+        assert_eq!(player.voices[0].sample, 1);
+        assert!(!player.voices[0].filter.enabled);
+    }
+
+    #[test]
     fn a_glide_with_nothing_sounding_is_a_plain_note_to_impulse_tracker() {
         // A note, a cut, then a note with a portamento (G01).
         let cut = Cell { note: NOTE_CUT, ..Cell::default() };

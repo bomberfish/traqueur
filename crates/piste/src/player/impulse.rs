@@ -173,7 +173,14 @@ impl Player {
                 state.waiting_instrument = 0;
                 // A glide onto another sample starts that sample from its top.
                 if before != state.sample_number {
-                    self.voices[channel].cursor.position = 0;
+                    let voice = &mut self.voices[channel];
+                    voice.cursor.position = 0;
+                    // Without instruments it is a new note to the mixer,
+                    // too: the filter forgets its past, and whether to
+                    // filter at all is asked again.
+                    if glide && !instruments {
+                        voice.filter = Default::default();
+                    }
                 }
             }
         }
