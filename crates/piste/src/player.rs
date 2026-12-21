@@ -185,6 +185,20 @@ pub(crate) fn plays_backwards(module: &Module) -> bool {
         })
 }
 
+/// A voice as it sounds at the moment, for working out what a song plays.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sounding {
+    /// The pattern channel it belongs to (past the last for an audition).
+    pub channel: usize,
+    /// Index into the module's samples.
+    pub sample: usize,
+    /// Sample frames played a second, tuning, slides and the pitch factor
+    /// included: the sample's own speed at C-5 is a C.
+    pub rate: f64,
+    /// Its gain, left and right together: for comparing voices.
+    pub level: f32,
+}
+
 /// Plays a [`Song`].
 pub struct Player {
     song: Arc<Song>,
@@ -254,6 +268,9 @@ pub struct Player {
     /// The right channel of a stereo sample being mixed.
     scratch_right: Vec<f32>,
     frames_left: u32,
+    /// Rows begun since the last seek, and frames played of the latest.
+    rows_begun: u64,
+    row_frames: u64,
     /// Song time in seconds: nominal, so unaffected by the tempo factor.
     seconds: f64,
     random: u32,
@@ -417,6 +434,8 @@ impl Player {
             scratch: vec![0.0; CHUNK],
             scratch_right: vec![0.0; CHUNK],
             frames_left: 0,
+            rows_begun: 0,
+            row_frames: 0,
             seconds: 0.0,
             random: 0x1234_5678,
             audition: None,
@@ -534,6 +553,34 @@ impl Player {
         self.channels.get(channel).map_or([0.0; 2], |channel| channel.level)
     }
 
+    /// The sample voices sounding now, as of the latest tick. (Not the
+    /// AdLib chip's.)
+    pub fn voices_sounding(&self) -> impl Iterator<Item = Sounding> + '_ {
+        let rate = self.rate as f64 / (1u64 << FRAC_BITS) as f64;
+        self.voices.iter().filter(|voice| voice.active && !voice.dying).filter_map(move |voice| {
+            let level = voice.gains.target_left.abs() + voice.gains.target_right.abs();
+            (level > 0.0 && voice.cursor.increment > 0).then(|| Sounding {
+                channel: voice.channel,
+                sample: voice.sample,
+                rate: voice.cursor.increment as f64 * rate,
+                level,
+            })
+        })
+    }
+
+    /// Rows begun since the player started or last moved: a row played
+    /// again by a row delay counts once. Together with
+    /// [`frames_into_row`](Self::frames_into_row), a clock for keeping
+    /// time with the music, exact to the frame.
+    pub fn rows_begun(&self) -> u64 {
+        self.rows_begun
+    }
+
+    /// Frames rendered (or skipped) since the latest row began.
+    pub fn frames_into_row(&self) -> u64 {
+        self.row_frames
+    }
+
     // ---- positioning --------------------------------------------------------------
 
     /// Starts afresh at a row. Notes that would still be ringing from
@@ -547,23 +594,45 @@ impl Player {
     pub fn seek_seconds(&mut self, seconds: f64) {
         self.reset(0, 0);
         let seconds = seconds.max(0.0);
-        let song = self.song.clone();
         while !self.ended && self.seconds < seconds {
-            let mut frames = self.next_tick() as usize;
-            // (In steps, where synthetic voices change waveform.)
-            loop {
-                let count = self.frames_to_wave_change(&song, frames);
-                let count = self.frames_to_swap(&song, count);
-                self.advance_voices(count as u64);
-                self.swap_samples(&song, count);
-                self.change_waves(&song, count);
-                frames -= count;
-                if frames == 0 {
-                    break;
-                }
-            }
+            self.skip_tick();
         }
         self.frames_left = 0;
+    }
+
+    /// Plays the next tick with the mixer off, as seeking does, and returns
+    /// how many frames it lasts: 0 once the song has ended. What is left
+    /// of a tick that was being rendered is passed over first. For reading
+    /// a song through quickly, with [`voices_sounding`](Self::voices_sounding).
+    pub fn skip_tick(&mut self) -> u32 {
+        let song = self.song.clone();
+        if self.frames_left > 0 {
+            let rest = std::mem::take(&mut self.frames_left);
+            self.skip_frames(&song, rest as usize);
+        }
+        if self.ended {
+            return 0;
+        }
+        let frames = self.next_tick();
+        self.skip_frames(&song, frames as usize);
+        frames
+    }
+
+    /// Moves the voices on by `frames` without mixing them.
+    fn skip_frames(&mut self, song: &Song, mut frames: usize) {
+        self.row_frames += frames as u64;
+        // (In steps, where synthetic voices change waveform.)
+        loop {
+            let count = self.frames_to_wave_change(song, frames);
+            let count = self.frames_to_swap(song, count);
+            self.advance_voices(count as u64);
+            self.swap_samples(song, count);
+            self.change_waves(song, count);
+            frames -= count;
+            if frames == 0 {
+                break;
+            }
+        }
     }
 
     /// Runs the sequencer to the end of the song with no voices at all and
@@ -602,6 +671,8 @@ impl Player {
         self.row_started = false;
         self.row_done = false;
         self.frames_left = 0;
+        self.rows_begun = 0;
+        self.row_frames = 0;
         self.seconds = 0.0;
         self.audition = None;
         // A fresh chip, as Scream Tracker sets it up to play.
@@ -726,6 +797,7 @@ impl Player {
             }
             produced += count;
             self.frames_left -= count as u32;
+            self.row_frames += count as u64;
         }
         produced
     }
@@ -1061,6 +1133,8 @@ impl Player {
                 continue;
             }
             self.row_started = true;
+            self.rows_begun += 1;
+            self.row_frames = 0;
             for channel in 0..self.channels.len() {
                 let cell = pattern.cells.get(self.row * module.channels + channel).copied().unwrap_or_default();
                 self.channel_row(&song, channel, cell);
@@ -2348,6 +2422,60 @@ mod tests {
         cells[0].param = 0x01;
         cells[0].effect = EFFECT_ECHO_SWITCH;
         assert_eq!(with_echo(cells), plain);
+    }
+
+    #[test]
+    fn the_row_clock_counts_rows_and_frames_exactly() {
+        // Speed 6 at 125: rows of 6 ticks of 960 frames at 48 kHz.
+        let mut cells = vec![note(61)];
+        cells.resize(8, Cell::default());
+        let mut player = Player::new(Song::new(module(Format::It, cells.clone())), 48_000);
+        assert_eq!((player.rows_begun(), player.frames_into_row()), (0, 0));
+        render(&mut player, 5_760 + 100);
+        assert_eq!((player.rows_begun(), player.frames_into_row()), (2, 100));
+        // In odd pieces, the same.
+        let mut player = Player::new(Song::new(module(Format::It, cells.clone())), 48_000);
+        for piece in [1, 777, 4_000, 1_082] {
+            render(&mut player, piece);
+        }
+        assert_eq!((player.rows_begun(), player.frames_into_row()), (2, 100));
+        // Skipping counts as rendering does, leftovers of a tick included.
+        let mut player = Player::new(Song::new(module(Format::It, cells)), 48_000);
+        render(&mut player, 500);
+        assert_eq!(player.skip_tick(), 960);
+        assert_eq!((player.rows_begun(), player.frames_into_row()), (1, 1_920));
+        player.seek(0, 3);
+        assert_eq!((player.rows_begun(), player.frames_into_row()), (0, 0));
+    }
+
+    #[test]
+    fn skipping_a_song_through_matches_its_duration_and_reports_its_voices() {
+        let mut cells = vec![note(61), Cell::default(), note(68)];
+        cells.resize(16, Cell::default());
+        let song = Song::new(module(Format::It, cells));
+        let mut player = Player::new(song.clone(), 48_000);
+        let mut rates = Vec::new();
+        let mut frames = 0u64;
+        loop {
+            let tick = player.skip_tick();
+            if tick == 0 {
+                break;
+            }
+            frames += tick as u64;
+            if player.tick == 1 {
+                rates.push(player.voices_sounding().map(|voice| (voice.sample, voice.rate.round())).collect::<Vec<_>>());
+            }
+        }
+        assert!((frames as f64 / 48_000.0 - song.duration()).abs() < 1e-6);
+        assert_eq!(player.rows_begun(), 16);
+        // C-5 plays the sample at its own speed; G-5 a fifth above.
+        assert_eq!(rates[0], [(0, 8363.0)]);
+        assert_eq!(rates[2], [(0, (8363.0 * 2f64.powf(7.0 / 12.0)).round())]);
+        // The pitch factor shows.
+        let mut player = Player::new(song, 48_000);
+        player.set_pitch_factor(2.0);
+        player.skip_tick();
+        assert_eq!(player.voices_sounding().next().map(|voice| voice.rate.round()), Some(16_726.0));
     }
 
     #[test]
