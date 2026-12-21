@@ -81,7 +81,7 @@ impl EnvelopeCursor {
             (Some((start, end)), _) if !released => (tick_of(start), tick_of(end).saturating_add(1)),
             (_, Some((start, end))) => (tick_of(start), tick_of(end).saturating_add(1)),
             _ => {
-                ended = position > last.tick;
+                ended = position >= last.tick;
                 (last.tick, last.tick)
             }
         };
@@ -144,6 +144,10 @@ pub(super) struct Voice {
     pub sample: usize,
     /// One-based; 0 when the module has no instruments.
     pub instrument: usize,
+    /// The instrument whose global volume the note keeps, where that is
+    /// not `instrument`: Impulse Tracker works a note's level out as it
+    /// starts.
+    pub level_instrument: Option<usize>,
     pub pattern_note: u8,
     /// Playing the sample's sustain layout.
     pub in_sustain: bool,
@@ -356,11 +360,13 @@ mod tests {
     }
 
     #[test]
-    fn impulse_tracker_envelopes_end_a_tick_after_their_last_point() {
+    fn impulse_tracker_envelopes_end_on_their_last_point() {
+        // Impulse Tracker learns that the envelope has ended as it reads
+        // the last point.
         let envelope = envelope(&[(0, 64), (2, 0)]);
         let mut cursor = EnvelopeCursor::default();
         let steps: Vec<(f32, bool)> = (0..4).map(|_| cursor.step(&envelope, false, false)).collect();
-        assert_eq!(steps, [(64.0, false), (32.0, false), (0.0, false), (0.0, true)]);
+        assert_eq!(steps, [(64.0, false), (32.0, false), (0.0, true), (0.0, true)]);
     }
 
     #[test]

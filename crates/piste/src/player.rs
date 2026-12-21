@@ -2115,7 +2115,11 @@ impl Player {
             voice.cursor.increment = (step * (1u64 << FRAC_BITS) as f64) as u64;
 
             // Level.
-            let instrument_volume = instrument.map_or(1.0, |instrument| instrument.global_volume as f32 / 128.0);
+            let level_instrument = match voice.level_instrument {
+                Some(number) => number.checked_sub(1).and_then(|at| module.instruments.get(at)),
+                None => instrument,
+            };
+            let instrument_volume = level_instrument.map_or(1.0, |instrument| instrument.global_volume as f32 / 128.0);
             let swing = (64 + voice.volume_swing).clamp(0, 128) as f32 / 64.0;
             // Impulse Tracker's swing may also raise a note, as far as the
             // sample's and instrument's own volumes leave room.

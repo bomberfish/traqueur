@@ -379,6 +379,7 @@ impl Player {
         state.instrument = if instruments { number } else { 0 };
         // The note sounding takes the instrument's envelopes from here on,
         // whatever becomes of its sample.
+        let previous_instrument = self.voices[channel].instrument;
         self.voices[channel].instrument = state.instrument;
         if update_volume {
             state.volume = module.samples.get(sample.wrapping_sub(1)).map_or(0, |sample| sample.volume as i32);
@@ -465,6 +466,9 @@ impl Player {
             // the sample playing, with the other's volume and panning.
             state.volume = data.volume as i32;
             self.default_pan(channel, None, Some(data));
+            // The level stays the old instrument's.
+            let voice = &mut self.voices[channel];
+            voice.level_instrument = voice.level_instrument.or(Some(previous_instrument));
             return;
         }
 
