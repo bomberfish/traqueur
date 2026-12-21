@@ -326,6 +326,12 @@ pub fn load(data: &[u8]) -> Result<Module> {
         // A mono mix is that much quieter: 8/11, rounded.
         mix_volume = (mix_volume * 8 + 5) / 11;
     }
+    // Scream Tracker mixes for the Sound Blaster at 22000 Hz in stereo and
+    // 43478 Hz in mono, and steps through samples in sixteenths of sixteen
+    // bits at that rate.
+    if st3 {
+        module.mix_rate = Some(if stereo { 22000 } else { 43478 });
+    }
 
     // Channels.
     let mut adlib_channel = [false; 32];

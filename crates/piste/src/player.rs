@@ -2196,7 +2196,15 @@ impl Player {
             };
             let frequency = self.frequency(module, period, voice.c5_speed) * self.pitch_factor;
             let step = (frequency / self.rate as f64).clamp(0.0, 1024.0);
-            voice.cursor.increment = if module.format == Format::It && !self.quirks.has(Quirk::ModPlugPeriods) {
+            let scream = module.format == Format::S3m && module.pitch == Pitch::Family && self.quirks.has(Quirk::St3PeriodLimits);
+            voice.cursor.increment = if let (true, Some(mix_rate)) = (scream && period >= 1.0 && self.pitch_factor == 1.0, module.mix_rate) {
+                // Scream Tracker's from a frequency in whole hertz, its
+                // clock over a whole period, then in sixteenths of sixteen
+                // bits at its own mixing rate: the pitch that comes out.
+                let hertz = crate::tables::PERIOD_CLOCK as u64 / period as u64;
+                let speed = (hertz << 16) / mix_rate as u64;
+                ((speed * mix_rate as u64) << (FRAC_BITS - 16)) / self.rate as u64
+            } else if module.format == Format::It && !self.quirks.has(Quirk::ModPlugPeriods) {
                 // Impulse Tracker's mixers step through a sample in
                 // sixteenths of sixteen bits, from a frequency in whole
                 // hertz: over a long note the small shortfall adds up.
@@ -3862,10 +3870,13 @@ mod tests {
         let mut player = Player::new(Song::new(module(Format::It, vec![note(61)])), 48_000);
         render(&mut player, 960);
         assert_eq!(player.voices[0].cursor.increment, 11418 << (FRAC_BITS - 16));
-        // Other formats keep the finer step.
-        let mut player = Player::new(Song::new(module(Format::S3m, vec![note(61)])), 48_000);
+        // Scream Tracker's from its clock over a whole period, 14317056 /
+        // 1712 = 8362 Hz, stepped at its own 22000 Hz: 24909 steps there.
+        let mut module = module(Format::S3m, vec![note(61)]);
+        module.mix_rate = Some(22_000);
+        let mut player = Player::new(Song::new(module), 48_000);
         render(&mut player, 960);
-        assert_ne!(player.voices[0].cursor.increment & 0xFFFF, 0);
+        assert_eq!(player.voices[0].cursor.increment, ((24909u64 * 22_000) << (FRAC_BITS - 16)) / 48_000);
     }
 
     #[test]

@@ -575,6 +575,9 @@ pub struct Module {
     pub mix_volume: u8,
     /// IT stereo separation, 0..=128.
     pub pan_separation: u8,
+    /// The rate the tracker itself mixed at, where its pitches were worked
+    /// out against it in whole steps: Scream Tracker's Sound Blaster mix.
+    pub mix_rate: Option<u32>,
     /// Pitch slides are linear in pitch (XM linear table, IT linear slides)
     /// rather than in Amiga periods.
     pub linear_slides: bool,
@@ -696,6 +699,7 @@ impl Module {
             global_volume: 128,
             mix_volume: 48,
             pan_separation: 128,
+            mix_rate: None,
             linear_slides: false,
             old_effects: false,
             compatible_gxx: false,
