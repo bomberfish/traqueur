@@ -278,3 +278,23 @@ mod tests {
         assert_eq!(delta.decode(&[1, 1, 2, 2], 2), (vec![0x0100, 0x0200], vec![0x0200, 0x0400]));
     }
 }
+
+/// ModPlug's 4-bit packing of 8-bit samples: a table of sixteen steps, then
+/// half a byte a frame, low half first, each naming the step to take from
+/// the frame before. Returns `frames` frames (silence where the data runs
+/// out) and whether the data was all there.
+pub fn modplug_adpcm(table: &[u8], packed: &[u8], frames: usize) -> (Vec<i16>, bool) {
+    let mut data = Vec::with_capacity(frames + 1);
+    let mut value = 0i8;
+    if table.len() == 16 {
+        for byte in packed {
+            for step in [byte & 15, byte >> 4] {
+                value = value.wrapping_add(table[step as usize] as i8);
+                data.push((value as i16) << 8);
+            }
+        }
+    }
+    let complete = data.len() >= frames;
+    data.resize(frames, 0);
+    (data, complete)
+}

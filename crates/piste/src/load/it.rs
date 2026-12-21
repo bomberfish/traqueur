@@ -1069,20 +1069,11 @@ fn read_sample(file: &Reader, offset: usize, song: &Header, origin: &Origin, fra
                     // naming the step to take from the frame before.
                     let table = reader.bytes_lenient(16);
                     let packed = reader.bytes_lenient(frames.div_ceil(2));
-                    let mut data = Vec::with_capacity(frames + 1);
-                    let mut value = 0i8;
-                    if !stereo && table.len() == 16 {
-                        for byte in packed {
-                            for step in [byte & 15, byte >> 4] {
-                                value = value.wrapping_add(table[step as usize] as i8);
-                                data.push((value as i16) << 8);
-                            }
-                        }
-                    }
-                    if data.len() < frames {
+                    let (data, complete) =
+                        crate::load::reader::modplug_adpcm(if stereo { &[] } else { table }, packed, frames);
+                    if !complete {
                         loaded.warning = Some("ADPCM data cut short");
                     }
-                    data.resize(frames, 0);
                     sample.data = data;
                     loaded.adpcm = true;
                 } else {

@@ -491,11 +491,16 @@ fn load_signed(data: &[u8]) -> Result<Module> {
                 // ModPlug's 4-bit packing: a 16-byte table, then a nibble
                 // per sample.
                 let next = reader.pos() + 5 + 16 + length.div_ceil(2);
-                seek_lenient(&mut reader, next);
-                sample_data = vec![0; length];
-                if warnings.is_empty() {
-                    warnings.push("ADPCM-packed samples are not supported and will be silent".to_string());
+                let magic_end = reader.pos() + 5;
+                seek_lenient(&mut reader, magic_end);
+                let table = reader.bytes_lenient(16);
+                let packed = reader.bytes_lenient(length.div_ceil(2));
+                let (data, complete) = crate::load::reader::modplug_adpcm(table, packed, length);
+                sample_data = data;
+                if !complete && warnings.is_empty() {
+                    warnings.push("An ADPCM-packed sample is cut short.".to_string());
                 }
+                seek_lenient(&mut reader, next);
             } else {
                 let next = reader.pos() + length;
                 // ProTracker plays a loop that runs past the end of its

@@ -405,9 +405,12 @@ pub fn load(data: &[u8]) -> Result<Module> {
             padding_left -= frames.saturating_sub(present);
             if packed {
                 // ModPlug's 4-bit packing.
-                sample.data = vec![0; frames];
-                if !adpcm_warned {
-                    module.warnings.push("ADPCM-packed samples are not supported and will be silent".to_string());
+                let table = source.bytes_lenient(16);
+                let packed = source.bytes_lenient((instrument.length as usize).div_ceil(2));
+                let (data, complete) = crate::load::reader::modplug_adpcm(table, packed, instrument.length as usize);
+                sample.data = data;
+                if !complete && !adpcm_warned {
+                    module.warnings.push("An ADPCM-packed sample is cut short.".to_string());
                     adpcm_warned = true;
                 }
             } else {
