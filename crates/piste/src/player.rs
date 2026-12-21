@@ -1963,6 +1963,20 @@ mod tests {
         assert_eq!(play(false), [20, 40, 52, 60, 52]);
         // "Old effects": still on the first tick, twice as deep, inverted.
         assert_eq!(play(true), [0, -44, -84, -108, -120]);
+
+        // ModPlug Tracker's own vibrato starts at the bottom of its swing.
+        let mut module = module(Format::It, cells.clone());
+        module.linear_slides = true;
+        module.quirks.set(Quirk::ModPlugOscillators);
+        let mut player = Player::new(Song::new(module), 48_000);
+        run(&mut player, 6);
+        let rises: Vec<i32> = (0..5)
+            .map(|_| {
+                player.next_tick();
+                -player.channels[0].vibrato_delta
+            })
+            .collect();
+        assert_eq!(rises, [-59, -54, -42, -22, 0]);
     }
 
     #[test]

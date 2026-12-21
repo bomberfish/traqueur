@@ -61,6 +61,11 @@ pub enum Quirk {
     /// does a break, and leaving the pattern by a break or jump forgets
     /// every loop that was running.
     ModPlugLoops,
+    /// ModPlug Tracker, playing an IT file: vibrato, tremolo and panbrello
+    /// keep its MOD player's coarser waveforms, read before they move on;
+    /// a vibrato starts a quarter of the way round and downwards, and a
+    /// panbrello lets go of the panning as soon as it stops.
+    ModPlugOscillators,
     /// ModPlug Tracker: Impulse Tracker's linear slides are worked out on
     /// whole Amiga periods, which are coarse in the high octaves: notes
     /// there sit a few cents off, and slides move in larger steps.
@@ -73,7 +78,7 @@ pub enum Quirk {
 }
 
 impl Quirk {
-    pub const ALL: [Quirk; 18] = [
+    pub const ALL: [Quirk; 19] = [
         Quirk::VblankTiming,
         Quirk::VblankSuspect,
         Quirk::TempoOnSecondTick,
@@ -90,6 +95,7 @@ impl Quirk {
         Quirk::ModPlugLevels,
         Quirk::OneLoopAtATime,
         Quirk::ModPlugLoops,
+        Quirk::ModPlugOscillators,
         Quirk::ModPlugPeriods,
         Quirk::ModPlugPingPong,
     ];
@@ -113,6 +119,7 @@ impl Quirk {
             Quirk::ModPlugLevels => "modplug levels",
             Quirk::OneLoopAtATime => "one loop at a time",
             Quirk::ModPlugLoops => "modplug pattern loops",
+            Quirk::ModPlugOscillators => "modplug vibrato",
             Quirk::ModPlugPeriods => "modplug periods",
             Quirk::ModPlugPingPong => "modplug ping-pong",
         }

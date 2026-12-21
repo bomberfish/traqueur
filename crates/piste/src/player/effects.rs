@@ -361,6 +361,7 @@ impl Player {
         // Impulse Tracker's oscillators run on the first tick too; what
         // "old effects" changes about that is in their own code.
         let every_tick = format == Format::It;
+        let impulse_waves = format == Format::It && !self.quirks.has(Quirk::ModPlugOscillators);
         let rule = self.slides(module);
         let row = self.row;
         let fx = self.channels[channel].fx;
@@ -448,9 +449,9 @@ impl Player {
             }
             // Impulse Tracker has four waveforms and takes any other
             // number for the first.
-            Fx::VibratoWave(p) if format == Format::It => state.vibrato_wave = if p < 4 { p } else { 0 },
-            Fx::TremoloWave(p) if format == Format::It => state.tremolo_wave = if p < 4 { p } else { 0 },
-            Fx::PanbrelloWave(p) if format == Format::It => {
+            Fx::VibratoWave(p) if impulse_waves => state.vibrato_wave = if p < 4 { p } else { 0 },
+            Fx::TremoloWave(p) if impulse_waves => state.tremolo_wave = if p < 4 { p } else { 0 },
+            Fx::PanbrelloWave(p) if impulse_waves => {
                 state.panbrello_wave = if p < 4 { p } else { 0 };
                 state.panbrello_position = 0;
             }

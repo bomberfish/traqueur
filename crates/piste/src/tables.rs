@@ -127,6 +127,24 @@ pub(crate) fn impulse_waveform(kind: u8, position: u8, random: &mut u32) -> i32 
     }
 }
 
+/// ModPlug Tracker's oscillator waveforms, from its MOD player: 64 steps
+/// to the cycle and an amplitude of 127, the ramp starting from the middle.
+pub(crate) fn modplug_waveform(kind: u8, position: u8, random: &mut u32) -> i32 {
+    let position = (position & 63) as i32;
+    match kind & 3 {
+        0 => sine((position * 4) as u8),
+        1 => (if position < 32 { 0 } else { 255 }) - position * 4,
+        2 => {
+            if position < 32 {
+                127
+            } else {
+                -127
+            }
+        }
+        _ => waveform(3, 0, random),
+    }
+}
+
 /// Volume change applied by the multi-retrigger effects (`Rxy`, `Qxy`).
 pub(crate) fn retrigger_volume(kind: u8, volume: i32) -> i32 {
     match kind & 15 {

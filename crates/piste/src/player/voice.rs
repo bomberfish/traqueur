@@ -58,7 +58,7 @@ impl EnvelopeCursor {
     /// The value last read from an Impulse Tracker envelope that is not
     /// moving, or `None` if it has not been read at all.
     pub fn held(&self, envelope: &Envelope) -> Option<f32> {
-        (self.tick > 0 && !envelope.points.is_empty()).then(|| value_at(envelope, self.tick - 1))
+        (self.tick > 0 && !envelope.points.is_empty()).then(|| value_at_impulse(envelope, self.tick - 1))
     }
 
     /// Impulse Tracker's envelope clock. `tick` is the position the next
@@ -85,8 +85,23 @@ impl EnvelopeCursor {
         }
         self.tick = position.saturating_add(1);
         self.ended = ended;
-        (value_at(envelope, position), ended)
+        (value_at_impulse(envelope, position), ended)
     }
+}
+
+/// An Impulse Tracker envelope's value at a tick. Where two points share
+/// a tick, the first of them is the value on that tick.
+fn value_at_impulse(envelope: &Envelope, tick: u16) -> f32 {
+    let points = &envelope.points;
+    let Some(last) = points.last() else { return 64.0 };
+    let Some(index) = points.iter().position(|point| point.tick >= tick) else { return last.value as f32 };
+    let b = points[index];
+    if b.tick == tick || index == 0 {
+        return b.value as f32;
+    }
+    let a = points[index - 1];
+    let along = (tick - a.tick) as f32 / (b.tick - a.tick).max(1) as f32;
+    a.value as f32 + (b.value as f32 - a.value as f32) * along
 }
 
 /// An envelope's value at a tick, between the two points around it.
@@ -316,6 +331,14 @@ mod tests {
         let mut cursor = EnvelopeCursor::default();
         let steps: Vec<(f32, bool)> = (0..4).map(|_| cursor.step(&envelope, false, false)).collect();
         assert_eq!(steps, [(64.0, false), (32.0, false), (0.0, false), (0.0, true)]);
+    }
+
+    #[test]
+    fn two_points_on_one_tick_give_impulse_tracker_the_first() {
+        let envelope = envelope(&[(0, 64), (0, 40), (4, 0)]);
+        let mut cursor = EnvelopeCursor::default();
+        let values: Vec<f32> = (0..3).map(|_| cursor.step(&envelope, false, false).0).collect();
+        assert_eq!(values, [64.0, 30.0, 20.0]);
     }
 
     #[test]

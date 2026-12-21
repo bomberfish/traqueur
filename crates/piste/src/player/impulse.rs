@@ -18,7 +18,7 @@ use crate::module::{
 };
 use crate::quirks::Quirk;
 use crate::song::Song;
-use crate::tables::impulse_waveform;
+use crate::tables::{impulse_waveform, modplug_waveform};
 
 fn is_note(note: u8) -> bool {
     (1..=NOTE_MAX).contains(&note)
@@ -59,6 +59,9 @@ impl Player {
     pub(super) fn impulse_cell(&mut self, module: &Module, channel: usize, cell: crate::module::Cell) -> crate::module::Cell {
         // A tremor mutes only on rows that have one.
         self.channels[channel].tremor_muted = false;
+        if self.quirks.has(Quirk::ModPlugOscillators) {
+            self.channels[channel].panbrello_hold = 0;
+        }
         if !self.quirks.has(Quirk::EmptyKeySwallowsCell) {
             return cell;
         }
@@ -621,6 +624,14 @@ impl Player {
             if state.vibrato_wave < 4 {
                 state.vibrato_position = 0;
             }
+            if self.quirks.has(Quirk::ModPlugOscillators) {
+                if state.vibrato_wave < 4 && !module.old_effects {
+                    state.vibrato_position = 0x10;
+                }
+                if state.tremolo_wave < 4 {
+                    state.tremolo_position = 0;
+                }
+            }
             let prepared = &song.waves[sample - 1];
             voice.active = !prepared.main.is_empty();
             voice.foreground = true;
@@ -772,6 +783,16 @@ impl Player {
         let first_tick = self.tick == 0;
         let linear = self.linear(module);
         let state = &mut self.channels[channel];
+        if self.quirks.has(Quirk::ModPlugOscillators) {
+            // ModPlug's own: read, then moved on, and upside down.
+            let wave = modplug_waveform(state.vibrato_wave, state.vibrato_position, &mut self.random);
+            let depth = state.vibrato_depth as i32;
+            state.vibrato_delta = wave * depth / if module.old_effects { 64 } else { 128 };
+            if !first_tick || !module.old_effects {
+                state.vibrato_position = state.vibrato_position.wrapping_add(state.vibrato_speed);
+            }
+            return;
+        }
         if !first_tick || !module.old_effects {
             state.vibrato_position = state.vibrato_position.wrapping_add(state.vibrato_speed.wrapping_mul(4));
         }
@@ -789,13 +810,18 @@ impl Player {
     /// One tick of tremolo: read, then moved on.
     pub(super) fn tremolo_impulse(&mut self, song: &Song, channel: usize) {
         let first_tick = self.tick == 0;
+        let modplug = self.quirks.has(Quirk::ModPlugOscillators);
         let state = &mut self.channels[channel];
-        let wave = impulse_waveform(state.tremolo_wave, state.tremolo_position, &mut self.random);
         // Impulse Tracker's volumes run four times finer than ours.
-        let fine = wave * state.tremolo_depth as i32 / 8;
+        let fine = if modplug {
+            modplug_waveform(state.tremolo_wave, state.tremolo_position, &mut self.random) * state.tremolo_depth as i32 / 16
+        } else {
+            impulse_waveform(state.tremolo_wave, state.tremolo_position, &mut self.random) * state.tremolo_depth as i32 / 8
+        };
         state.tremolo_delta = (fine + 2).div_euclid(4);
         if !first_tick || !song.module.old_effects {
-            state.tremolo_position = state.tremolo_position.wrapping_add(state.tremolo_speed.wrapping_mul(4));
+            let step = if modplug { state.tremolo_speed } else { state.tremolo_speed.wrapping_mul(4) };
+            state.tremolo_position = state.tremolo_position.wrapping_add(step);
         }
     }
 
@@ -803,6 +829,12 @@ impl Player {
     /// many ticks as the speed says.
     pub(super) fn panbrello_impulse(&mut self, channel: usize) {
         let state = &mut self.channels[channel];
+        if self.quirks.has(Quirk::ModPlugOscillators) {
+            let position = (state.panbrello_position.wrapping_add(0x10)) >> 2;
+            state.panbrello_hold = modplug_waveform(state.panbrello_wave, position, &mut self.random);
+            state.panbrello_position = state.panbrello_position.wrapping_add(state.panbrello_speed);
+            return;
+        }
         let wave = impulse_waveform(state.panbrello_wave, state.panbrello_position, &mut self.random);
         if state.panbrello_wave & 3 == 3 {
             if state.panbrello_position == 0 || state.panbrello_position >= state.panbrello_speed {
