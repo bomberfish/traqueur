@@ -111,10 +111,11 @@ impl Traqueur {
                         "interpolation",
                         None,
                         Some(match mode {
+                            Interpolation::Authentic => "authentic: as each song's own tracker played it on its own hardware: none for ProTracker (through the Amiga emulation) and Scream Tracker on a SoundBlaster, straight lines for Scream Tracker on a Gravis Ultrasound, FastTracker 2 and Impulse Tracker (the default)",
                             Interpolation::Nearest => "none: each sample value held until the next, as old trackers on the PC did; crunchy, with aliasing",
                             Interpolation::Linear => "linear: a straight line between sample values; smoother, a little dull at the top",
                             Interpolation::Cubic => "cubic: a curve through four sample values; smooth and cheap",
-                            Interpolation::Sinc => "sinc: an 8-tap windowed sinc filter; the cleanest, with the least aliasing (the default)",
+                            Interpolation::Sinc => "sinc: an 8-tap windowed sinc filter; the cleanest, with the least aliasing",
                         }),
                     ))
                     .on_mouse_down(

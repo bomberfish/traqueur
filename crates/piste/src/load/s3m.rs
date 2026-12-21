@@ -431,6 +431,10 @@ pub fn load(data: &[u8]) -> Result<Module> {
     // Gravis Ultrasound's memory; a file without any such address was
     // written by something else under its name.
     let gus = gus_addresses > 1;
+    // The Gravis Ultrasound interpolated in hardware.
+    if gus {
+        module.native_interpolation = crate::mixer::Interpolation::Linear;
+    }
     if st3 && any_samples && gus_addresses == 0 && header.cwtv != 0x1300 {
         tracker.clear();
     } else if st3 {

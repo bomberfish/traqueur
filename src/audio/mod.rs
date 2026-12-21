@@ -38,19 +38,27 @@ pub const BLOCK: usize = 256;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Interpolation {
+    /// As the music's own tracker played it, on its own hardware.
+    #[default]
+    Authentic,
     Nearest,
     Linear,
     Cubic,
-    #[default]
     Sinc,
 }
 
 impl Interpolation {
-    pub const ALL: [Interpolation; 4] =
-        [Interpolation::Nearest, Interpolation::Linear, Interpolation::Cubic, Interpolation::Sinc];
+    pub const ALL: [Interpolation; 5] = [
+        Interpolation::Authentic,
+        Interpolation::Nearest,
+        Interpolation::Linear,
+        Interpolation::Cubic,
+        Interpolation::Sinc,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
+            Interpolation::Authentic => "authentic",
             Interpolation::Nearest => "none",
             Interpolation::Linear => "linear",
             Interpolation::Cubic => "cubic",
@@ -60,10 +68,11 @@ impl Interpolation {
 
     fn to_piste(self) -> piste::Interpolation {
         match self {
+            // (Resolved per song where it is applied; sinc stands in.)
+            Interpolation::Authentic | Interpolation::Sinc => piste::Interpolation::Sinc,
             Interpolation::Nearest => piste::Interpolation::Nearest,
             Interpolation::Linear => piste::Interpolation::Linear,
             Interpolation::Cubic => piste::Interpolation::Cubic,
-            Interpolation::Sinc => piste::Interpolation::Sinc,
         }
     }
 }
@@ -140,7 +149,11 @@ impl Default for RenderSettings {
 
 impl RenderSettings {
     pub fn apply(&self, player: &mut Player) {
-        player.set_interpolation(self.interpolation.to_piste());
+        let interpolation = match self.interpolation {
+            Interpolation::Authentic => player.song().module.native_interpolation,
+            other => other.to_piste(),
+        };
+        player.set_interpolation(interpolation);
         player.set_stereo_separation(self.separation);
         player.set_ramping(self.ramping);
         player.set_quirks(self.quirks);

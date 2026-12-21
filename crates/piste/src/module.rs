@@ -457,6 +457,10 @@ pub struct Module {
     pub pan_law: PanLaw,
     /// How notes become pitch.
     pub pitch: Pitch,
+    /// How the tracker the music was written in, on the sound hardware it
+    /// was written for, read between sample frames: what "authentic"
+    /// playback uses.
+    pub native_interpolation: crate::mixer::Interpolation,
     /// IT: the song's own MIDI macros, when it brings any.
     pub macros: Option<Macros>,
     /// The quirks of the tracker that made the file.
@@ -513,6 +517,13 @@ impl Module {
             amiga: false,
             pan_law: if format == Format::Xm { PanLaw::EqualPower } else { PanLaw::Linear },
             pitch: Pitch::Family,
+            // ProTracker on Paula and Scream Tracker on a SoundBlaster held
+            // each frame; FastTracker 2 and Impulse Tracker's own drivers
+            // drew straight lines between them.
+            native_interpolation: match format {
+                Format::Mod | Format::S3m => crate::mixer::Interpolation::Nearest,
+                Format::Xm | Format::It => crate::mixer::Interpolation::Linear,
+            },
             macros: None,
             quirks: crate::quirks::Quirks::of(format),
             rows_per_beat: 4,

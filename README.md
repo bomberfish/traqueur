@@ -134,7 +134,7 @@ wide_gamut = true         # the default theme in Display P3 where the display ha
 
 [audio]
 volume = 1.0
-interpolation = "sinc"   # nearest, linear, cubic, sinc
+interpolation = "authentic"  # authentic, nearest, linear, cubic, sinc
 separation = 100         # stereo separation, 0 (mono) to 200
 ramping = true           # smooth volume changes to avoid clicks
 quirks = true            # imitate each tracker's habits
