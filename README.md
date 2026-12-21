@@ -25,10 +25,22 @@ The replayer is `piste`, a crate in this repository (`crates/piste`): no
 dependencies, `#![forbid(unsafe_code)]`, and fast enough to render a
 module several hundred to a few thousand times faster than real time.
 
-FORMATS
+| | |
+| --- | --- |
+| ProTracker and kin | MOD (31 and 15 instruments, FLT8, xCHN, WOW, PT36), Ice Tracker / SoundTracker 2.6 |
+| Scream Tracker | S3M, STM, STX |
+| FastTracker 2 | XM (1.02 to 1.04) |
+| Impulse Tracker | IT (compressed samples, instruments, filters), MO3 (lossless samples) |
+| Amiga | OctaMED (MMD0 to MMD3), Oktalyzer, DigiBooster Pro, Digi Booster, Digital Tracker, SoundFX, Digital Symphony, IMS |
+| PC | Composer 669, ASYLUM and DSMI AMF, DSIK, Farandole, General Digital Music, Imago Orpheus, J2B, DigiTrakker, MultiTracker, Epic MASI, PolyTracker, Real Tracker, UltraTracker |
+
+Every format is translated on loading into the rules of one of four
+families (ProTracker, Scream Tracker 3, FastTracker 2, Impulse Tracker)
+and played by one core. Unreal music packages (UMX) and gzipped modules
+open too.
 
 Files packed with PowerPacker, XPK (SQSH) or MMCMP are unpacked on the
-way in.
+way in. Formats are recognised by content, not by file name.
 
 Playback is checked against libopenmpt, file by file: the same rows at
 the same moments, and the same sound. Nothing of libopenmpt is linked or

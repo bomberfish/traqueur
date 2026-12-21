@@ -19,6 +19,7 @@ mod wave;
 pub use load::LoadError;
 pub use mixer::Interpolation;
 pub use module::{Format, Module};
+pub use load::EXTENSIONS;
 pub use paula::Amiga;
 pub use quirks::{Quirk, Quirks};
 pub use player::Player;

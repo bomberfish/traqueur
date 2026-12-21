@@ -2,6 +2,14 @@
 
 pub mod amf;
 pub mod amiga;
+mod amigakit;
+pub mod dbm;
+pub mod digi;
+pub mod dtm;
+pub mod ice;
+pub mod okt;
+pub mod pt36;
+pub mod sfx;
 mod chunk;
 mod common;
 pub mod composer669;
@@ -59,6 +67,20 @@ fn settle_quirks(module: &mut Module) {
     }
 }
 
+/// File name extensions (and, in the Amiga's habit, prefixes) of the files
+/// this crate loads, lower case. A convenience for file pickers: loading
+/// itself goes by content, never by name.
+pub const EXTENSIONS: &[&str] = &[
+    // The four formats the rule families are named for, and their kin.
+    "mod", "nst", "m15", "stk", "wow", "pt36", "ice", "st26", "s3m", "xm", "it", "mo3",
+    // Amiga trackers.
+    "med", "mmd0", "mmd1", "mmd2", "mmd3", "okt", "okta", "dbm", "dtm", "digi", "sfx", "sfx2", "dsym", "ims",
+    // PC trackers.
+    "669", "amf", "dsm", "far", "gdm", "imf", "j2b", "mdl", "mtm", "psm", "ptm", "rtm", "stm", "stx", "ult",
+    // Packed and wrapped.
+    "umx", "mdz", "s3z", "xmz", "itz",
+];
+
 /// How many containers deep a module may sit: a packed file inside a
 /// package, say.
 const MAX_NESTING: usize = 2;
@@ -110,9 +132,16 @@ fn load_plain(data: &[u8]) -> Result<Module> {
         imf::load,
         amf::load,
         med::load,
+        okt::load,
+        dbm::load,
+        dtm::load,
+        digi::load,
+        pt36::load,
         stm::load_stx,
         stm::load,
         // No signature from here on: recognised by their headers making sense.
+        ice::load,
+        sfx::load,
         composer669::load,
         ims::load,
         amiga::load,

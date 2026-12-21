@@ -258,7 +258,7 @@ pub fn overview(song: &Arc<Song>, buckets: usize) -> Option<Vec<[f32; 2]>> {
 }
 
 /// File extensions of the formats piste plays.
-pub const EXTENSIONS: [&str; 4] = ["mod", "s3m", "xm", "it"];
+pub const EXTENSIONS: &[&str] = piste::EXTENSIONS;
 
 /// Recursively collects loadable modules from files and folders.
 pub fn collect_modules(paths: &[PathBuf]) -> Vec<PathBuf> {
