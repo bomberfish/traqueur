@@ -2302,6 +2302,24 @@ impl Player {
                     .and_then(|state| state.ft.global)
                     .filter(|_| voice.foreground && latching)
                     .map_or(global, |global| global as f32 / 128.0);
+            // FastTracker 2 works the level out in whole numbers: envelope,
+            // volume and fade (each to 64, 64 and 32768) over 2^18, then
+            // the global volume over 128, out of 256; its mixer then takes
+            // one off.
+            let level = if latching && voice.synth.gain() == 1.0 {
+                let envelope = (envelope_volume * 64.0).round() as i64;
+                let global = self
+                    .channels
+                    .get(voice.channel)
+                    .and_then(|state| state.ft.global)
+                    .filter(|_| voice.foreground)
+                    .map_or((global * 64.0).round() as i64, |global| global as i64 / 2);
+                let level = (envelope * voice.volume.clamp(0, 64) as i64 * (fade.max(0) as i64 / 2)) >> 18;
+                let level = (level * global) >> 7;
+                (level - 1).max(0) as f32 / 256.0
+            } else {
+                level
+            };
             // A note cut keeps the last it had.
             if !voice.dying {
                 voice.final_volume = (level * 128.0).clamp(0.0, 128.0) as u8;
