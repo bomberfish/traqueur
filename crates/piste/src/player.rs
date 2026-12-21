@@ -2275,6 +2275,23 @@ impl Player {
                 left = amplitude * 0.5;
                 right = -amplitude * 0.5;
             }
+            if module.format == Format::It && !self.quirks.has(Quirk::ModPlugLevels) && module.mix_volume > 0 && level > 0.0 {
+                // Impulse Tracker works out each side's volume in whole
+                // steps, (pan * mix volume * volume) >> 14 out of 16384, so a
+                // voice faded almost to nothing falls silent on a side.
+                let mix = module.mix_volume as i64;
+                let volume = (level * 32768.0).min(32768.0) as i64;
+                let full = (128 * mix) as f32;
+                let scale = master / 32768.0;
+                if voice.surround {
+                    let side = ((volume * mix) >> 9) as f32 / full * scale;
+                    (left, right) = (side, -side);
+                } else {
+                    let pan = (position * 64.0).round() as i64;
+                    left = (((64 - pan) * mix * volume) >> 14) as f32 / full * scale;
+                    right = ((pan * mix * volume) >> 14) as f32 / full * scale;
+                }
+            }
             let mut ramp = if voice.fresh { ramp_fresh } else { ramp_normal };
             // FastTracker: a change from one level to another, as an
             // envelope or a slide makes, is spread over the whole tick.
@@ -3868,6 +3885,24 @@ mod tests {
         assert_eq!(player.voices[0].final_volume, 64);
         render(&mut player, 960);
         assert_eq!(player.channels[0].cutoff, 64);
+    }
+
+    #[test]
+    fn impulse_tracker_silences_a_voice_whose_volume_rounds_to_nothing() {
+        // Global, sample and module volumes all at 1 of 64 or 128: well under
+        // one of Impulse Tracker's 16384 steps, so nothing comes out.
+        let mut quiet = module(Format::It, vec![note(61)]);
+        quiet.global_volume = 1;
+        quiet.samples[0].global_volume = 1;
+        quiet.samples[0].volume = 1;
+        let mut player = Player::new(Song::new(quiet.clone()), 48_000);
+        let (left, _) = render(&mut player, 4800);
+        assert!(left.iter().all(|&sample| sample == 0.0));
+        // Other formats keep the faint sound.
+        quiet.format = Format::S3m;
+        let mut player = Player::new(Song::new(quiet), 48_000);
+        let (left, _) = render(&mut player, 4800);
+        assert!(left.iter().any(|&sample| sample != 0.0));
     }
 
     #[test]
