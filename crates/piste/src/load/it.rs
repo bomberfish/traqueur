@@ -309,6 +309,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
         module.channel_settings.push(setting);
     }
 
+    let early_schism = (0x1000..=0x1050).contains(&header.cwtv);
     let mut total_cells = 0usize;
     let mut skipped = 0usize;
     for entry in &packed {
@@ -342,6 +343,11 @@ pub fn load(data: &[u8]) -> Result<Module> {
             if mask & 0x88 != 0 {
                 cell.effect = values.effect;
                 cell.param = values.param;
+                // Schism Tracker up to 0.50 took a global volume above the
+                // maximum for the maximum; Impulse Tracker ignores it.
+                if early_schism && cell.effect == 22 && cell.param > 0x80 {
+                    cell.param = 0x80;
+                }
             }
         });
         module.patterns.push(Pattern { rows, cells });

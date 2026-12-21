@@ -52,7 +52,7 @@ pub(super) enum Fx {
     PatternDelay(u8),
     /// Extra ticks on this row.
     FineDelay(u8),
-    /// 0..=128.
+    /// 0..=128; anything above is ignored.
     GlobalVolume(u8),
     GlobalVolSlide(u8),
     KeyOff(u8),
@@ -191,7 +191,7 @@ pub(super) fn decode(format: Format, effect: u8, parameter: u8) -> Fx {
                 19 => decode_special(parameter),
                 20 => Fx::Tempo(parameter),
                 21 => Fx::FineVibrato(parameter),
-                22 => Fx::GlobalVolume(if impulse { parameter.min(128) } else { parameter.min(64) * 2 }),
+                22 => Fx::GlobalVolume(if impulse { parameter } else { parameter.min(64) * 2 }),
                 23 => Fx::GlobalVolSlide(parameter),
                 24 if impulse => Fx::SetPan(parameter),
                 24 if parameter == 0xA4 => Fx::Surround(true),
@@ -409,7 +409,8 @@ impl Player {
             }
             Fx::Surround(on) => state.surround = on,
             Fx::LedFilter(on) => self.led_filter = on,
-            Fx::GlobalVolume(p) => self.global_volume = p as i32,
+            // Impulse Tracker ignores a global volume above the maximum.
+            Fx::GlobalVolume(p) if p <= 128 => self.global_volume = p as i32,
             Fx::ChannelVolume(p) => {
                 if p <= 64 {
                     state.channel_volume = p as i32;
@@ -712,9 +713,15 @@ impl Player {
                 };
             }
             Fx::NoteCut(at) => {
-                // Impulse Tracker treats a cut on tick 0 as one on tick 1.
+                // Impulse Tracker treats a cut on tick 0 as one on tick 1,
+                // and stops the note for good: a volume command after it
+                // has nothing to bring back.
                 if tick == (at as u32).max(1) {
-                    state.volume = 0;
+                    if format == Format::It {
+                        self.voices[channel].cut();
+                    } else {
+                        state.volume = 0;
+                    }
                 }
             }
             Fx::Tempo(p) if p < 0x20 && format == Format::It => {

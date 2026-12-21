@@ -1996,6 +1996,25 @@ mod tests {
     }
 
     #[test]
+    fn impulse_tracker_cuts_for_good_and_ignores_wild_global_volumes() {
+        // SC1, then a volume command: there is no note left to hear it.
+        let volume = Cell { vol_cmd: VolCmd::Volume, vol: 64, ..Cell::default() };
+        let mut cells = vec![Cell { effect: 19, param: 0xC1, ..note(61) }, volume];
+        cells.resize(4, Cell::default());
+        let mut player = Player::new(Song::new(module(Format::It, cells.clone())), 48_000);
+        render(&mut player, 9 * 960);
+        assert_eq!(sounding(&player), 0);
+        // V81 is no volume at all; V40 is half.
+        cells[0] = Cell { effect: 22, param: 0x81, ..note(61) };
+        cells[1] = effect(22, 0x40);
+        let mut player = Player::new(Song::new(module(Format::It, cells)), 48_000);
+        run(&mut player, 1);
+        assert_eq!(player.global_volume, 128);
+        run(&mut player, 6);
+        assert_eq!(player.global_volume, 64);
+    }
+
+    #[test]
     fn odd_modules_do_not_panic() {
         // Notes with no instrument, instruments that do not exist, wild
         // effects: all of it must render something or nothing, quietly.
