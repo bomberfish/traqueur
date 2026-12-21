@@ -322,6 +322,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
     } else {
         (master as u32 & 0x7F).max(16)
     };
+    let master_level = mix_volume;
     if !stereo {
         // A mono mix is that much quieter: 8/11, rounded.
         mix_volume = (mix_volume * 8 + 5) / 11;
@@ -464,6 +465,11 @@ pub fn load(data: &[u8]) -> Result<Module> {
         // The Ultrasound driver ignores the master volume.
         if gus {
             mix_volume = 48;
+        } else if !stereo {
+            // The Sound Blaster's mono mix puts every channel on both
+            // sides at the master volume, where in stereo each has one
+            // side to itself: twice as loud, heard in mono.
+            mix_volume = master_level * 2;
         }
     }
     // Scream Tracker's period limits are kept for files Scream Tracker
@@ -473,7 +479,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
         module.quirks.unset(crate::quirks::Quirk::St3PeriodLimits);
     }
     module.tracker = if tracker.is_empty() { "Unknown".to_string() } else { tracker };
-    module.mix_volume = mix_volume.min(128) as u8;
+    module.mix_volume = mix_volume.min(255) as u8;
 
     // Patterns: packed, 64 rows each.
     for pointer in pattern_pointers.iter().take(MAX_PATTERNS) {
@@ -785,14 +791,15 @@ mod tests {
         // Signed samples in the old format.
         let module = load_with(&|file| file.ffi = 1);
         assert_eq!(module.samples[0].data, [-0x8000, -0x7F00, -0x100, 0, 0x7F00, -0x7000]);
-        // Mono: every channel in the centre, and a quieter mix.
+        // Mono: every channel in the centre, and on Scream Tracker's own
+        // Sound Blaster mix every channel on both sides: twice the level.
         let module = load_with(&|file| {
             file.master_volume = 60;
             file.pan_table = None;
             file.instruments.clear();
         });
         assert!(module.channel_settings.iter().all(|channel| channel.pan == 128));
-        assert_eq!(module.mix_volume, 44);
+        assert_eq!(module.mix_volume, 120);
         assert_eq!(module.tracker, "Scream Tracker 3.20 - 3.21 (SB)");
         // Scream Tracker's loading quirks.
         let module = load_with(&|file| (file.speed, file.tempo, file.global_volume) = (255, 32, 0));

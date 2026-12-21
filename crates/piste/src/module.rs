@@ -570,8 +570,9 @@ pub struct Module {
     pub initial_tempo_fraction: u32,
     /// 0..=128.
     pub global_volume: u8,
-    /// 0..=128: the overall mixing level the file asks for (IT "mixing
-    /// volume", S3M master volume). 48 where the format has none.
+    /// The overall mixing level the file asks for (IT "mixing volume", S3M
+    /// master volume), 128 for full: 0..=128, but up to 254 for Scream
+    /// Tracker's mono Sound Blaster mix. 48 where the format has none.
     pub mix_volume: u8,
     /// IT stereo separation, 0..=128.
     pub pan_separation: u8,
