@@ -12,5 +12,7 @@ pub mod theme;
 pub mod time;
 pub mod track;
 pub mod ui;
+#[cfg(not(target_family = "wasm"))]
+pub mod video;
 #[cfg(target_family = "wasm")]
 pub(crate) mod web;

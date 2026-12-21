@@ -328,12 +328,18 @@ impl Global for Theme {}
 
 impl Theme {
     pub fn build(cfg: &Config, palette: Palette, font: SharedString) -> Theme {
+        Theme::build_for(cfg, palette, font, SURFACE_IS_P3)
+    }
+
+    /// Like [`Theme::build`], for a surface that is in Display P3 or not:
+    /// the window's, or a video's, which is always sRGB.
+    pub fn build_for(cfg: &Config, palette: Palette, font: SharedString, p3: bool) -> Theme {
         // Where the window is drawn in Display P3 (macOS), a colour's
         // numbers mean P3. Themes are written in sRGB, so their colours are
         // translated to look as they were meant to; the default theme's are
         // left as they are, which puts them in the wider gamut.
         let native = cfg.ui.wide_gamut && cfg.ui.theme == DEFAULT_THEME;
-        let translate = SURFACE_IS_P3 && !native;
+        let translate = p3 && !native;
         let c = |v: u32| if translate { Hsla::from(srgb_to_p3(v)) } else { Hsla::from(rgb(v)) };
         let size = cfg.ui.font_size.clamp(7.0, 40.0);
         let row = (size * cfg.ui.line_height.clamp(1.0, 2.5)).round();

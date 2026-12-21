@@ -161,12 +161,97 @@ pub struct PlaybackConfig {
     pub restore_session: bool,
 }
 
+/// The video codec of an exported video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoCodec {
+    /// H.264 in MP4: plays everywhere.
+    #[default]
+    H264,
+    /// HEVC (H.265) in MP4: smaller files.
+    Hevc,
+    /// Apple ProRes 422 in MOV, for editing.
+    Prores,
+}
+
+impl VideoCodec {
+    pub const ALL: [VideoCodec; 3] = [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Prores];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            VideoCodec::H264 => "h.264",
+            VideoCodec::Hevc => "hevc",
+            VideoCodec::Prores => "prores",
+        }
+    }
+
+    /// The file name extension of the container it goes in.
+    pub fn extension(self) -> &'static str {
+        match self {
+            VideoCodec::H264 | VideoCodec::Hevc => "mp4",
+            VideoCodec::Prores => "mov",
+        }
+    }
+}
+
+/// How much of the bit rate an exported video may spend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoQuality {
+    Low,
+    #[default]
+    Standard,
+    High,
+}
+
+impl VideoQuality {
+    pub const ALL: [VideoQuality; 3] = [VideoQuality::Low, VideoQuality::Standard, VideoQuality::High];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            VideoQuality::Low => "low",
+            VideoQuality::Standard => "standard",
+            VideoQuality::High => "high",
+        }
+    }
+}
+
+/// Options for exporting the oscilloscopes as a video.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoConfig {
+    /// The `ffmpeg` executable to use. Empty looks next to traqueur, then
+    /// on the `PATH`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub ffmpeg: String,
+    pub width: u32,
+    pub height: u32,
+    /// Frames per second.
+    pub fps: u32,
+    pub codec: VideoCodec,
+    pub quality: VideoQuality,
+}
+
+impl Default for VideoConfig {
+    fn default() -> Self {
+        VideoConfig {
+            ffmpeg: String::new(),
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            codec: VideoCodec::default(),
+            quality: VideoQuality::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub ui: UiConfig,
     pub audio: AudioConfig,
     pub playback: PlaybackConfig,
+    pub video: VideoConfig,
     /// Color overrides applied on top of the selected theme.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub colors: BTreeMap<String, String>,
