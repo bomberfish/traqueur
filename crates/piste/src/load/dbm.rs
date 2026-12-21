@@ -11,8 +11,8 @@
 //! The echo (the `DSPE` chunk, `Vxx` to `Zxx`) becomes the module's
 //! [`Echo`], as libopenmpt plays it.
 //!
-//! Not supported: backwards playback (`E3x`), a sample offset beside two
-//! other effects, and songs after the first in a file that holds several.
+//! Not supported: a sample offset beside two other effects, and songs
+//! after the first in a file that holds several.
 
 use crate::load::amigakit::{Cursor, Event, Fx, PADDING, chunk, chunks, clip_loop, decode_sample, text, write_effect};
 use crate::load::reader::{LoadError, Pcm, Result};
