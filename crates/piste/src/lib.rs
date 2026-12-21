@@ -12,6 +12,7 @@ mod paula;
 pub mod quirks;
 mod player;
 mod song;
+pub mod synth;
 mod tables;
 pub mod text;
 mod wave;

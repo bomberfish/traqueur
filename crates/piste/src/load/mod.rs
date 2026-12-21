@@ -8,6 +8,7 @@ pub mod composer669;
 pub mod dsm;
 pub mod dsym;
 pub mod far;
+pub mod fc;
 pub mod gdm;
 pub mod imf;
 pub mod mtm;
@@ -110,6 +111,7 @@ fn load_plain(data: &[u8]) -> Result<Module> {
         imf::load,
         amf::load,
         med::load,
+        fc::load,
         stm::load_stx,
         stm::load,
         // No signature from here on: recognised by their headers making sense.

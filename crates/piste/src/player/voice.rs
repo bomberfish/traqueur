@@ -113,6 +113,9 @@ pub(super) struct Voice {
 
     pub vibrato_position: u8,
     pub vibrato_depth: u32,
+
+    /// Where the voice is in its instrument's scripts, if it has any.
+    pub synth: super::synth::SynthVoice,
 }
 
 impl Voice {

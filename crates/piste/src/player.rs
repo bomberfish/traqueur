@@ -7,6 +7,7 @@
 //! module's flags.
 
 mod effects;
+mod synth;
 mod voice;
 
 use std::sync::Arc;
@@ -116,6 +117,8 @@ struct Channel {
     /// IT filter settings from `Zxx`, 0..=127.
     cutoff: u8,
     resonance: u8,
+    /// A slide that carries on from row to row (synthetic formats).
+    auto_slide: synth::AutoSlide,
     /// Level for the interface's meters.
     level: [f32; 2],
 }
@@ -361,9 +364,16 @@ impl Player {
     pub fn seek_seconds(&mut self, seconds: f64) {
         self.reset(0, 0);
         let seconds = seconds.max(0.0);
+        let song = self.song.clone();
         while !self.ended && self.seconds < seconds {
-            let frames = self.next_tick();
-            self.advance_voices(frames as u64);
+            let mut frames = self.next_tick() as usize;
+            // (In steps, where synthetic voices change waveform.)
+            while frames > 0 {
+                let count = self.frames_to_wave_change(&song, frames);
+                self.advance_voices(count as u64);
+                self.change_waves(&song, count);
+                frames -= count;
+            }
         }
         self.frames_left = 0;
     }
@@ -472,7 +482,10 @@ impl Player {
                 }
             }
             let count = (self.frames_left as usize).min(frames - produced).min(CHUNK);
+            // A synthetic voice changing waveform ends the chunk there.
+            let count = self.frames_to_wave_change(&song, count);
             self.mix(&song, &mut left[produced..produced + count], &mut right[produced..produced + count], taps.as_deref_mut(), produced, frames);
+            self.change_waves(&song, count);
             if self.amiga != Amiga::Off && song.module.amiga {
                 self.amiga_output.process(
                     self.amiga,
@@ -1123,7 +1136,8 @@ impl Player {
         let cell = self.channels[channel].cell;
         let fx = self.channels[channel].fx;
         let has_note = (1..=120).contains(&cell.note);
-        let glide = matches!(fx, Fx::TonePorta(_) | Fx::TonePortaVol(_)) || cell.vol_cmd == VolCmd::TonePorta;
+        let glide =
+            matches!(fx, Fx::TonePorta(_) | Fx::TonePortaVol(_) | Fx::Retune(_)) || cell.vol_cmd == VolCmd::TonePorta;
         let sounding = self.voices[channel].active && !self.voices[channel].dying;
 
         if cell.instrument != 0 {
@@ -1243,6 +1257,9 @@ impl Player {
         let ramp_normal = if self.ramping { (self.rate / 700).max(1) } else { 0 };
         let ramp_fresh = if self.ramping { (self.rate / 2500).max(1) } else { 0 };
 
+        // Slides that carry on from row to row (synthetic formats).
+        self.auto_slides();
+
         // Channels pass their state on to the notes they still control.
         for (index, state) in self.channels.iter_mut().enumerate() {
             let voice = &mut self.voices[index];
@@ -1269,6 +1286,9 @@ impl Player {
                 continue;
             }
             let mut voice = std::mem::take(&mut self.voices[index]);
+            // A synthetic instrument's scripts take their turn, which may
+            // change the voice's sample.
+            self.run_synth(song, &mut voice);
             let sample = &module.samples[voice.sample.min(module.samples.len().saturating_sub(1))];
             let instrument = voice.instrument.checked_sub(1).and_then(|at| module.instruments.get(at));
 
@@ -1315,7 +1335,7 @@ impl Player {
             }
 
             // Pitch: period, arpeggio, envelope, automatic vibrato.
-            let mut period = voice.period as f64;
+            let mut period = voice.synth.retune(voice.period as f64);
             if voice.arpeggio != 0 {
                 period = self.transpose(module, period, voice.arpeggio as f64);
             }
@@ -1343,6 +1363,7 @@ impl Player {
                 * (sample.global_volume as f32 / 64.0)
                 * instrument_volume
                 * swing.min(1.0)
+                * voice.synth.gain()
                 * global;
             let silenced = voice.dying
                 || muted.get(voice.channel).copied().unwrap_or(false)
