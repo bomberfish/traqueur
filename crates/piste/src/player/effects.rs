@@ -608,8 +608,12 @@ impl Player {
                     self.loop_jump = Some(target);
                     match format {
                         // FastTracker: the loop takes over the row of a
-                        // break to its left.
-                        Format::Xm if self.break_row.is_some() => self.break_row = Some(target),
+                        // break or jump to its left, which then goes to
+                        // the loop's row in the pattern it leads to.
+                        // (ModPlug Tracker's own XMs keep the jump's row.)
+                        Format::Xm if self.break_row.is_some() || (self.jump_order.is_some() && !self.quirks.has(Quirk::ModPlugLevels)) => {
+                            self.break_row = Some(target)
+                        }
                         // Impulse Tracker: and cancels a jump to its left.
                         Format::It if !modplug_loops => self.jump_order = None,
                         _ => {}
@@ -1373,3 +1377,4 @@ mod tests {
         assert_eq!(decode(Format::Mod, 0, 0x37), Fx::Arpeggio(0x37));
     }
 }
+

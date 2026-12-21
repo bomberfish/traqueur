@@ -2731,6 +2731,35 @@ mod tests {
     }
 
     #[test]
+    fn fasttracker_loops_count_on_each_channel_alike() {
+        // E61 and E62 on one row: each channel keeps its own count and
+        // neither waits, so the row plays six times.
+        let mut counts = module(Format::Xm, vec![Cell::default()]);
+        counts.channels = 2;
+        counts.channel_settings = vec![Default::default(); 2];
+        counts.patterns = vec![Pattern { rows: 1, cells: vec![effect(14, 0x61), effect(14, 0x62)] }];
+        assert_eq!((Song::new(counts).duration() / 0.12).round() as usize, 6);
+
+        // A loop to the right of a jump: the jump goes to the loop's row.
+        let mut jump = module(Format::Xm, vec![Cell::default()]);
+        jump.channels = 2;
+        jump.channel_settings = vec![Default::default(); 2];
+        let empty = Cell::default();
+        let first = vec![empty, empty, empty, effect(14, 0x60), effect(11, 1), effect(14, 0x61)];
+        jump.patterns = vec![Pattern { rows: 3, cells: first }, Pattern { rows: 3, cells: vec![empty; 6] }];
+        jump.orders = vec![0, 1];
+        let mut player = Player::new(Song::new(jump), 48_000);
+        let mut rows = Vec::new();
+        for _ in 0..5 * 6 {
+            player.next_tick();
+            if rows.last() != Some(&(player.order, player.row)) {
+                rows.push((player.order, player.row));
+            }
+        }
+        assert_eq!(rows, [(0, 0), (0, 1), (0, 2), (1, 1), (1, 2)]);
+    }
+
+    #[test]
     fn impulse_tracker_vibrato_moves_before_it_sounds() {
         // H4F: a sixteen-tick cycle, fifteen sixteenths of a semitone
         // deep, already under way on the row's first tick.
