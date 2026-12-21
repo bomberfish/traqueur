@@ -417,11 +417,10 @@ impl Player {
             }
             Fx::Tempo(p) => {
                 if p >= 0x20 {
-                    // ProTracker changes tempo one tick late, except on the
-                    // very first row, which sets the song's starting tempo.
+                    // ProTracker changes tempo one tick late.
                     if self.quirks.has(Quirk::VblankTiming) {
                         self.speed = p as u32;
-                    } else if self.quirks.has(Quirk::TempoOnSecondTick) && self.seconds > 0.0 {
+                    } else if self.quirks.has(Quirk::TempoOnSecondTick) {
                         self.pending_tempo = Some(p as u32);
                     } else {
                         self.tempo = p as u32;
