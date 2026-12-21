@@ -714,9 +714,10 @@ impl Player {
                 ..Channel::default()
             })
             .collect();
-        if module.format == Format::It {
-            // An Impulse Tracker channel is silent until an instrument
-            // number gives it a volume.
+        let fasttracker = module.format == Format::Xm && !module.tracker.starts_with("ModPlug Tracker");
+        if module.format == Format::It || fasttracker {
+            // An Impulse Tracker or FastTracker 2 channel is silent until
+            // an instrument number gives it a volume.
             for channel in &mut self.channels {
                 channel.volume = 0;
             }

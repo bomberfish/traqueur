@@ -816,7 +816,11 @@ impl Player {
             if number == 0 && waiting != 0 && is_note(note) {
                 // A number that came without a note: its instrument now,
                 // but not its volume, nor new envelopes.
-                let unused = state.sample_number == 0 && state.instrument == 0;
+                // (FastTracker 2 leaves even a fresh channel's volume
+                // alone; ModPlug Tracker gave it the sample's.)
+                let unused = state.sample_number == 0
+                    && state.instrument == 0
+                    && module.tracker.starts_with("ModPlug Tracker");
                 self.fasttracker_instrument(song, channel, waiting, glide, unused, false);
                 self.channels[channel].waiting_instrument = 0;
             }
@@ -1290,6 +1294,22 @@ mod tests {
         module.quirks.unset(Quirk::ArpeggioCountsDown);
         let mut other = player(module);
         assert_eq!(periods(&mut other, 6), vec![base, x, y, base, x, y]);
+    }
+
+    #[test]
+    fn a_number_before_any_note_gives_fasttracker_no_volume() {
+        // An instrument number alone, then a note with none: FastTracker 2
+        // restores the volume of the last note started, and there was none.
+        let mut cells = vec![cell(0, 1), Cell::default(), cell(61, 0)];
+        cells.resize(8, Cell::default());
+        let mut ft2 = player(song(cells.clone()));
+        let (left, right) = peaks(&mut ft2, 960 * 6 * 4);
+        assert_eq!((left, right), (0.0, 0.0));
+        // ModPlug Tracker gave the fresh channel the sample's volume.
+        let mut module = song(cells);
+        module.tracker = "ModPlug Tracker 1.16".into();
+        let mut modplug = player(module);
+        assert!(peaks(&mut modplug, 960 * 6 * 4).0 > 0.1);
     }
 
     #[test]
