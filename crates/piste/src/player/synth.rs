@@ -1178,6 +1178,14 @@ mod tests {
     }
 
     #[test]
+    fn a_retriggered_note_starts_its_scripts_over() {
+        let track = vec![Step::Volume(48), Step::Volume(16), Step::End];
+        let cells = vec![Cell { effect: 14, param: 0x93, ..note() }];
+        let heard: Vec<i32> = fine_levels(module(vec![track], HIGH as u8, cells), 6).iter().map(|level| level / 256).collect();
+        assert_eq!(heard, [48, 16, 16, 48, 16, 16]);
+    }
+
+    #[test]
     fn voices_without_a_script_are_left_alone() {
         let voice = SynthVoice::default();
         assert_eq!(voice.retune(1712.0), 1712.0);

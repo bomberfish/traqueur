@@ -1195,6 +1195,8 @@ impl Player {
         voice.cursor.position = 0;
         voice.in_sustain = !voice.key_off && song.waves.get(voice.sample).is_some_and(|wave| wave.sustain.is_some());
         voice.fresh = true;
+        // A synthetic instrument's scripts start over with the note.
+        voice.synth = Default::default();
     }
 
     fn multi_retrigger(&mut self, song: &Song, channel: usize, parameter: u8, tick: u32) {
