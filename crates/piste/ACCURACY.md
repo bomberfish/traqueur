@@ -69,6 +69,19 @@ What the core corpus misses are:
 Most remaining misses in the other sets are libxmp's deliberately broken
 loader tests.
 
+### OctaMED, with libxmp deciding
+
+For the real OctaMED songs where piste and libopenmpt part ways, libxmp
+was asked for a third opinion. libxmp is another independent player, not
+the original. Both players were scored against libxmp on sixth-octave
+spectra:
+
+- **Agrees with piste:** mmd3-4ch_theme, by a wide margin (0.965 against
+  0.835).
+- **Neither:** the other eight songs score alike (within 0.02) for both
+  players.
+- **Agrees with libopenmpt:** none.
+
 ## Speed
 
 On an Apple-silicon Mac, a release build renders typical MOD, XM and S3M
