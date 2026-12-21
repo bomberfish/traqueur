@@ -3,7 +3,7 @@
 use std::sync::{Arc, OnceLock};
 
 use crate::load::LoadError;
-use crate::module::{Envelope, Format, Instrument, Module, ORDER_SKIP};
+use crate::module::{Envelope, Format, Instrument, Loop, Module, ORDER_SKIP};
 use crate::player::Player;
 use crate::quirks::Quirk;
 use crate::wave::{Prepared, Turn};
@@ -52,7 +52,31 @@ impl Song {
         if module.amiga {
             crate::paula::prepare();
         }
-        let waves = module.samples.iter_mut().map(|sample| Prepared::take_with(sample, turn, backwards)).collect();
+        // ProTracker plays a sample looped from its start through to the
+        // end the first time, past where the loop ends: laid out here as
+        // the whole sample, then the loop. (Soundtracker's 15-sample files
+        // play only the loop, as do other trackers' MODs.)
+        let tails = module.format == Format::Mod
+            && module.type_name == "mod"
+            && module.samples.len() > 15
+            && module.quirks.has(Quirk::SampleSwap);
+        let waves = module
+            .samples
+            .iter_mut()
+            .map(|sample| {
+                let (frames, loop_) = (sample.data.len() as u32, sample.loop_);
+                let lead = tails && sample.right.is_empty() && loop_.is_active() && loop_.start == 0 && loop_.end < frames;
+                if !lead {
+                    return Prepared::take_with(sample, turn, backwards);
+                }
+                sample.data.extend_from_within(..loop_.end as usize);
+                sample.loop_ = Loop { start: frames, end: frames + loop_.end, ..loop_ };
+                let mut prepared = Prepared::take_with(sample, turn, backwards);
+                sample.loop_ = loop_;
+                prepared.frames = frames;
+                prepared
+            })
+            .collect();
         let scripted = module.instruments.iter().any(|instrument| instrument.synth.is_some());
         let mut song = Arc::new(Song { module, waves, scripted, duration: OnceLock::new() });
         if suspect {

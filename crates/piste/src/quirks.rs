@@ -152,10 +152,14 @@ pub enum Quirk {
     /// row, an instrument number puts back its sample's, and a note with
     /// no instrument number plays at whatever it is.
     ChannelFinetune,
+    /// ProTracker: a delayed note the row is too short for still sets the
+    /// channel's period, which the sounding note takes up when a later
+    /// tick writes the period out.
+    UnplayedDelaySetsPeriod,
 }
 
 impl Quirk {
-    pub const ALL: [Quirk; 42] = [
+    pub const ALL: [Quirk; 43] = [
         Quirk::VblankTiming,
         Quirk::VblankSuspect,
         Quirk::TempoOnSecondTick,
@@ -198,6 +202,7 @@ impl Quirk {
         Quirk::GlideTargetSticks,
         Quirk::ProTrackerOscillators,
         Quirk::ChannelFinetune,
+        Quirk::UnplayedDelaySetsPeriod,
     ];
 
     /// A short name for display.
@@ -245,6 +250,7 @@ impl Quirk {
             Quirk::GlideTargetSticks => "glide target sticks",
             Quirk::ProTrackerOscillators => "ProTracker vibrato",
             Quirk::ChannelFinetune => "finetune per channel",
+            Quirk::UnplayedDelaySetsPeriod => "unplayed delays set the period",
         }
     }
 }
@@ -275,6 +281,7 @@ impl Quirks {
                 Quirk::GlideTargetSticks,
                 Quirk::ProTrackerOscillators,
                 Quirk::ChannelFinetune,
+                Quirk::UnplayedDelaySetsPeriod,
             ],
             Format::S3m => &[Quirk::SharedEffectMemory, Quirk::OffsetWithoutInstrument, Quirk::St3PeriodLimits, Quirk::NoCombinedSlidesOnFirstTick],
             Format::Xm => &[

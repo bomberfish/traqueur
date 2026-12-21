@@ -426,8 +426,35 @@ impl Player {
             let ticks = if format == Format::It { ticks.max(1) } else { ticks };
             if ticks > 0 {
                 state.delay = ticks as u32;
+                // ProTracker takes up the instrument's volume and finetune
+                // at once, and its loop, which the sounding note swaps to;
+                // only the note waits.
+                let mut swap = None;
+                if format == Format::Mod && self.quirks.has(Quirk::UnplayedDelaySetsPeriod) && cell.instrument != 0 {
+                    let index = cell.instrument as usize - 1;
+                    if let Some(sample) = song.module.samples.get(index) {
+                        state.volume = sample.volume as i32;
+                        state.finetune = sample.finetune;
+                        swap = self.quirks.has(Quirk::SampleSwap).then_some(index);
+                    }
+                }
+                if format == Format::Mod
+                    && self.quirks.has(Quirk::UnplayedDelaySetsPeriod)
+                    && state.delay >= self.speed + self.fine_delay
+                    && (1..=120).contains(&cell.note)
+                {
+                    let finetune = match cell.instrument {
+                        0 => state.finetune,
+                        number => song.module.samples.get(number as usize - 1).map_or(state.finetune, |sample| sample.finetune),
+                    };
+                    let own = song.module.type_name == "mod";
+                    state.latent_period = Some(super::protracker_period(cell.note as i32 - 1, finetune, own));
+                }
                 if format == Format::It && state.delay >= self.speed + self.fine_delay && cell.instrument != 0 {
                     state.waiting_instrument = cell.instrument as usize;
+                }
+                if let Some(index) = swap {
+                    self.protracker_swap(song, channel, index);
                 }
                 return;
             }
@@ -447,6 +474,9 @@ impl Player {
 
     /// What a channel's effect does on the first tick of its row.
     pub(super) fn first_tick(&mut self, song: &Song, channel: usize) {
+        if self.quirks.has(Quirk::UnplayedDelaySetsPeriod) {
+            self.protracker_latent_period(channel, true);
+        }
         let module = &song.module;
         let format = module.format;
         let scream = matches!(format, Format::S3m | Format::It);
@@ -893,6 +923,9 @@ impl Player {
 
     /// What a channel's cell does on every tick after the first.
     pub(super) fn channel_tick(&mut self, song: &Song, channel: usize) {
+        if self.quirks.has(Quirk::UnplayedDelaySetsPeriod) {
+            self.protracker_latent_period(channel, false);
+        }
         let module = &song.module;
         let format = module.format;
         let scream = matches!(format, Format::S3m | Format::It);

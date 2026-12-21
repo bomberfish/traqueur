@@ -106,6 +106,9 @@ struct Channel {
     /// ProTracker: an offset reached past the sample's end, which cuts it
     /// to a word, silent until an instrument number comes.
     offset_gone: bool,
+    /// ProTracker: the period an unplayed delayed note left, not yet
+    /// written out to the sounding note.
+    latent_period: Option<i32>,
     /// His Master's NoiseTracker: where the mega arpeggio is in its
     /// pattern (shared with the plain arpeggio's parameter).
     mega_position: u8,
@@ -335,6 +338,22 @@ fn protracker_period(key: i32, finetune: i8, own: bool) -> i32 {
 }
 
 impl Player {
+    /// ProTracker writes the channel's period out on most ticks: not on
+    /// an `E` command's, nor on a first tick's `9`, `B`, `C`, `D` or `F`, nor
+    /// on a later tick with no effect at all. An unplayed delayed note's
+    /// period waits for one that does.
+    fn protracker_latent_period(&mut self, channel: usize, first: bool) {
+        let state = &mut self.channels[channel];
+        let Some(period) = state.latent_period else { return };
+        let (effect, param) = (state.cell.effect, state.cell.param);
+        let writes = effect != 0xE
+            && if first { !matches!(effect, 0x9 | 0xB | 0xC | 0xD | 0xF) } else { effect != 0 || param != 0 };
+        if writes {
+            state.period = period;
+            state.latent_period = None;
+        }
+    }
+
     pub fn new(song: Arc<Song>, rate: u32) -> Player {
         let channels = song.module.channels;
         let mut player = Player {
@@ -1352,6 +1371,8 @@ impl Player {
         let period = self.clamp_period(module, period);
 
         // Sample offset, when the row asks for one.
+        self.channels[channel].latent_period = None;
+        let state = &self.channels[channel];
         let mut offset = 0u32;
         let stacked = self.quirks.has(Quirk::StackedOffset);
         let remembered = stacked || self.quirks.has(Quirk::OffsetWithoutInstrument);
@@ -1517,7 +1538,7 @@ impl Player {
     /// a glide. A sounding sample plays its loop out and the new one takes
     /// over from its own loop; a stopped channel whose new sample loops
     /// starts it afresh, at the pitch it was left at.
-    fn protracker_swap(&mut self, song: &Song, channel: usize, sample: usize, has_note: bool) {
+    fn protracker_swap(&mut self, song: &Song, channel: usize, sample: usize) {
         let voice = &mut self.voices[channel];
         if voice.active && !voice.dying {
             voice.swap = (voice.sample != sample).then_some(sample);
@@ -1527,6 +1548,10 @@ impl Player {
             // note glides on from there).
             self.channels[channel].sample = sample;
             self.restart_stopped(song, channel);
+            // From the new sample's loop, as Paula takes it up.
+            if let Some(wave) = song.waves.get(sample) {
+                self.voices[channel].cursor.position = (wave.main.loop_start as u64) << FRAC_BITS;
+            }
         }
     }
 
@@ -1639,7 +1664,7 @@ impl Player {
             }
             if let Some((sample_index, _)) = found {
                 if self.quirks.has(Quirk::SampleSwap) && (!has_note || glide) {
-                    self.protracker_swap(song, channel, sample_index, has_note);
+                    self.protracker_swap(song, channel, sample_index);
                 }
             }
             if module.lone_instrument_restarts_envelopes && module.use_instruments && (!has_note || glide) {
@@ -3013,6 +3038,32 @@ mod tests {
         assert_eq!(player.channels[0].period, protracker_period(60, 2, true));
         run(&mut player, 12);
         assert_eq!(player.channels[0].period, protracker_period(60, 0, true));
+    }
+
+    #[test]
+    fn protracker_unplayed_delays_still_set_the_period() {
+        // C-6 delayed past the row's end never plays, but the C-5 still
+        // sounding takes up its period once the next row writes it out.
+        let cells = vec![note(61), Cell { effect: 0xE, param: 0xD7, ..note(73) }, Cell::default()];
+        let mut player = Player::new(Song::new(module(Format::Mod, cells)), 48_000);
+        run(&mut player, 12);
+        assert_eq!(player.channels[0].period, protracker_period(60, 0, true));
+        run(&mut player, 1);
+        assert_eq!(player.channels[0].period, protracker_period(72, 0, true));
+        assert!(player.voices[0].active);
+    }
+
+    #[test]
+    fn protracker_plays_the_whole_sample_before_a_loop_from_the_start() {
+        let mut module = module(Format::Mod, vec![note(61)]);
+        module.type_name = "mod".to_string();
+        module.samples[0].loop_ = Loop { kind: LoopKind::Forward, start: 0, end: 32 };
+        module.samples.resize(31, Sample::default());
+        let song = Song::new(module);
+        let wave = &song.waves[0].main;
+        assert_eq!((wave.end, wave.loop_start, wave.loop_end), (96, 64, 96));
+        assert_eq!(song.sample_frames(0), 64);
+        assert_eq!(song.module.samples[0].loop_.end, 32);
     }
 
     #[test]
