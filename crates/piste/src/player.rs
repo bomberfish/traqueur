@@ -1424,6 +1424,8 @@ impl Player {
                 voice.dying = true;
             }
         }
+        // (The note as asked for: a synthetic instrument's scripts count from it.)
+        let pattern_note = note;
         let Some((sample_index, note)) = self.resolve(module, instrument, note) else { return };
         let sample = &module.samples[sample_index];
         let Some(period) = self.note_period(module, note, sample, sample.c5_speed, sample.finetune) else {
@@ -1437,7 +1439,7 @@ impl Player {
             channel: self.channels.len(),
             sample: sample_index,
             instrument: if module.use_instruments { instrument } else { 0 },
-            pattern_note: note,
+            pattern_note,
             in_sustain: song.waves[sample_index].sustain.is_some(),
             fade: 65536,
             fresh: true,

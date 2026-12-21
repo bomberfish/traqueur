@@ -23,7 +23,9 @@ pub enum Change {
     Now,
     /// When the wave now sounding next reaches its end (the end of its
     /// loop, if it loops), as the Amiga's sound chip takes up a new
-    /// waveform. The new one starts at its loop.
+    /// waveform. The new one starts at its loop; one that has no loop is
+    /// not heard, and the voice goes to rest. Asking for the wave already
+    /// sounding waits for another to be.
     AtWaveEnd,
 }
 

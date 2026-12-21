@@ -15,8 +15,8 @@
 //!   that a waveform waiting for the present one to come round takes
 //!   over on the very frame it does.
 //!
-//! Nothing here runs per frame, and a voice without a script costs one
-//! test at each of these moments.
+//! Nothing here runs per frame, and a song with no synthetic instrument
+//! is turned away at the door of each of the last three.
 
 use super::Player;
 use super::effects::Fx;
@@ -124,8 +124,10 @@ pub(super) struct SynthVoice {
     /// One-based number of the sample to change to when the present wave
     /// ends; 0 for none.
     queued: u16,
-    /// The instrument's silent sample (see [`Synth::rest`]).
+    /// The instrument's silent sample (see [`Synth::rest`]), and whether
+    /// the voice is on it.
     rest: u16,
+    resting: bool,
 
     // What the scripts came to on this tick.
     /// Added to the period, in quarter units.
@@ -164,6 +166,7 @@ impl Default for SynthVoice {
             bend: 0,
             queued: 0,
             rest: 0,
+            resting: false,
             shift: 0,
             limited: false,
             shortest: 0,
@@ -188,9 +191,14 @@ impl SynthVoice {
         period.max(self.shortest as f64)
     }
 
-    /// The scripts' share of the voice's level: 1.0 without a script.
+    /// The scripts' share of the voice's level: 1.0 without a script,
+    /// nothing while the voice rests.
     pub(super) fn gain(&self) -> f32 {
-        if self.on { self.volume as f32 / 64.0 } else { 1.0 }
+        match (self.on, self.resting) {
+            (false, _) => 1.0,
+            (true, false) => self.volume as f32 / 64.0,
+            (true, true) => 0.0,
+        }
     }
 
     /// A tick of the vibrato and the pitch bend, which run on by
@@ -249,7 +257,7 @@ fn change_wave(song: &Song, voice: &mut Voice, sample: u16, when: Change) {
     // A voice at rest has no wave to wait for the end of.
     let resting = rest == Some(voice.sample);
     if when == Change::AtWaveEnd && !resting {
-        voice.synth.queued = target as u16 + 1;
+        voice.synth.queued = u16::try_from(target + 1).unwrap_or(0);
         return;
     }
     if voice.sample == target {
@@ -410,6 +418,9 @@ impl Player {
     /// each track takes its turn, which may change the voice's sample;
     /// then the pitch and level they have come to are worked out.
     pub(super) fn run_synth(&self, song: &Song, voice: &mut Voice) {
+        if !song.scripted {
+            return;
+        }
         let module = &song.module;
         let Some(instrument) = voice.instrument.checked_sub(1).and_then(|index| module.instruments.get(index)) else {
             return;
@@ -421,6 +432,7 @@ impl Player {
             turn(song, synth, voice, index);
         }
         voice.synth.sway();
+        voice.synth.resting = synth.rest != 0 && voice.sample + 1 == synth.rest as usize;
 
         // The note the scripts' pitches are relative to: the channel's
         // latest, which a glide may have changed since the voice began.
@@ -468,6 +480,9 @@ impl Player {
     /// loop runs out and the voice goes to rest. The voices concerned are
     /// marked for [`Player::change_waves`].
     pub(super) fn frames_to_wave_change(&mut self, song: &Song, frames: usize) -> usize {
+        if !song.scripted {
+            return frames;
+        }
         let mut frames = frames;
         for voice in self.voices.iter_mut().filter(|voice| voice.synth.on) {
             voice.synth.due = 0;
@@ -505,6 +520,9 @@ impl Player {
     /// Carries out the changes of waveform that fell due at the end of a
     /// chunk of `frames` frames.
     pub(super) fn change_waves(&mut self, song: &Song, frames: usize) {
+        if !song.scripted {
+            return;
+        }
         for voice in self.voices.iter_mut().filter(|voice| voice.synth.on) {
             if voice.synth.due != 0 && voice.synth.due as usize == frames {
                 // (The mixer has taken a wave that ran out for finished.)
@@ -513,5 +531,292 @@ impl Player {
             }
             voice.synth.due = 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mixer::Interpolation;
+    use crate::module::{
+        Cell, EFFECT_RETUNE, EFFECT_SYNTH_PORTA, Format, Instrument, Loop, LoopKind, Module, Pattern, Sample,
+    };
+    use crate::paula::Amiga;
+
+    /// Frames in a tick at 125 beats a minute and 48 kHz.
+    const TICK: usize = 960;
+    /// The sample numbers of [`module`].
+    const HIGH: u16 = 1;
+    const LOW: u16 = 2;
+    const ONE_SHOT: u8 = 3;
+    const SQUARE: u8 = 4;
+    const REST: u16 = 5;
+
+    /// A pitch table of four octaves from period 1712, entry 0 being
+    /// pattern note 1.
+    fn periods() -> Vec<u16> {
+        (0..48).map(|entry| (1712.0 / 2f64.powf(entry as f64 / 12.0)).round() as u16).collect()
+    }
+
+    /// One channel playing by ProTracker's rules, with one synthetic
+    /// instrument whose notes start on sample `first`. The samples: a
+    /// 400-frame loop held high, the same held low, 64 frames held high
+    /// that do not loop, a square wave of 32 frames, and silence.
+    fn module(tracks: Vec<Vec<Step>>, first: u8, cells: Vec<Cell>) -> Module {
+        let mut module = Module::new(Format::Mod);
+        module.channels = 1;
+        module.channel_settings = vec![Default::default()];
+        let sample = |data: Vec<i16>, looped: bool| Sample {
+            loop_: if looped { Loop { kind: LoopKind::Forward, start: 0, end: data.len() as u32 } } else { Loop::default() },
+            data,
+            c5_speed: 8363,
+            volume: 64,
+            global_volume: 64,
+            ..Sample::default()
+        };
+        module.samples = vec![
+            sample(vec![16000; 400], true),
+            sample(vec![-16000; 400], true),
+            sample(vec![16000; 64], false),
+            sample([vec![16000; 16], vec![-16000; 16]].concat(), true),
+            sample(vec![0; 2], true),
+        ];
+        module.instruments.push(Instrument {
+            keymap: (1..=120).map(|note| (note, first)).collect(),
+            synth: Some(Synth { tracks, periods: periods(), period_range: (113, 3424), rest: REST }),
+            ..Instrument::default()
+        });
+        module.use_instruments = true;
+        let mut cells = cells;
+        cells.resize(64, Cell::default());
+        module.patterns.push(Pattern { rows: 64, cells });
+        module.orders = vec![0];
+        module
+    }
+
+    /// Pattern note 25 is entry 24 of the table: period 428, at which a
+    /// sample moves 0.1726 frames for each one put out.
+    fn note() -> Cell {
+        Cell { note: 25, instrument: 1, ..Cell::default() }
+    }
+
+    fn render(module: Module, frames: usize) -> Vec<f32> {
+        let mut player = Player::new(Song::new(module), 48_000);
+        player.set_amiga(Amiga::Off);
+        player.set_ramping(false);
+        player.set_interpolation(Interpolation::Nearest);
+        let mut left = vec![0.0; frames];
+        let mut right = vec![0.0; frames];
+        assert_eq!(player.render(&mut left, &mut right, None), frames);
+        left
+    }
+
+    /// Upward zero crossings in the `ticks` ticks from tick `from`.
+    fn cycles(samples: &[f32], from: usize, ticks: usize) -> usize {
+        samples[from * TICK..(from + ticks) * TICK].windows(2).filter(|pair| pair[0] < 0.0 && pair[1] >= 0.0).count()
+    }
+
+    /// The output in the middle of each of the first `ticks` ticks, as a
+    /// level: 64 is that of a script that has set none.
+    fn levels(samples: &[f32], ticks: usize) -> Vec<i32> {
+        let full = samples[TICK / 2];
+        (0..ticks).map(|tick| (samples[tick * TICK + TICK / 2] / full * 64.0).round() as i32).collect()
+    }
+
+    #[test]
+    fn a_script_changes_waveform_at_once() {
+        let track = vec![Step::Transpose(0), Step::Transpose(0), Step::Wave { sample: LOW, when: Change::Now }, Step::End];
+        let left = render(module(vec![track], HIGH as u8, vec![note()]), 5 * TICK);
+        // Two ticks on the wave the note began with, then the other.
+        assert!(left[..2 * TICK].iter().all(|value| *value > 0.01));
+        assert!(left[2 * TICK..].iter().all(|value| *value < -0.01));
+    }
+
+    #[test]
+    fn a_queued_waveform_waits_for_the_wave_to_come_round() {
+        let track = vec![Step::Wave { sample: LOW, when: Change::AtWaveEnd }, Step::End];
+        let left = render(module(vec![track], HIGH as u8, vec![note()]), 5 * TICK);
+        // The 400 frames of the loop take 2317 frames to play, well into
+        // the third tick; the new wave takes over on that very frame.
+        let change = left.iter().position(|value| *value < 0.0).unwrap();
+        let expected = (400.0 * 428.0 * 48_000.0 / 3_546_895.0f64).ceil() as usize;
+        assert_eq!(change, expected);
+        assert!(left[change..].iter().all(|value| *value < -0.01));
+        // Queuing the wave already sounding changes nothing.
+        let track = vec![Step::Wave { sample: HIGH, when: Change::AtWaveEnd }, Step::End];
+        let left = render(module(vec![track], HIGH as u8, vec![note()]), 5 * TICK);
+        assert!(left.iter().all(|value| *value > 0.01));
+    }
+
+    #[test]
+    fn a_script_transposes_and_fixes_notes_by_the_pitch_table() {
+        let play = |step: Step| {
+            let left = render(module(vec![vec![step, Step::End]], SQUARE, vec![note()]), 10 * TICK);
+            cycles(&left, 0, 10) as f64
+        };
+        // Period 428 over 32 frames: 259 Hz, 52 cycles in ten ticks.
+        let plain = play(Step::Transpose(0));
+        assert!((51.0..=53.0).contains(&plain), "{plain}");
+        let octave = play(Step::Transpose(12)) / plain;
+        assert!((octave - 2.0).abs() < 0.05, "{octave}");
+        // Entry 12, whatever the note: an octave below it.
+        let fixed = play(Step::Note(12)) / plain;
+        assert!((fixed - 0.5).abs() < 0.03, "{fixed}");
+        // Offsets wrap round the table.
+        let wrapped = play(Step::Transpose(-36)) / plain;
+        assert!((wrapped - 2.0).abs() < 0.05, "{wrapped}");
+    }
+
+    #[test]
+    fn a_script_bends_pitch() {
+        // Up by four periods on every other tick, twenty times: 428 to 348.
+        let track = vec![Step::Bend { step: 4, ticks: 20 }, Step::Transpose(0), Step::End];
+        let left = render(module(vec![track], SQUARE, vec![note()]), 80 * TICK);
+        let (start, middle, end, later) = (cycles(&left, 0, 10), cycles(&left, 20, 10), cycles(&left, 45, 10), cycles(&left, 65, 10));
+        assert!(start < middle && middle < end, "{start} {middle} {end}");
+        // What was bent stays bent.
+        assert_eq!(end, later);
+        let ratio = end as f64 / 52.0;
+        assert!((ratio - 428.0 / 348.0).abs() < 0.04, "{ratio}");
+    }
+
+    #[test]
+    fn vibrato_swings_about_the_note_after_its_delay() {
+        let mut voice = SynthVoice { vibrato_speed: 1, vibrato_depth: 2, vibrato_delay: 2, vibrato_set: true, vibrato_value: 2, ..SynthVoice::default() };
+        let swing: Vec<i32> = (0..14)
+            .map(|_| {
+                voice.sway();
+                voice.vibrato_value - voice.vibrato_depth as i32
+            })
+            .collect();
+        assert_eq!(swing, [0, 0, -1, -2, -2, -1, 0, 1, 2, 2, 1, 0, -1, -2]);
+
+        // In a note: the pitch stays put through the delay, then moves.
+        let track = vec![Step::Vibrato { speed: 4, depth: 8, delay: 10 }, Step::Transpose(0), Step::End];
+        let left = render(module(vec![track], SQUARE, vec![note()]), 40 * TICK);
+        let steady: Vec<usize> = (0..10).map(|tick| cycles(&left, tick, 1)).collect();
+        let moving: Vec<usize> = (10..40).map(|tick| cycles(&left, tick, 1)).collect();
+        assert!(steady.iter().all(|count| count.abs_diff(5) <= 1), "{steady:?}");
+        // Entry 24 is two octaves below the table's fifth: the swing of
+        // 8 periods is four times as wide, a tenth of the period or so.
+        let periods: Vec<f64> = (10..40)
+            .map(|tick| {
+                let rising: Vec<usize> = (tick * TICK..(tick + 1) * TICK - 1)
+                    .filter(|at| left[*at] < 0.0 && left[*at + 1] >= 0.0)
+                    .collect();
+                (rising[rising.len() - 1] - rising[0]) as f64 / (rising.len() - 1) as f64
+            })
+            .collect();
+        let (shortest, longest) = periods.iter().fold((f64::MAX, 0.0f64), |(low, high), value| (low.min(*value), high.max(*value)));
+        let plain = 32.0 * 428.0 * 48_000.0 / 3_546_895.0;
+        assert!((shortest / plain - (428.0 - 32.0) / 428.0).abs() < 0.02, "{shortest} {plain} {moving:?}");
+        assert!((longest / plain - (428.0 + 32.0) / 428.0).abs() < 0.02, "{longest} {plain}");
+    }
+
+    #[test]
+    fn a_level_script_sustains_and_loops() {
+        let hold = vec![Step::Transpose(0), Step::End];
+        let level = vec![Step::Pace(1), Step::Volume(64), Step::Wait(2), Step::Volume(16), Step::Jump(1)];
+        let left = render(module(vec![hold.clone(), level], HIGH as u8, vec![note()]), 12 * TICK);
+        // (A wait takes its own turn, then sits out as many as it says.)
+        assert_eq!(levels(&left, 12), [64, 64, 64, 64, 16, 64, 64, 64, 64, 16, 64, 64]);
+
+        // At two ticks a step, each level lasts two; a restart from the
+        // other track starts the script over at once.
+        let pitch = vec![
+            Step::Transpose(0),
+            Step::Wait(5),
+            Step::Restart { track: 1, step: 0 },
+            Step::Transpose(0),
+            Step::End,
+        ];
+        let level = vec![Step::Pace(2), Step::Volume(48), Step::Volume(32), Step::Volume(8), Step::End];
+        let left = render(module(vec![pitch, level], HIGH as u8, vec![note()]), 14 * TICK);
+        let heard: Vec<i32> = levels(&left, 14).iter().map(|level| level * 48 / 64).collect();
+        assert_eq!(heard, [48, 48, 32, 32, 8, 8, 8, 48, 48, 32, 32, 8, 8, 8]);
+    }
+
+    #[test]
+    fn a_level_slide_moves_on_every_other_tick_and_holds_the_script_up() {
+        let hold = vec![Step::Transpose(0), Step::End];
+        let level = vec![Step::Pace(1), Step::Volume(64), Step::VolumeSlide { step: -8, ticks: 4 }, Step::Volume(4), Step::End];
+        let left = render(module(vec![hold.clone(), level], HIGH as u8, vec![note()]), 12 * TICK);
+        assert_eq!(levels(&left, 12), [64, 56, 56, 48, 48, 40, 40, 32, 4, 4, 4, 4]);
+        // A slide that runs off the scale ends there, and the script
+        // goes on.
+        let level = vec![Step::Pace(1), Step::Volume(10), Step::VolumeSlide { step: -8, ticks: 9 }, Step::Volume(4), Step::End];
+        let left = render(module(vec![hold, level], HIGH as u8, vec![note()]), 8 * TICK);
+        let heard: Vec<i32> = levels(&left, 8).iter().map(|level| level * 10 / 64).collect();
+        assert_eq!(heard, [10, 2, 2, 0, 4, 4, 4, 4]);
+    }
+
+    #[test]
+    fn a_voice_rests_when_its_wave_runs_out_and_can_start_another() {
+        let track = vec![Step::Transpose(0), Step::Wait(4), Step::Wave { sample: LOW, when: Change::Now }, Step::End];
+        let cells = vec![note()];
+        let left = render(module(vec![track.clone()], ONE_SHOT, cells.clone()), 10 * TICK);
+        // 64 frames take 371 to play; then silence until the sixth tick's
+        // new wave.
+        assert!(left[..370].iter().all(|value| *value > 0.01));
+        assert!(left[372..6 * TICK].iter().all(|value| *value == 0.0));
+        assert!(left[6 * TICK..].iter().all(|value| *value < -0.01));
+
+        // With nowhere to rest, the voice ends with its wave.
+        let mut module = module(vec![track], ONE_SHOT, cells);
+        module.instruments[0].synth.as_mut().unwrap().rest = 0;
+        let left = render(module, 10 * TICK);
+        assert!(left[372..].iter().all(|value| *value == 0.0));
+    }
+
+    #[test]
+    fn scripts_that_never_end_a_turn_do_not_hang() {
+        let spin = vec![Step::Jump(0)];
+        let busy = vec![Step::Wave { sample: LOW, when: Change::Now }, Step::Wave { sample: HIGH, when: Change::Now }, Step::Jump(0)];
+        let restarts = vec![Step::Restart { track: 2, step: 0 }, Step::Restart { track: 0, step: 0 }, Step::Pace(0)];
+        let far = vec![Step::Jump(u16::MAX)];
+        let unending: Vec<Step> = std::iter::repeat_n(Step::Pace(1), 5000).chain([Step::Jump(1)]).collect();
+        let left = render(module(vec![spin, busy, restarts, far, unending, vec![Step::Volume(1)]], HIGH as u8, vec![note()]), 50 * TICK);
+        // The fifth and later tracks are not run.
+        assert!(left.iter().any(|value| value.abs() > 0.01));
+    }
+
+    #[test]
+    fn a_portamento_runs_on_until_the_next_note() {
+        // Period down by 2 on every other tick: over three rows of six
+        // ticks, 428 falls to 410.
+        let hold = vec![Step::Transpose(0), Step::End];
+        let mut cells = vec![Cell::default(); 12];
+        cells[0] = Cell { effect: EFFECT_SYNTH_PORTA, param: 2, ..note() };
+        cells[3] = note();
+        let left = render(module(vec![hold], SQUARE, cells), 36 * TICK);
+        let (first, third, after) = (cycles(&left, 0, 6), cycles(&left, 12, 6), cycles(&left, 18, 6));
+        assert!(third > first, "{first} {third}");
+        // The next note plays at its own pitch, and stays there.
+        assert_eq!(after, cycles(&left, 30, 6));
+        assert!(after.abs_diff(31) <= 1, "{after}");
+    }
+
+    #[test]
+    fn a_retuned_note_changes_pitch_without_starting_again() {
+        let hold = vec![Step::Transpose(0), Step::End];
+        let level = vec![Step::Pace(1), Step::Volume(64), Step::Volume(32), Step::End];
+        let mut cells = vec![Cell::default(); 4];
+        cells[0] = note();
+        cells[2] = Cell { note: 37, effect: EFFECT_RETUNE, ..Cell::default() };
+        let left = render(module(vec![hold, level], SQUARE, cells), 24 * TICK);
+        // An octave up from the third row...
+        let ratio = cycles(&left, 12, 12) as f64 / cycles(&left, 0, 12) as f64;
+        assert!((ratio - 2.0).abs() < 0.05, "{ratio}");
+        // ...with the level script where it was, not started over.
+        let peak = |tick: usize| left[tick * TICK..(tick + 1) * TICK].iter().fold(0.0f32, |peak, value| peak.max(value.abs()));
+        assert!((peak(13) / peak(0) - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn voices_without_a_script_are_left_alone() {
+        let voice = SynthVoice::default();
+        assert_eq!(voice.retune(1712.0), 1712.0);
+        assert_eq!(voice.retune(-3.5), -3.5);
+        assert_eq!(voice.gain(), 1.0);
     }
 }

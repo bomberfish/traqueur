@@ -13,6 +13,8 @@ use crate::wave::Prepared;
 pub struct Song {
     pub module: Module,
     pub(crate) waves: Vec<Prepared>,
+    /// Some instrument is synthetic: the player need look out for scripts.
+    pub(crate) scripted: bool,
     duration: OnceLock<f64>,
 }
 
@@ -33,7 +35,8 @@ impl Song {
         let suspect = module.quirks.has(Quirk::VblankSuspect);
         module.quirks.unset(Quirk::VblankSuspect);
         let waves = module.samples.iter_mut().map(Prepared::take).collect();
-        let mut song = Arc::new(Song { module, waves, duration: OnceLock::new() });
+        let scripted = module.instruments.iter().any(|instrument| instrument.synth.is_some());
+        let mut song = Arc::new(Song { module, waves, scripted, duration: OnceLock::new() });
         if suspect {
             // Read as tempos, do the song's Fxx commands make it implausibly
             // long? Then they were speeds, unless that makes it longer yet.

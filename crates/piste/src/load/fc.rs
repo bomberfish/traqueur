@@ -25,10 +25,19 @@
 //! row, with one pattern made for each position of the sequence: the four
 //! voices' patterns side by side, transposes applied. A voice's pattern
 //! may end early; the reference breaks all four at the first such row, and
-//! so does this. Each sound becomes an instrument carrying a
-//! [`Synth`]: the frequency sequence as its first track, the volume
-//! sequence as its second, translated step for step (jumps become step
-//! indices; a jump into the middle of a command lands on the next one).
+//! so does this. Two things have no ProTracker effect and get numbers of
+//! their own: the portamento a pattern's info bytes switch on and off
+//! ([`EFFECT_SYNTH_PORTA`]), and the change of pitch when the transpose
+//! changes under a note still sounding, which the replay routine brings
+//! about by working every pitch out afresh on each tick
+//! ([`EFFECT_RETUNE`]; with a portamento running, a fast glide in the
+//! volume column instead).
+//!
+//! Each sound becomes an instrument carrying a [`Synth`]: the frequency
+//! sequence as its first track, the volume sequence as its second,
+//! translated command for command. Jumps become step numbers (one into
+//! the middle of a command lands on the next); a frequency script takes
+//! in every sequence it can jump to.
 //!
 //! Samples are numbered as libopenmpt numbers them: 1..=10 the file's
 //! own, 11 on the waveforms, 91..=190 the sample packs' contents. One
@@ -39,14 +48,20 @@
 //! Pitch follows Future Composer's own period table, which the scripts
 //! index. Where the original 1.4 routine has an octave of periods too
 //! long for it to play (entries 72..=83), the table carries on with the
-//! standard octaves instead, as other players of the format do.
+//! standard octaves instead, as libopenmpt and other players of the
+//! format have it.
 //!
 //! Differences from libopenmpt, all deliberate:
 //!
-//! - notes whose transposed number wraps to 120..=127 are written 72
-//!   lower, in the table's other run of its shortest period, because a
-//!   pattern has no notes above 120; they sound the same unless their
-//!   sound transposes them further;
+//! - the period of the table's twelfth entry is the tracker's 906 where
+//!   libopenmpt, which borrows ProTracker's table, plays 907;
+//! - a pattern has no notes above 120, but a transposed note number may
+//!   wrap round to 120..=127 (a note below the table's first, which the
+//!   sound then transposes back up into it). Such a note is written 72
+//!   lower, where the table has the same period, and plays a copy of its
+//!   sound, added after the others, whose transposes are 72 more. (A
+//!   note whose transpose changes while it sounds keeps the sound it
+//!   began with, and may then be off);
 //! - a speed above 31, which ProTracker's `Fxx` would read as a tempo, is
 //!   written as 31;
 //! - the silent sample described above.
@@ -82,6 +97,10 @@ const FILE_SAMPLES: usize = 10;
 const PACK_SIZE: usize = 10;
 /// The first sample number of the packs' contents, less one.
 const PACK_BASE: usize = 90;
+/// Note numbers from here up do not fit a pattern, and are written this
+/// much lower.
+const WRAPPED_NOTES: i32 = 120;
+const WRAP_SHIFT: i32 = 72;
 /// The most steps all scripts together may come to. Real files need a few
 /// thousand; one built to make every sound's script span every sequence
 /// asks for millions.
@@ -613,6 +632,9 @@ pub fn load(data: &[u8]) -> Result<Module> {
         Some((*patterns.get(at)?, *patterns.get(at + 1)?))
     };
     let mut last_note = [0u8; VOICES];
+    // The sounds played by notes written lower than they are, each of
+    // which gets a copy that makes up for it.
+    let mut shifted_sounds: Vec<u8> = Vec::new();
     for position in 0..positions {
         let mut cells = vec![Cell::default(); ROWS * VOICES];
         let mut end_row = ROWS;
@@ -624,10 +646,12 @@ pub fn load(data: &[u8]) -> Result<Module> {
             }
             // The note at a transposed number: entry 0 of the period
             // table is note 1. Those that wrap past 119 move to the
-            // table's lower run of the same period.
+            // table's lower run of the same period; the second value
+            // says so.
             let note_for = |value: u8| {
                 let index = (step.transpose as i32 + value as i32) & 0x7F;
-                (if index >= 120 { index - 72 } else { index }) as u8 + 1
+                let wrapped = index >= WRAPPED_NOTES;
+                ((if wrapped { index - WRAP_SHIFT } else { index }) as u8 + 1, wrapped)
             };
             for row in 0..ROWS {
                 let Some((note, info)) = row_bytes(pattern, row) else { break };
@@ -637,9 +661,21 @@ pub fn load(data: &[u8]) -> Result<Module> {
                 }
                 if note > 0 && note != PATTERN_END {
                     last_note[voice] = note;
-                    cell.note = note_for(note);
+                    let wrapped;
+                    (cell.note, wrapped) = note_for(note);
                     let sound = (info & 0x3F) as i32 + step.sound_transpose as i32 + 1;
                     cell.instrument = if (1..=sounds as i32).contains(&sound) { sound as u8 } else { sounds as u8 };
+                    if wrapped {
+                        let copy = shifted_sounds.iter().position(|sound| *sound == cell.instrument).or_else(|| {
+                            (sounds + shifted_sounds.len() < 255).then(|| {
+                                shifted_sounds.push(cell.instrument);
+                                shifted_sounds.len() - 1
+                            })
+                        });
+                        if let Some(copy) = copy {
+                            cell.instrument = (sounds + copy + 1) as u8;
+                        }
+                    }
                 } else if row == 0
                     && position > 0
                     && voice_step(position - 1, voice).transpose != step.transpose
@@ -648,7 +684,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
                     // The transpose changes under a note that sounds on:
                     // the replay routine works every note's pitch out
                     // afresh each tick, so the note moves with it.
-                    cell.note = note_for(last_note[voice]);
+                    cell.note = note_for(last_note[voice]).0;
                     if info & 0xC0 != 0 {
                         (cell.vol_cmd, cell.vol) = (VolCmd::TonePorta, 9);
                     } else {
@@ -767,5 +803,435 @@ pub fn load(data: &[u8]) -> Result<Module> {
             ..Instrument::default()
         });
     }
+    // The copies for notes written lower than they are. (A file made to
+    // need more steps than are allowed goes without.)
+    for sound in shifted_sounds {
+        let mut copy = module.instruments[sound as usize - 1].clone();
+        let steps = copy.synth.iter_mut().flat_map(|synth| synth.tracks.iter_mut()).flatten();
+        let mut count = 0;
+        for step in steps {
+            if let Step::Transpose(entries) = step {
+                *entries = ((*entries as i32 + WRAP_SHIFT) & 0x7F) as i8;
+            }
+            count += 1;
+        }
+        if count > translator.budget {
+            copy.synth = module.instruments[sounds - 1].synth.clone();
+        } else {
+            translator.budget -= count;
+        }
+        module.instruments.push(copy);
+    }
     Ok(module)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The parts of a small file, put together by [`Parts::build`].
+    #[derive(Default)]
+    struct Parts {
+        fc14: bool,
+        /// Per position: a (pattern, transpose, sound transpose) for each
+        /// voice, and the speed.
+        sequence: Vec<([(u8, i8, i8); 4], u8)>,
+        /// Per pattern: (row, note, info) for the rows that hold something.
+        patterns: Vec<Vec<(usize, u8, u8)>>,
+        frequencies: Vec<Vec<u8>>,
+        volumes: Vec<Vec<u8>>,
+        /// Data, loop start in bytes, loop length in words.
+        samples: Vec<(Vec<u8>, u16, u16)>,
+        /// Version 1.4's own waveforms.
+        waves: Vec<Vec<u8>>,
+    }
+
+    impl Parts {
+        fn build(&self) -> Vec<u8> {
+            let padded = |bytes: &[u8]| {
+                let mut sequence = bytes.to_vec();
+                sequence.resize(SEQUENCE_SIZE, 0);
+                sequence
+            };
+            let mut sequence = Vec::new();
+            for (voices, speed) in &self.sequence {
+                for (pattern, transpose, sound) in voices {
+                    sequence.extend_from_slice(&[*pattern, *transpose as u8, *sound as u8]);
+                }
+                sequence.push(*speed);
+            }
+            let mut patterns = Vec::new();
+            for pattern in &self.patterns {
+                let mut bytes = vec![0u8; ROWS * 2];
+                for (row, note, info) in pattern {
+                    bytes[row * 2] = *note;
+                    bytes[row * 2 + 1] = *info;
+                }
+                patterns.extend(bytes);
+            }
+            let frequencies: Vec<u8> = self.frequencies.iter().flat_map(|bytes| padded(bytes)).collect();
+            let volumes: Vec<u8> = self.volumes.iter().flat_map(|bytes| padded(bytes)).collect();
+            let mut samples = Vec::new();
+            for (data, _, _) in &self.samples {
+                samples.extend_from_slice(data);
+                // 1.4 keeps a silent word after each sample (a pack
+                // brings its own).
+                if self.fc14 && !data.starts_with(b"SSMP") && !data.is_empty() {
+                    samples.extend_from_slice(&[0, 0]);
+                }
+            }
+            let waves: Vec<u8> = self.waves.concat();
+
+            let start = HEADER_SIZE + if self.fc14 { WAVEFORMS } else { 0 };
+            let patterns_at = start + sequence.len();
+            let frequencies_at = patterns_at + patterns.len();
+            let volumes_at = frequencies_at + frequencies.len();
+            let samples_at = volumes_at + volumes.len();
+            let waves_at = samples_at + samples.len();
+            let mut file = if self.fc14 { b"FC14".to_vec() } else { b"SMOD".to_vec() };
+            for value in [
+                sequence.len(),
+                patterns_at,
+                patterns.len(),
+                frequencies_at,
+                frequencies.len(),
+                volumes_at,
+                volumes.len(),
+                samples_at,
+                waves_at,
+            ] {
+                file.extend_from_slice(&(value as u32).to_be_bytes());
+            }
+            for index in 0..FILE_SAMPLES {
+                let (length, start, repeat) = match self.samples.get(index) {
+                    // (A pack's length only has to be something.)
+                    Some((data, start, repeat)) => ((data.len() / 2) as u16, *start, *repeat),
+                    None => (0, 0, 1),
+                };
+                for value in [length, start, repeat] {
+                    file.extend_from_slice(&value.to_be_bytes());
+                }
+            }
+            assert_eq!(file.len(), HEADER_SIZE);
+            if self.fc14 {
+                let mut lengths: Vec<u8> = self.waves.iter().map(|wave| (wave.len() / 2) as u8).collect();
+                lengths.resize(WAVEFORMS, 0);
+                file.extend(lengths);
+            }
+            for part in [sequence, patterns, frequencies, volumes, samples, waves] {
+                file.extend(part);
+            }
+            file
+        }
+    }
+
+    /// Two positions, two patterns, two sounds.
+    fn tiny(fc14: bool) -> Parts {
+        Parts {
+            fc14,
+            sequence: vec![
+                ([(0, 0, 0), (1, 12, 1), (1, 0, 0), (9, 0, 0)], 6),
+                ([(1, 2, 0), (1, 12, 1), (1, 0, 0), (1, 0, 0)], 0),
+            ],
+            patterns: vec![
+                // A note; a note with portamento, whose amount (5, down)
+                // is in the next row's info byte; the end after row 4.
+                vec![(0, 0x0D, 0x00), (2, 0x18, 0x81), (3, 0, 0x25), (5, PATTERN_END, 0)],
+                // A note that switches portamento off.
+                vec![(1, 0x01, 0x40)],
+            ],
+            frequencies: vec![
+                // Start waveform 10 (sample 11), pitch 0, up an octave,
+                // loop to the octave.
+                vec![0xE2, 0x0A, 0x00, 0x0C, 0xE0, 0x03],
+                // Change to waveform 11 at the wave's end, entry 5 of the
+                // table, hold three ticks, carry on in sequence 0.
+                vec![0xE4, 0x0B, 0x85, 0xE8, 0x03, 0xE7, 0x00],
+            ],
+            volumes: vec![
+                // Speed 1, frequency sequence 0, vibrato 1/2 after 3
+                // ticks; full, three quarters, hold four ticks, half,
+                // loop to the start.
+                vec![1, 0, 1, 2, 3, 0x40, 0x30, 0xE8, 0x04, 0x20, 0xE0, 0x05],
+                // Speed 2, frequency sequence 1; full, hold two ticks,
+                // end.
+                vec![2, 1, 0, 0, 0, 0x40, 0xE8, 0x02, 0xE1],
+            ],
+            samples: vec![(vec![1, 2, 3, 4, 5, 6, 7, 8], 0, 1), (vec![0x10, 0x20, 0x30, 0x40], 0, 2)],
+            waves: if fc14 { vec![vec![0x7F, 0x7F, 0x80, 0x80]] } else { Vec::new() },
+        }
+    }
+
+    fn cell(module: &Module, pattern: usize, row: usize, voice: usize) -> Cell {
+        *module.cell(pattern, row, voice).unwrap()
+    }
+
+    fn tracks(module: &Module, instrument: usize) -> &[Vec<Step>] {
+        &module.instruments[instrument].synth.as_ref().unwrap().tracks
+    }
+
+    #[test]
+    fn an_old_file_loads() {
+        let module = load(&tiny(false).build()).unwrap();
+        assert_eq!((module.format, module.type_name.as_str()), (Format::Mod, "smod"));
+        assert_eq!(module.format_name, "Future Composer 1.0 - 1.3");
+        assert_eq!((module.channels, module.initial_speed, module.initial_tempo), (4, 3, 125));
+        assert!(module.amiga && module.use_instruments);
+        assert_eq!(module.orders, [0, 1]);
+        assert_eq!(module.patterns.len(), 2);
+        assert!(module.patterns.iter().all(|pattern| pattern.rows == ROWS));
+        // Two sounds and the silent one.
+        assert_eq!(module.instruments.len(), 3);
+        // Ten samples, the 47 waveforms, the rest.
+        assert_eq!(module.samples.len(), 58);
+        assert_eq!(module.samples[0].data, [256, 512, 768, 1024, 1280, 1536, 1792, 2048]);
+        assert!(!module.samples[0].loop_.is_active());
+        assert_eq!(module.samples[1].loop_, Loop { kind: LoopKind::Forward, start: 0, end: 4 });
+        assert!(module.samples[2].data.is_empty());
+        assert_eq!(module.samples[10].data.len(), 32);
+        assert_eq!(module.samples[56].data.len(), 48);
+        assert!(module.samples[10..57].iter().all(|sample| sample.loop_.is_active()));
+        assert_eq!(module.samples[57].data, [0, 0]);
+
+        // Position 0: voice 0 plays pattern 0 as written, with the speed
+        // beside its first note and the break on the row before the end.
+        assert_eq!(cell(&module, 0, 0, 0), Cell { note: 14, instrument: 1, effect: EFFECT_SPEED, param: 6, ..Cell::default() });
+        // Portamento down by 5, twice as fast in the old versions.
+        let slide = cell(&module, 0, 2, 0);
+        assert_eq!((slide.note, slide.instrument, slide.effect, slide.param as i8), (25, 2, EFFECT_SYNTH_PORTA, -10));
+        assert_eq!(cell(&module, 0, 4, 0), Cell { effect: EFFECT_BREAK, ..Cell::default() });
+        // Voice 1 plays pattern 1 an octave up with the next sound.
+        assert_eq!(cell(&module, 0, 1, 1), Cell { note: 14, instrument: 2, effect: EFFECT_SYNTH_PORTA, ..Cell::default() });
+        assert_eq!(cell(&module, 0, 1, 2), Cell { note: 2, instrument: 1, effect: EFFECT_SYNTH_PORTA, ..Cell::default() });
+        // Voice 3 names a pattern the file lacks.
+        assert!((0..ROWS).all(|row| cell(&module, 0, row, 3).is_empty()));
+        // Position 1: voice 0's transpose changes under its last note,
+        // which moves with it.
+        assert_eq!(cell(&module, 1, 0, 0), Cell { note: 0x18 + 2 + 1, effect: EFFECT_RETUNE, ..Cell::default() });
+        assert!(cell(&module, 1, 0, 1).is_empty());
+    }
+
+    #[test]
+    fn sequences_become_scripts() {
+        let module = load(&tiny(false).build()).unwrap();
+        let synth = module.instruments[0].synth.as_ref().unwrap();
+        assert_eq!(synth.periods.len(), 128);
+        assert_eq!((synth.periods[0], synth.periods[11], synth.periods[47], synth.periods[59]), (1712, 906, 113, 113));
+        assert_eq!((synth.periods[60], synth.periods[72], synth.periods[119], synth.periods[127]), (3424, 1712, 113, 113));
+        assert_eq!((synth.period_range, synth.rest), ((113, 3424), 58));
+        // Every note of the sound starts on its first waveform.
+        assert!(module.instruments[0].keymap.iter().all(|(_, sample)| *sample == 11));
+        assert_eq!(module.instruments[0].keymap[0].0, 37);
+        assert_eq!(module.instruments[0].keymap[60].0, 25);
+
+        assert_eq!(
+            tracks(&module, 0)[0],
+            [
+                Step::Vibrato { speed: 1, depth: 2, delay: 3 },
+                Step::Restart { track: 1, step: 0 },
+                Step::Wave { sample: 11, when: Change::Now },
+                Step::Transpose(0),
+                Step::Transpose(12),
+                Step::Jump(4),
+            ]
+        );
+        assert_eq!(
+            tracks(&module, 0)[1],
+            [Step::Pace(1), Step::Volume(64), Step::Volume(48), Step::Wait(3), Step::Volume(32), Step::Jump(1)]
+        );
+        // The second sound's frequency sequence carries on in the first.
+        assert_eq!(
+            tracks(&module, 1)[0],
+            [
+                Step::Vibrato { speed: 0, depth: 0, delay: 0 },
+                Step::Wave { sample: 12, when: Change::AtWaveEnd },
+                Step::Note(5),
+                Step::Wait(2),
+                Step::Jump(5),
+                Step::Restart { track: 1, step: 0 },
+                Step::Wave { sample: 11, when: Change::Now },
+                Step::Transpose(0),
+                Step::Transpose(12),
+                Step::Jump(8),
+            ]
+        );
+        // A level script two ticks a step still holds for ticks.
+        assert_eq!(
+            tracks(&module, 1)[1],
+            [Step::Pace(2), Step::Volume(64), Step::Pace(1), Step::Wait(2), Step::Pace(2), Step::End]
+        );
+        // The silent sound: frequency sequence 0, level 0.
+        assert_eq!(tracks(&module, 2)[1], [Step::Pace(1), Step::Volume(0), Step::Volume(0), Step::End]);
+    }
+
+    #[test]
+    fn a_new_file_brings_its_own_waveforms() {
+        let mut parts = tiny(true);
+        // Start recording 1 of pack 0, bend the pitch, end; slide the
+        // level.
+        parts.frequencies[1] = vec![0xE9, 0x00, 0x01, 0x00, 0xEA, 0x02, 0x05, 0x07, 0xE1];
+        parts.volumes[1] = vec![1, 1, 0, 0, 0, 0xEA, 0xFE, 0x03, 0x10, 0xE1];
+        // The first sample is a pack: its second recording has four bytes.
+        let mut pack = b"SSMP".to_vec();
+        let mut headers = vec![0u8; PACK_SIZE * 16];
+        headers[16 + 4..16 + 10].copy_from_slice(&[0, 2, 0, 0, 0, 1]);
+        pack.extend(headers);
+        pack.extend_from_slice(&[9, 8, 7, 6, 0, 0]);
+        parts.samples[0] = (pack, 0, 1);
+        let module = load(&parts.build()).unwrap();
+
+        assert_eq!((module.type_name.as_str(), module.format_name.as_str()), ("fc", "Future Composer 1.4"));
+        // Ten samples, eighty waveforms, a hundred recordings, the rest.
+        assert_eq!(module.samples.len(), 191);
+        assert!(module.samples[0].data.is_empty());
+        assert_eq!(module.samples[91].data, [9 << 8, 8 << 8, 7 << 8, 6 << 8, 0, 0]);
+        // The plain sample after the pack, with its silent word.
+        assert_eq!(module.samples[1].data, [0x1000, 0x2000, 0x3000, 0x4000, 0, 0]);
+        assert_eq!(module.samples[10].data, [0x7F00, 0x7F00, -0x8000, -0x8000]);
+        assert!(module.samples[10].loop_.is_active());
+        assert!(module.samples[11].data.is_empty());
+        // Portamento is not doubled.
+        assert_eq!(cell(&module, 0, 2, 0).param as i8, -5);
+
+        // The note starts on the recording; the byte after a bend is a
+        // pitch.
+        assert!(module.instruments[1].keymap.iter().all(|(_, sample)| *sample == 92));
+        assert_eq!(
+            tracks(&module, 1)[0],
+            [
+                Step::Vibrato { speed: 0, depth: 0, delay: 0 },
+                Step::Restart { track: 1, step: 0 },
+                Step::Wave { sample: 92, when: Change::Now },
+                Step::Transpose(0),
+                Step::Bend { step: 2, ticks: 5 },
+                Step::Transpose(7),
+                Step::End,
+            ]
+        );
+        assert_eq!(
+            tracks(&module, 1)[1],
+            [Step::Pace(1), Step::VolumeSlide { step: -2, ticks: 3 }, Step::Volume(16), Step::End]
+        );
+        // Waveform 11 of the first sound's sequence is empty here: silence.
+        assert_eq!(tracks(&module, 0)[0][2], Step::Wave { sample: 11, when: Change::Now });
+        parts.frequencies[0][1] = 0x0B;
+        let module = load(&parts.build()).unwrap();
+        assert_eq!(tracks(&module, 0)[0][2], Step::Wave { sample: 191, when: Change::Now });
+        assert!(module.instruments[0].keymap.iter().all(|(_, sample)| *sample == 191));
+    }
+
+    #[test]
+    fn odd_sequences_translate_as_the_original_reads_them() {
+        let mut parts = tiny(false);
+        // The byte after a vibrato is a pitch, and so are commands the
+        // old versions lack. A loop that lands on a loop command takes it
+        // and the byte after it for pitches, and goes on from the next.
+        parts.frequencies[0] = vec![0xE3, 0x04, 0x05, 0xE9, 0xEA, 0xE0, 0x05];
+        // A level loop to before the first level wraps 256 bytes on.
+        parts.volumes[0] = vec![1, 0, 0, 0, 0, 0x7F, 0xE2, 0xE0, 0x02];
+        parts.volumes[1] = vec![1, 0, 0, 0, 0, 0x10, 0xE1];
+        let module = load(&parts.build()).unwrap();
+        let pitch = &tracks(&module, 0)[0];
+        assert_eq!(
+            pitch[..7],
+            [
+                Step::Vibrato { speed: 0, depth: 0, delay: 0 },
+                Step::Vibrato { speed: 4, depth: 5, delay: 0 },
+                Step::Note(0x69),
+                Step::Note(0x6A),
+                Step::Note(0x60),
+                Step::Transpose(5),
+                Step::Jump(7),
+            ]
+        );
+        // The loop led past itself, so the sequence is not over: it runs
+        // on through its zeros into the next, to that one's jump back.
+        assert_eq!(pitch.len(), 7 + 57 + 4);
+        assert!(pitch[7..64].iter().all(|step| *step == Step::Transpose(0)));
+        assert_eq!(pitch[64..], [Step::Wave { sample: 12, when: Change::AtWaveEnd }, Step::Note(5), Step::Wait(2), Step::Jump(1)]);
+        // Levels above 64 are 64; waveform commands mean nothing to a
+        // level script; byte 258 lies in the fifth sequence on, which
+        // this file lacks, so the loop leads nowhere.
+        let level = &tracks(&module, 0)[1];
+        assert_eq!(level[..4], [Step::Pace(1), Step::Volume(64), Step::Volume(64), Step::Jump(u16::MAX)]);
+    }
+
+    #[test]
+    fn notes_that_wrap_get_a_shifted_copy_of_their_sound() {
+        let mut parts = tiny(false);
+        // Two below the table's first entry.
+        parts.sequence[0].0[0] = (0, -15, 0);
+        let module = load(&parts.build()).unwrap();
+        // 0x0D - 15 = -2, which wraps to 126: written 72 lower, with a
+        // fourth instrument made for it.
+        assert_eq!(module.instruments.len(), 4);
+        let note = cell(&module, 0, 0, 0);
+        assert_eq!((note.note, note.instrument), (126 - 72 + 1, 4));
+        assert_eq!(tracks(&module, 3)[0][3..5], [Step::Transpose(72), Step::Transpose(84)]);
+        assert_eq!(tracks(&module, 3)[1], tracks(&module, 0)[1]);
+        // The note that does not wrap keeps the sound itself.
+        assert_eq!(cell(&module, 0, 2, 0).instrument, 2);
+    }
+
+    #[test]
+    fn the_built_in_waveforms() {
+        let waves = built_in_waves();
+        assert_eq!(waves.len(), 47);
+        assert_eq!(waves.iter().map(Vec::len).sum::<usize>(), 1344);
+        let bytes = |wave: usize| waves[wave].iter().map(|value| *value as u8).collect::<Vec<u8>>();
+        assert_eq!(bytes(0)[..18], [0xC0, 0xC0, 0xD0, 0xD8, 0xE0, 0xE8, 0xF0, 0xF8, 0, 0xF8, 0xF0, 0xE8, 0xE0, 0xD8, 0xD0, 0xC8, 0x3F, 0x37]);
+        assert_eq!(bytes(15)[16..], [0xC0, 0xB8, 0xB0, 0xA8, 0xA0, 0x98, 0x90, 0x88, 0x80, 0x88, 0x90, 0x98, 0xA0, 0xA8, 0xB0, 0x37]);
+        // Pulses: 16 low of 32, 29 low of 32, 31 low of 32, 8 low of 16.
+        assert_eq!(bytes(16).iter().filter(|value| **value == 0x81).count(), 16);
+        assert_eq!(bytes(29).iter().filter(|value| **value == 0x81).count(), 29);
+        assert_eq!(bytes(31).iter().filter(|value| **value == 0x80).count(), 31);
+        assert_eq!(bytes(32), [[0x80; 8], [0x7F; 8]].concat());
+        assert_eq!(bytes(39), bytes(38));
+        assert_eq!(bytes(41), [0x80, 0x80, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0, 0xF0, 0, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70]);
+        assert_eq!(bytes(46), [bytes(40), bytes(41)].concat());
+    }
+
+    #[test]
+    fn other_files_are_not_taken_for_one() {
+        assert_eq!(load(b"").err(), Some(LoadError::NotThisFormat));
+        assert_eq!(load(&[0x55; 4096]).err(), Some(LoadError::NotThisFormat));
+        // The signature alone is not enough: the header must make sense.
+        let mut file = tiny(false).build();
+        file[12..16].copy_from_slice(&65u32.to_be_bytes());
+        assert_eq!(load(&file).err(), Some(LoadError::NotThisFormat));
+        let mut file = tiny(true).build();
+        file[32..36].copy_from_slice(&0x0010_0000u32.to_be_bytes());
+        assert_eq!(load(&file).err(), Some(LoadError::NotThisFormat));
+    }
+
+    #[test]
+    fn a_sequence_of_no_size_runs_up_to_the_patterns() {
+        let mut file = tiny(false).build();
+        file[4..8].copy_from_slice(&0u32.to_be_bytes());
+        assert_eq!(load(&file).unwrap().orders, [0, 1]);
+    }
+
+    #[test]
+    fn truncated_and_damaged_files_do_not_panic() {
+        for fc14 in [false, true] {
+            let file = tiny(fc14).build();
+            for length in 0..file.len() {
+                let _ = load(&file[..length]);
+            }
+            // The parts up to the volume sequences must all be there.
+            assert_eq!(load(&file[..300]).err(), Some(LoadError::Truncated));
+            // Samples and waveforms may be cut short.
+            assert!(load(&file[..file.len() - 3]).is_ok());
+            let mut state = 0x2545_F491u32;
+            for _ in 0..3000 {
+                let mut damaged = file.clone();
+                for _ in 0..4 {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let at = (state >> 8) as usize % damaged.len();
+                    damaged[at] = (state >> 24) as u8;
+                }
+                let _ = load(&damaged);
+            }
+        }
+    }
 }
