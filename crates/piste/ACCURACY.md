@@ -114,5 +114,15 @@ DigiBooster 1 file now matches.
 
 ## Speed
 
-On an Apple-silicon Mac, a release build renders typical MOD, XM and S3M
-songs at about 1,000 times real time, with or without Amiga emulation.
+On an Apple-silicon Mac, a release build renders the core corpus, up to
+two minutes of each song, at these speeds:
+
+| Format | Times real time |
+|---|---|
+| MOD | 820 (950 with Amiga emulation) |
+| XM | 1,900 |
+| IT | 1,200 |
+| S3M | 3,800 |
+
+The slowest single song, a many-channel MOD, still renders at 520 times
+real time.
