@@ -14,8 +14,11 @@
 //! shortens it.)
 //!
 //! What the model cannot hold, and what is done instead:
-//! - Synthetic and hybrid instruments need MED's own synthesiser; their
-//!   samples are kept as empty ones and never sound.
+//! - Synthetic and hybrid instruments become scripts
+//!   ([`Synth`]): a track for the level's table and
+//!   one for the waveform's, their waveforms as looped samples, and one
+//!   silent sample more, after all the others, for voices to rest on.
+//!   The instrument's hold and decay are in the level's script.
 //! - A sample's transposition is not something the MOD rules know, so any
 //!   file that uses one gets instruments, whose key maps do the
 //!   transposing. Key maps also choose the sample of a multi-octave
@@ -23,22 +26,23 @@
 //! - libopenmpt's notes run eight semitones higher than the model's. A
 //!   file that goes there has all its notes written an octave lower, and
 //!   its key maps make up for it.
-//! - "Hold" and "decay" become a volume envelope. MED does not count the
-//!   first tick of a row against them; the module says so, and the player's
-//!   envelopes rest on that tick.
+//! - A sampled instrument's "hold" and "decay" become a volume envelope.
+//!   MED does not count the first tick of a row against them; the module
+//!   says so, and the player's envelopes rest on that tick.
 //! - Tempos in an effect are whole numbers (those `Fxx` cannot say are
 //!   written with [`EFFECT_TEMPO`]); speeds stop at 31.
-//! - "Set pitch" is written with [`EFFECT_RETUNE`]. Commands for MIDI and
-//!   the synthesiser, relative sample offsets and backwards play have no
-//!   counterpart and are dropped.
+//! - "Set pitch" is written with [`EFFECT_RETUNE`], the synth jump with
+//!   [`EFFECT_SYNTH_JUMP`]. Commands for MIDI, relative sample offsets and
+//!   backwards play have no counterpart and are dropped.
 //! - Only the first song of a multi-song file gets an order list; the
 //!   blocks of the others are kept after its own.
 
 use std::collections::BTreeMap;
 
 use crate::load::reader::{LoadError, Pcm, Reader, Result};
+use crate::synth::{Change, Step, Synth};
 use crate::module::{
-    Cell, ChannelSetting, EFFECT_PARAMETER_LOW, EFFECT_RETUNE, EFFECT_TEMPO, Envelope, EnvelopePoint, FirstTick, Format, Instrument, Loop,
+    Cell, ChannelSetting, EFFECT_PARAMETER_LOW, EFFECT_RETUNE, EFFECT_SYNTH_JUMP, EFFECT_TEMPO, Envelope, EnvelopePoint, FirstTick, Format, Instrument, Loop,
     LoopKind, Module, NOTE_CUT, NOTE_MAX,
     NOTE_MIN, ORDER_END, ORDER_SKIP, Pattern, Sample, VolCmd,
 };
@@ -933,8 +937,10 @@ struct Mapping {
     keyboard: [u16; WIDE_NOTES],
     /// The note each of them plays it at.
     notes: [u8; WIDE_NOTES],
-    /// Synthesised: silent here.
+    /// Synthesised: silent here, unless it is one of MED's own.
     synth: bool,
+    /// A synthetic or hybrid instrument's scripts, as the file has them.
+    script: Option<Script>,
     /// Ticks the note is held for, then how fast it dies away.
     hold: u8,
     decay: u8,
@@ -954,6 +960,7 @@ impl Mapping {
             keyboard: [sample.min(u16::MAX as usize) as u16; WIDE_NOTES],
             notes,
             synth: false,
+            script: None,
             hold: 0,
             decay: 0,
             volume: 64,
@@ -965,6 +972,21 @@ impl Mapping {
             *note = (*note as i32 + amount).clamp(NOTE_MIN as i32, WIDE_NOTE_MAX as i32) as u8;
         }
     }
+}
+
+/// The scripts of a synthetic or hybrid instrument, as the file has them.
+struct Script {
+    /// The level's table and the waveform's, and how many ticks each
+    /// takes a step.
+    volume: Vec<u8>,
+    wave: Vec<u8>,
+    volume_speed: u8,
+    wave_speed: u8,
+    /// Ticks a note holds before its level script goes on at `decay`.
+    hold: u8,
+    decay: u8,
+    /// The one-based number of its first waveform.
+    first: usize,
 }
 
 /// A sample while loading: its loop is settled only at the end.
@@ -1006,7 +1028,6 @@ struct Instruments {
     slots: Vec<Slot>,
     /// Something only instruments can express is in use.
     needed: bool,
-    synths: bool,
 }
 
 fn read_instruments(
@@ -1043,7 +1064,7 @@ fn read_instruments(
     }
     let extension_size = expansion.instr_ext_size as usize;
 
-    let mut result = Instruments { mappings: Vec::new(), slots: Vec::new(), needed: false, synths: false };
+    let mut result = Instruments { mappings: Vec::new(), slots: Vec::new(), needed: false };
     result.slots.resize_with(count, Slot::default);
     let mut padding_left = MAX_PADDING;
     // The one-based number of the next instrument's first sample.
@@ -1082,7 +1103,6 @@ fn read_instruments(
         let mut waveforms = 0usize;
         if kind == TYPE_SYNTHETIC || kind == TYPE_HYBRID {
             result.needed = true;
-            result.synths = true;
             let raw: [u8; SYNTH_SIZE] = data.array();
             let (volume_table, wave_table, count) = (be16(&raw, 8), be16(&raw, 10), be16(&raw, 14));
             if volume_table > 128 || wave_table > 128 || (count > 64 && count != 0xFFFF) {
@@ -1095,6 +1115,15 @@ fn read_instruments(
             if count <= 64 {
                 waveforms = count as usize;
             }
+            mapping.script = Some(Script {
+                volume: raw[16..16 + volume_table as usize].to_vec(),
+                wave: raw[144..144 + wave_table as usize].to_vec(),
+                volume_speed: raw[12],
+                wave_speed: raw[13],
+                hold,
+                decay,
+                first,
+            });
         } else if synth {
             mapping.keyboard = [0; WIDE_NOTES];
         }
@@ -1163,8 +1192,10 @@ fn read_instruments(
         let mut start = loop_start * 2;
         let mut end = start + loop_length * 2;
         if synth {
-            // The waveforms are left alone; what is kept is their names.
-            // Their offsets follow the instrument, all of them or none.
+            // The waveforms: 8-bit loops of a length in words, but for a
+            // hybrid's first, which is a sample with a header of its own
+            // and the instrument's loop. Their offsets follow the
+            // instrument, all of them or none.
             let mut table = *file;
             if !table.can_read(waveforms * 4) {
                 table = Cursor::new(&[]);
@@ -1174,9 +1205,26 @@ fn read_instruments(
                 if at as usize <= 6 + SYNTH_SIZE || !file.seek(offset.wrapping_add(at) as u64) {
                     continue;
                 }
-                if let Some(slot) = result.slots.get_mut(first - 1 + index) {
-                    slot.sample.name = if kind == TYPE_SYNTHETIC || index > 0 { "Synth" } else { "Hybrid" }.to_string();
-                }
+                let Some(slot) = result.slots.get_mut(first - 1 + index) else { continue };
+                let wave = kind == TYPE_SYNTHETIC || index > 0;
+                slot.sample.name = if wave { "Synth" } else { "Hybrid" }.to_string();
+                let frames = if wave {
+                    let frames = file.u16() as u32 * 2;
+                    (slot.loop_start, slot.loop_end, slot.looped) = (0, frames, true);
+                    frames
+                } else {
+                    let raw: [u8; 6] = file.array();
+                    if be16(&raw, 4) != 0 {
+                        continue;
+                    }
+                    if has_loop {
+                        (slot.loop_start, slot.loop_end, slot.looped) = (start, end, true);
+                    }
+                    be32(&raw, 0)
+                };
+                // (What the file lacks is left out.)
+                let bytes = file.bytes(frames as usize);
+                slot.sample.data = Pcm::default().decode(bytes, bytes.len()).0;
             }
         } else {
             let pcm = Pcm {
@@ -1700,6 +1748,120 @@ fn hold_envelope(hold: u8, decay: u8) -> Envelope {
     Envelope { enabled: true, points, ..Envelope::default() }
 }
 
+/// One of a synthetic instrument's tables as a track of steps, with a
+/// [`Step::Mark`] before each command for jumps to land on. Jumps within
+/// the track and the hold's decay are left as byte offsets, and so is a
+/// jump into the other track, for [`synth`] to settle.
+fn script_track(table: &[u8], speed: u8, hold: Option<(u8, u8)>, volume: bool, first: usize, samples: usize) -> Vec<Step> {
+    let mut steps = vec![Step::Pace(speed)];
+    if let Some((ticks, decay)) = hold {
+        steps.push(Step::Hold { ticks, then: decay as u16 });
+    }
+    // A waveform, by its number in the instrument; past the last sample of
+    // the file, there is none.
+    let sample = |number: u8| {
+        let sample = first + number as usize;
+        (sample <= samples).then(|| u16::try_from(sample).unwrap_or(u16::MAX))
+    };
+    let mut table = Cursor::new(table);
+    while table.can_read(1) {
+        steps.push(Step::Mark(table.pos() as u16));
+        let command = table.u8();
+        match command {
+            // End, halt.
+            0xFF | 0xFB => steps.push(Step::End),
+            0xFE => steps.push(Step::Jump(table.u8() as u16)),
+            // The end of an arpeggio, out of place.
+            0xFD => {}
+            // An arpeggio: its notes, up to a byte that is not one.
+            0xFC => {
+                let mut notes = Vec::new();
+                while table.can_read(1) {
+                    match table.u8() {
+                        note @ 0..0x80 => notes.push(Step::ArpeggioNote(note)),
+                        _ => break,
+                    }
+                }
+                if !notes.is_empty() {
+                    steps.push(Step::Arpeggio(notes.len() as u8));
+                    steps.extend(notes);
+                }
+            }
+            // A jump in the other track.
+            0xFA => steps.push(Step::Restart { track: volume as u8, step: table.u8() as u16 }),
+            // The vibrato's waveform (255 is the sine). The level's
+            // script has no such command, nor a parameter for it.
+            0xF7 if !volume => {
+                let wave = table.u8();
+                steps.push(Step::VibratoWave(if wave == 0xFF { 0 } else { sample(wave).unwrap_or(u16::MAX) }));
+            }
+            0xF6 if !volume => steps.push(Step::ResetPitch),
+            0xF7 | 0xF6 => {}
+            0xF5 | 0xF4 if volume => {
+                let looped = command == 0xF5;
+                let number = first + (table.u8() & 0x3F) as usize;
+                steps.push(Step::VolumeEnvelope { sample: u16::try_from(number).unwrap_or(u16::MAX), looped });
+            }
+            0xF5 => steps.push(Step::VibratoSpeed(table.u8())),
+            0xF4 => steps.push(Step::VibratoDepth(table.u8())),
+            0xF3 | 0xF2 => {
+                let step = if command == 0xF3 { table.u8() as i16 } else { -(table.u8() as i16) };
+                steps.push(if volume { Step::VolumeStep(step) } else { Step::PitchStep(step) });
+            }
+            0xF1 => steps.push(Step::Wait(table.u8().max(1) as u16 - 1)),
+            0xF0 => steps.push(Step::Repace(table.u8())),
+            level @ 0..=64 if volume => steps.push(Step::Volume(level)),
+            _ if volume => {}
+            // A waveform, which ends the turn even if there is none.
+            wave => {
+                if let Some(sample) = sample(wave) {
+                    steps.push(Step::Wave { sample, when: Change::Now });
+                }
+                steps.push(Step::Wait(0));
+            }
+        }
+    }
+    steps
+}
+
+/// A synthetic or hybrid instrument's scripts: the level's, then the
+/// waveform's. `samples` is how many samples the file has.
+fn synth(script: &Script, samples: usize, rest: u16) -> Synth {
+    let hold = (script.hold != 0 && script.hold != 0xFF).then_some((script.hold, script.decay));
+    let mut tracks = vec![
+        script_track(&script.volume, script.volume_speed, hold, true, script.first, samples),
+        script_track(&script.wave, script.wave_speed, None, false, script.first, samples),
+    ];
+    // Byte offsets become steps: the first command at the offset or after
+    // it. (A jump past the last goes nowhere: the track ends. One into
+    // the other track that finds nothing does nothing.)
+    let marks: Vec<Vec<(u16, u16)>> = tracks
+        .iter()
+        .map(|steps| {
+            let marks = steps.iter().enumerate().filter_map(|(index, step)| match step {
+                Step::Mark(at) => Some((*at, index as u16)),
+                _ => None,
+            });
+            marks.collect()
+        })
+        .collect();
+    let find = |track: usize, at: u16| marks[track].iter().find(|(mark, _)| *mark >= at).map(|(_, index)| *index);
+    for (index, steps) in tracks.iter_mut().enumerate() {
+        for step in steps.iter_mut() {
+            match step {
+                Step::Jump(at) => *at = find(index, *at).unwrap_or(u16::MAX),
+                Step::Hold { then, .. } => *then = find(index, *then).unwrap_or(u16::MAX),
+                Step::Restart { track, step: at } => match find(*track as usize, *at) {
+                    Some(target) => *at = target,
+                    None => *step = Step::ArpeggioNote(0),
+                },
+                _ => {}
+            }
+        }
+    }
+    Synth { tracks, periods: Vec::new(), period_range: (0, u16::MAX), rest }
+}
+
 /// `round(8363 * 2^(semitones / 12 + finetune / 96))`: the rate a sample
 /// plays at for C-5, for display; the player works from periods.
 fn c5_speed(transpose: i8, finetune: i8) -> u32 {
@@ -1747,7 +1909,8 @@ fn effect(entry: &Entry, below: Option<&Entry>, extended: bool) -> (u8, u8) {
         Fx::ExtraFinePorta if extended => (33, param),
         Fx::Midi if extended => (35, param),
         Fx::ExtraParam => (EFFECT_PARAMETER_LOW, param),
-        Fx::ExtraFinePorta | Fx::Midi | Fx::ChannelVolume | Fx::OffsetPercentage | Fx::SynthJump => (0, 0),
+        Fx::SynthJump => (EFFECT_SYNTH_JUMP, param),
+        Fx::ExtraFinePorta | Fx::Midi | Fx::ChannelVolume | Fx::OffsetPercentage => (0, 0),
     }
 }
 
@@ -1915,9 +2078,20 @@ pub fn load(data: &[u8]) -> Result<Module> {
         transposed |= sample.relative_note != 0 && !sample.data.is_empty();
         module.samples.push(sample);
     }
-    if instruments.synths {
-        module.warnings.push("Synthetic and hybrid instruments are not supported and will be silent".to_string());
-    }
+    // Somewhere for a synthetic voice to rest when its wave runs out.
+    let samples = module.samples.len();
+    let scripted = uses_instruments && instruments.mappings.iter().any(|mapping| mapping.script.is_some());
+    let rest = if scripted {
+        module.samples.push(Sample {
+            data: vec![0; 2],
+            loop_: Loop { kind: LoopKind::Forward, start: 0, end: 2 },
+            c5_speed: 8363,
+            ..Sample::default()
+        });
+        u16::try_from(module.samples.len()).unwrap_or(0)
+    } else {
+        0
+    };
 
     // Instruments: where libopenmpt has them, and also where a sample is
     // transposed, which these rules can only say with a key map.
@@ -1932,7 +2106,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
             for ((key, entry), (note, sample)) in instrument.keymap.iter_mut().enumerate().zip(wide) {
                 let (note, sample) = if uses_instruments { (*note, *sample as usize) } else { (key as u8 + 1, index + 1) };
                 let Some(target) = module.samples.get(sample.wrapping_sub(1)) else { continue };
-                if mapping.synth || !(NOTE_MIN..=WIDE_NOTE_MAX).contains(&note) {
+                if (mapping.synth && mapping.script.is_none()) || !(NOTE_MIN..=WIDE_NOTE_MAX).contains(&note) {
                     continue;
                 }
                 if sample > MAX_MAPPED_SAMPLE {
@@ -1943,6 +2117,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
                 *entry = (played as u8, sample as u8);
             }
             if uses_instruments {
+                instrument.synth = mapping.script.as_ref().map(|script| synth(script, samples, rest));
                 instrument.global_volume = mapping.volume.min(64) * 2;
                 if mapping.hold != 0 {
                     instrument.volume_envelope = hold_envelope(mapping.hold, mapping.decay);
@@ -2487,28 +2662,115 @@ mod tests {
         let file = TestFile { version: 1, songs: vec![song.clone()], samples: vec![octaves.clone(), synthetic] };
         let module = load(&file.build()).unwrap();
 
-        assert_eq!(module.samples.len(), 5);
-        assert_eq!(module.samples.iter().map(|sample| sample.data.len()).collect::<Vec<_>>(), [4, 8, 16, 0, 0]);
+        // The synthetic instrument's waveforms, then a silent loop for
+        // its voices to rest on.
+        assert_eq!(module.samples.len(), 6);
+        assert_eq!(module.samples.iter().map(|sample| sample.data.len()).collect::<Vec<_>>(), [4, 8, 16, 4, 0, 2]);
         assert_eq!(module.samples[0].data, [0x100, 0x200, 0x300, 0x400]);
         assert_eq!(module.samples[2].data[0], 13 << 8);
-        // The loop doubles with each octave.
-        let loops: Vec<(u32, u32)> = module.samples[..3].iter().map(|sample| (sample.loop_.start, sample.loop_.end)).collect();
-        assert_eq!(loops, [(0, 4), (0, 8), (0, 16)]);
+        assert_eq!(module.samples[3].data, [0x100, 0x200, 0x300, 0x400]);
+        assert_eq!(module.samples[5].data, [0, 0]);
+        // The loop doubles with each octave; a waveform loops all of itself.
+        let loops: Vec<(u32, u32)> = module.samples.iter().map(|sample| (sample.loop_.start, sample.loop_.end)).collect();
+        assert_eq!(loops, [(0, 4), (0, 8), (0, 16), (0, 4), (0, 0), (0, 2)]);
         assert_eq!((module.samples[3].name.as_str(), module.samples[4].name.as_str()), ("Synth", ""));
-        assert_eq!(module.warnings, ["Synthetic and hybrid instruments are not supported and will be silent"]);
+        assert!(module.warnings.is_empty());
 
         assert!(module.use_instruments);
         assert_eq!(module.instruments.len(), 2);
         // The longest sample plays the low notes, the shortest the high.
         let keys = &module.instruments[0].keymap;
         assert_eq!((keys[0], keys[60], keys[72], keys[84], keys[96], keys[108]), ((12, 3), (61, 3), (61, 2), (73, 2), (73, 1), (73, 1)));
-        assert_eq!(module.instruments[1].filename, "Synth");
-        assert!(module.instruments[1].keymap.iter().all(|(_, sample)| *sample == 0));
+        // The synthetic one plays its first waveform two octaves down, and
+        // has (empty) scripts.
+        let synthetic = &module.instruments[1];
+        assert_eq!(synthetic.filename, "Synth");
+        assert_eq!((synthetic.keymap[0], synthetic.keymap[60]), ((12, 4), (37, 4)));
+        let scripts = synthetic.synth.as_ref().unwrap();
+        assert_eq!(scripts.tracks, [vec![Step::Pace(0)], vec![Step::Pace(0)]]);
+        assert_eq!(scripts.rest, 6);
 
         // Tables longer than a synthetic instrument has room for.
         synth[6 + 9] = 200;
         let file = TestFile { version: 1, songs: vec![song], samples: vec![octaves, TestSample { raw: Some(synth), ..TestSample::default() }] };
         assert!(matches!(load(&file.build()), Err(LoadError::Invalid(_))));
+    }
+
+    #[test]
+    fn synthetic_instrument_scripts() {
+        let volume = vec![
+            0x40, 0xF3, 0x02, 0xF2, 0x05, 0xF1, 0x03, 0xF0, 0x04, 0xF4, 0x41, 0xF5, 0x02, 0xFA, 0x03, 0xF7, 0x20, 0x50, 0xFE, 0x00,
+        ];
+        let wave = vec![
+            0x00, 0xFC, 0x00, 0x0C, 0x07, 0xFD, 0xF4, 0x10, 0xF5, 0x20, 0xF7, 0xFF, 0xF7, 0x01, 0xF3, 0x03, 0xF2, 0x04, 0xF6, 0x05,
+            0xF1, 0x00, 0xFA, 0x00, 0xFB,
+        ];
+        let script = Script { volume, wave, volume_speed: 2, wave_speed: 3, hold: 3, decay: 9, first: 2 };
+        // Waveforms 2 to 4 are in the file; the rest sample is 9.
+        let synth = synth(&script, 4, 9);
+        use Step::*;
+        assert_eq!(
+            synth.tracks[0],
+            [
+                Pace(2), Hold { ticks: 3, then: 12 }, Mark(0), Volume(64), Mark(1), VolumeStep(2), Mark(3), VolumeStep(-5),
+                Mark(5), Wait(2), Mark(7), Repace(4), Mark(9), VolumeEnvelope { sample: 3, looped: false }, Mark(11),
+                VolumeEnvelope { sample: 4, looped: true }, Mark(13), Restart { track: 1, step: 9 },
+                // (The level's script has no vibrato waveform: F7 is a byte
+                // on its own, and 0x50 is no level.)
+                Mark(15), Mark(16), Volume(32), Mark(17), Mark(18), Jump(2),
+            ]
+        );
+        assert_eq!(
+            synth.tracks[1],
+            [
+                Pace(3), Mark(0), Wave { sample: 2, when: Change::Now }, Wait(0), Mark(1), Arpeggio(3), ArpeggioNote(0),
+                ArpeggioNote(12), ArpeggioNote(7), Mark(6), VibratoDepth(16), Mark(8), VibratoSpeed(32), Mark(10),
+                VibratoWave(0), Mark(12), VibratoWave(3), Mark(14), PitchStep(3), Mark(16), PitchStep(-4), Mark(18), ResetPitch,
+                // A waveform past the file's last still ends the turn.
+                Mark(19), Wait(0), Mark(20), Wait(0), Mark(22), Restart { track: 0, step: 2 }, Mark(24), End,
+            ]
+        );
+        assert_eq!((synth.periods.len(), synth.rest), (0, 9));
+
+        // Jumps that find nothing: within the track it ends; into the
+        // other it does nothing. No hold without a hold time, nor with 255.
+        let script = Script { volume: vec![0xFE, 0x7F, 0xFA, 0x7F], wave: vec![], hold: 255, ..script };
+        let synth = super::synth(&script, 4, 9);
+        assert_eq!(synth.tracks[0], [Pace(2), Mark(0), Jump(u16::MAX), Mark(2), ArpeggioNote(0)]);
+        assert_eq!(synth.tracks[1], [Pace(3)]);
+    }
+
+    #[test]
+    fn hybrid_instruments_and_synth_jumps() {
+        // A hybrid instrument: a 6-frame sample, then a 4-frame waveform.
+        let mut hybrid = 272u32.to_be_bytes().to_vec();
+        hybrid.extend(TYPE_HYBRID.to_be_bytes());
+        hybrid.resize(6 + SYNTH_SIZE, 0);
+        hybrid[6 + 15] = 2;
+        let offsets = hybrid.len();
+        hybrid.extend((offsets as u32 + 8).to_be_bytes());
+        hybrid.extend((offsets as u32 + 20).to_be_bytes());
+        hybrid.extend(6u32.to_be_bytes());
+        hybrid.extend(0i16.to_be_bytes());
+        hybrid.extend([1, 2, 3, 4, 5, 6]);
+        hybrid.extend(2u16.to_be_bytes());
+        hybrid.extend([0xFF, 0xFE, 0xFD, 0xFC]);
+        let hybrid = TestSample { raw: Some(hybrid), loop_: (1, 2), volume: 64, ..TestSample::default() };
+        let cells = vec![(0, 0, [13, 1, 0x0E, 0x05])];
+        let song = TestSong { orders: vec![0], blocks: vec![TestBlock { tracks: 4, rows: 64, cells }], ..TestSong::default() };
+        let module = load(&TestFile { version: 1, songs: vec![song], samples: vec![hybrid] }.build()).unwrap();
+        assert_eq!(module.samples.len(), 3);
+        assert_eq!(module.samples[0].data, [0x100, 0x200, 0x300, 0x400, 0x500, 0x600]);
+        assert_eq!((module.samples[0].loop_.start, module.samples[0].loop_.end), (2, 6));
+        assert_eq!(module.samples[1].data, [-0x100, -0x200, -0x300, -0x400]);
+        assert_eq!((module.samples[1].loop_.start, module.samples[1].loop_.end), (0, 4));
+        assert_eq!((module.samples[0].name.as_str(), module.samples[1].name.as_str()), ("Hybrid", "Synth"));
+        // Not transposed, as synthetic instruments of older files are.
+        let instrument = &module.instruments[0];
+        assert_eq!((instrument.filename.as_str(), instrument.keymap[60]), ("Hybrid", (61, 1)));
+        assert_eq!(instrument.synth.as_ref().unwrap().rest, 3);
+        // The synth jump command.
+        assert_eq!((cell(&module, 0, 0, 0).effect, cell(&module, 0, 0, 0).param), (EFFECT_SYNTH_JUMP, 5));
     }
 
     #[test]
