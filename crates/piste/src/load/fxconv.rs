@@ -485,6 +485,7 @@ impl Cmd {
             11 => (VolCmd::TonePorta, self.vol),
             12 => (VolCmd::PortaUp, self.vol),
             13 => (VolCmd::PortaDown, self.vol),
+            VOL_OFFSET if format != Format::Xm => (VolCmd::Offset, self.vol),
             _ => (VolCmd::None, 0),
         };
         // In files of the three older trackers a pattern break's row is
@@ -631,7 +632,10 @@ mod tests {
         let it = cmd.to_cell(Format::It);
         assert_eq!((it.vol_cmd, it.vol, it.effect, it.param), (VolCmd::Volume, 64, 0, 0));
         let cmd = Cmd { vol_cmd: VOL_OFFSET, vol: 3, fx: Fx::Finetune, param: 0x90, ..Cmd::default() };
-        assert!(cmd.to_cell(Format::It).is_empty());
+        assert!(cmd.to_cell(Format::Xm).is_empty());
+        // The volume column's offset, outside FastTracker's family.
+        let it = cmd.to_cell(Format::It);
+        assert_eq!((it.vol_cmd, it.vol, it.effect, it.param), (VolCmd::Offset, 3, 0, 0));
         // A pattern break to row 32, as each family writes it.
         let cmd = Cmd { fx: Fx::PatternBreak, param: 32, ..Cmd::default() };
         assert_eq!((cmd.to_cell(Format::It).effect, cmd.to_cell(Format::It).param), (3, 32));

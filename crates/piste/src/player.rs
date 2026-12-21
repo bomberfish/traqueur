@@ -1177,9 +1177,13 @@ impl Player {
 
         // Sample offset, when the row asks for one.
         let mut offset = 0u32;
-        if let Fx::Offset(_) = state.fx {
+        let column = (state.cell.vol_cmd == VolCmd::Offset).then(|| (state.cell.vol as u32) << 16);
+        if matches!(state.fx, Fx::Offset(_)) || column.is_some() {
             let frames = song.sample_frames(sample_index);
-            let wanted = state.high_offset + ((state.mem_offset as u32) << 8);
+            let wanted = match state.fx {
+                Fx::Offset(_) => state.high_offset + ((state.mem_offset as u32) << 8) + column.unwrap_or(0),
+                _ => column.unwrap_or(0),
+            };
             if wanted < frames {
                 offset = wanted;
             } else if module.format == Format::Xm {
@@ -2364,6 +2368,25 @@ mod tests {
         assert_eq!(player.voices[0].layout, Layout::Bouncing);
         run(&mut player, 6);
         assert_eq!(player.voices[0].layout, Layout::Forwards);
+    }
+
+    #[test]
+    fn the_volume_column_offset_counts_in_steps_of_65536_frames() {
+        let start = |format: Format, effect: u8, param: u8| {
+            let cells = vec![Cell { vol_cmd: VolCmd::Offset, vol: 1, effect, param, ..note(61) }];
+            let mut module = module(format, cells);
+            module.samples[0].data = vec![1000; 100_000];
+            module.samples[0].loop_ = Loop::default();
+            let mut player = Player::new(Song::new(module), 48_000);
+            run(&mut player, 1);
+            player.voices[0].cursor.position >> FRAC_BITS
+        };
+        for format in [Format::Mod, Format::S3m, Format::It] {
+            let offset = if format == Format::Mod { 9 } else { 15 };
+            // Alone, and added to an offset effect.
+            assert_eq!(start(format, 0, 0), 65536, "{format:?}");
+            assert_eq!(start(format, offset, 0x10), 65536 + 0x1000, "{format:?}");
+        }
     }
 
     #[test]

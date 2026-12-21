@@ -88,9 +88,8 @@ fn read_event(event: &mut Event, source: &mut Reader, version: u8) -> (usize, (C
     let wide_offset = |event: &mut Event, offset: u32| {
         (event.cmd, event.param) = (Cmd::Offset, offset as u8);
         if offset > 0xFF {
-            // The high part would go in the volume column, which has no
-            // such command here.
-            (event.vol_cmd, event.vol) = (VolCmd::None, 0);
+            // The high part goes in the volume column.
+            (event.vol_cmd, event.vol) = (VolCmd::Offset, (offset >> 8) as u8);
         }
     };
     if first.0 == Cmd::Offset && second.0 == Cmd::Offset {
@@ -381,6 +380,10 @@ mod tests {
         // Two offsets make one fine offset.
         let (cell, _) = event([0, 0, 0x99, 0x80, 0x10]);
         assert_eq!((cell.cmd, cell.param), (Cmd::Offset, 0x42));
+        // An offset past 0xFF00 frames keeps its high part in the volume
+        // column.
+        let (cell, _) = event([0, 0, 0x09, 0x80, 0x00]);
+        assert_eq!((cell.cmd, cell.param, cell.vol_cmd, cell.vol), (Cmd::Offset, 0x00, VolCmd::Offset, 2));
         // Vibrato continuing with a volume slide: one effect.
         let (cell, _) = event([0, 0, 0xA4, 0x00, 0x20]);
         assert_eq!((cell.cmd, cell.param, cell.vol_cmd), (Cmd::VibratoVol, 0x20, VolCmd::None));

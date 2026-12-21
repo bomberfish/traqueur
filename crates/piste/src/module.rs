@@ -49,6 +49,11 @@ pub enum VolCmd {
     TonePorta = 11,
     PortaUp = 12,
     PortaDown = 13,
+    /// A note's sample offset in steps of 65536 frames: added to that of
+    /// an offset effect beside it, or the offset by itself. (Formats whose
+    /// offsets reach further than `Oxx` alone: Digital Symphony,
+    /// DigiTrakker, UltraTracker.)
+    Offset = 14,
 }
 
 /// One pattern cell.

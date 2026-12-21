@@ -196,7 +196,7 @@ impl Player {
             self.change_note(song, channel, note, glide, playing);
         }
 
-        if let Fx::Offset(_) = fx {
+        if matches!(fx, Fx::Offset(_)) || cell.vol_cmd == VolCmd::Offset {
             self.offset_impulse(song, channel);
         }
 
@@ -995,7 +995,12 @@ impl Player {
                 return;
             }
         }
-        let wanted = state.high_offset + ((state.mem_offset as u32) << 8);
+        // (The volume column's offset counts in steps of 65536 frames.)
+        let column = if cell.vol_cmd == VolCmd::Offset { (cell.vol as u32) << 16 } else { 0 };
+        let wanted = match state.fx {
+            Fx::Offset(_) => state.high_offset + ((state.mem_offset as u32) << 8) + column,
+            _ => column,
+        };
         let voice = &mut self.voices[channel];
         if !voice.active {
             return;
