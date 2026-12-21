@@ -194,6 +194,9 @@ pub(super) struct Voice {
     pub fading: bool,
     /// 65536 down to 0.
     pub fade: i32,
+    /// FastTracker 2's fade-out per tick, taken from the instrument when
+    /// the envelopes last started over (none: the instrument's own).
+    pub fade_step: Option<u32>,
     /// Extra fade per tick for auditioned notes, which have no key to release.
     pub audition_fade: i32,
     pub new_note_action: NewNoteAction,

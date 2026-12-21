@@ -103,6 +103,12 @@ impl Player {
     }
 }
 
+/// The instrument whose fade-out speed FastTracker 2 takes up as the
+/// envelopes start over (ModPlug Tracker kept to the playing one's).
+fn fade_from(module: &Module, number: usize) -> Option<&Instrument> {
+    definition(module, number).filter(|_| !module.tracker.starts_with("ModPlug Tracker"))
+}
+
 fn definition(module: &Module, number: usize) -> Option<&Instrument> {
     number.checked_sub(1).and_then(|index| module.instruments.get(index))
 }
@@ -231,9 +237,13 @@ impl Voice {
         self.panning_envelope_on = true;
     }
 
-    fn restart_envelopes(&mut self) {
+    /// Starts the envelopes over. FastTracker 2 takes the fade-out speed
+    /// from `instrument` here, and keeps it whatever instrument the voice
+    /// goes on to play.
+    fn restart_envelopes(&mut self, instrument: Option<&Instrument>) {
         self.volume_envelope = EnvelopeCursor::default();
         self.panning_envelope = EnvelopeCursor::default();
+        self.fade_step = instrument.map(|instrument| instrument.fadeout);
     }
 
     fn restart_auto_vibrato(&mut self) {
@@ -253,7 +263,7 @@ impl Voice {
             volume = value_at(envelope, self.volume_envelope.tick) / 64.0;
         }
         if self.fading && sounding {
-            self.fade = (self.fade - instrument.fadeout as i32).max(0);
+            self.fade = (self.fade - self.fade_step.unwrap_or(instrument.fadeout) as i32).max(0);
         }
         if runs(envelope) {
             let (ended, _) = advance(&mut self.volume_envelope, envelope, self.key_off);
@@ -824,7 +834,7 @@ impl Player {
         }
         if restart {
             let voice = &mut self.voices[channel];
-            voice.restart_envelopes();
+            voice.restart_envelopes(fade_from(module, voice.instrument));
             voice.restart_auto_vibrato();
             voice.fading = false;
             voice.fade = 65536;
@@ -864,7 +874,7 @@ impl Player {
             self.fasttracker_play(song, channel, note, glide, false);
             if glide && number != 0 {
                 let voice = &mut self.voices[channel];
-                voice.restart_envelopes();
+                voice.restart_envelopes(fade_from(module, voice.instrument));
                 voice.restart_auto_vibrato();
             }
         }
@@ -925,7 +935,7 @@ impl Player {
         }
         if envelopes {
             if instrument != 0 {
-                voice.restart_envelopes();
+                voice.restart_envelopes(fade_from(module, instrument));
             }
             voice.restart_auto_vibrato();
         }
@@ -941,8 +951,13 @@ impl Player {
                 voice.fading = false;
             }
         } else {
-            voice.key_off = false;
-            voice.fading = false;
+            // (FastTracker 2 presses the key again only for a number in
+            // the cell; one taken up from an earlier row leaves the note
+            // released.)
+            if from_cell || module.tracker.starts_with("ModPlug Tracker") {
+                voice.key_off = false;
+                voice.fading = false;
+            }
             if instrument != 0 {
                 voice.panning_envelope_on = true;
             }
@@ -998,7 +1013,8 @@ impl Player {
         }
         let period = period_of(module.linear_slides, real - 13, state.finetune as i32);
         if renew && !glide && named.is_some() {
-            self.voices[channel].restart_envelopes();
+            let instrument = state.instrument;
+            self.voices[channel].restart_envelopes(fade_from(module, instrument));
         }
         let Some(sample) = sample else {
             // No sample to play: the note is silence, the one before it
@@ -1036,8 +1052,11 @@ impl Player {
             voice.fading = false;
             voice.fade = 65536;
         }
-        // ...but any note that is not a glide presses the key again.
-        if !glide {
+        // ...and presses the key again: FastTracker 2 leaves a note with
+        // no number released, fading on. (ModPlug Tracker pressed the key
+        // again for any note that is not a glide.)
+        let modplug = module.tracker.starts_with("ModPlug Tracker");
+        if !glide && (from_cell || modplug) {
             voice.key_off = false;
         }
         if renew {
@@ -1068,6 +1087,7 @@ impl Player {
             key_off: old.key_off,
             fading: old.fading,
             fade: old.fade,
+            fade_step: old.fade_step,
             vibrato_position: old.vibrato_position,
             vibrato_depth: old.vibrato_depth,
             ..Voice::default()
