@@ -42,16 +42,29 @@ pub use reader::{LoadError, Result};
 use crate::module::{Format, Module};
 use crate::quirks::{Quirk, Quirks};
 
+/// The quirks of a file ModPlug Tracker made: it wrote XM and IT files
+/// but played them its own way, with none of FastTracker's or Impulse
+/// Tracker's habits, and louder.
+pub(crate) fn modplug_quirks(format: Format) -> Quirks {
+    let mut quirks = Quirks::none();
+    quirks.set(Quirk::ModPlugLevels);
+    quirks.set(Quirk::OneLoopAtATime);
+    if format == Format::It {
+        quirks.set(Quirk::ModPlugLoops);
+        quirks.set(Quirk::ModPlugOscillators);
+        quirks.set(Quirk::LoopAfterDelaySkipsRow);
+        quirks.set(Quirk::ModPlugPeriods);
+        quirks.set(Quirk::ModPlugPingPong);
+    }
+    quirks
+}
+
 /// Quirks that follow from which tracker made the file rather than from
 /// anything one loader knows.
 fn settle_quirks(module: &mut Module) {
-    // ModPlug Tracker wrote XM and IT files but played them its own way,
-    // with none of FastTracker's or Impulse Tracker's habits, and louder.
     let modplug = module.tracker.starts_with("ModPlug Tracker") && matches!(module.format, Format::Xm | Format::It);
     if modplug {
-        module.quirks = Quirks::none();
-        module.quirks.set(Quirk::ModPlugLevels);
-        module.quirks.set(Quirk::OneLoopAtATime);
+        module.quirks = modplug_quirks(module.format);
     }
     // A format that borrows another's rules does not borrow its tracker's
     // accidents: only real MOD files get ProTracker's, and so on.

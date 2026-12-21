@@ -35,15 +35,50 @@ pub enum Quirk {
     SharedEffectMemory,
     /// Impulse Tracker: pitch is a whole number of hertz.
     WholeHertz,
+    /// Impulse Tracker: in a song with instruments, a note whose
+    /// instrument has no sample for it takes the whole cell with it,
+    /// effects included.
+    EmptyKeySwallowsCell,
+    /// Impulse Tracker: a channel that has played nothing remembers C-0,
+    /// which an instrument number on its own will then play.
+    FirstNoteMemory,
+    /// Impulse Tracker: a note with a tone portamento, when nothing is
+    /// sounding to glide from, simply plays. Without this it starts at the
+    /// pitch the channel was left at and glides from there, and with no
+    /// instrument number beside it stays a released note.
+    GlideNeedsNote,
+    /// Impulse Tracker: an instrument's or sample's own panning holds for
+    /// the one note, and the channel's panning returns with the next.
+    /// Without this it is taken with the instrument number and stays.
+    NotePanning,
     /// ModPlug Tracker: its own, louder mixing levels.
     ModPlugLevels,
     /// ModPlug Tracker: a pattern loop waits while another channel's loop
     /// is running.
     OneLoopAtATime,
+    /// ModPlug Tracker, playing an IT file: a pattern loop that has
+    /// finished keeps its start row, a loop beats a jump on its row as it
+    /// does a break, and leaving the pattern by a break or jump forgets
+    /// every loop that was running.
+    ModPlugLoops,
+    /// ModPlug Tracker, playing an IT file: vibrato, tremolo and panbrello
+    /// keep its MOD player's coarser waveforms, read before they move on;
+    /// a vibrato starts a quarter of the way round and downwards, and a
+    /// panbrello lets go of the panning as soon as it stops.
+    ModPlugOscillators,
+    /// ModPlug Tracker: Impulse Tracker's linear slides are worked out on
+    /// whole Amiga periods, which are coarse in the high octaves: notes
+    /// there sit a few cents off, and slides move in larger steps.
+    ModPlugPeriods,
+    /// ModPlug Tracker: ping-pong loops turn at the loop's end, playing
+    /// its last frame twice, where Impulse Tracker turns on that frame.
+    /// Settled when the song is prepared: switching quirks off in the
+    /// player does not undo it.
+    ModPlugPingPong,
 }
 
 impl Quirk {
-    pub const ALL: [Quirk; 11] = [
+    pub const ALL: [Quirk; 19] = [
         Quirk::VblankTiming,
         Quirk::VblankSuspect,
         Quirk::TempoOnSecondTick,
@@ -53,8 +88,16 @@ impl Quirk {
         Quirk::LoopRestartsNextPattern,
         Quirk::SharedEffectMemory,
         Quirk::WholeHertz,
+        Quirk::EmptyKeySwallowsCell,
+        Quirk::FirstNoteMemory,
+        Quirk::GlideNeedsNote,
+        Quirk::NotePanning,
         Quirk::ModPlugLevels,
         Quirk::OneLoopAtATime,
+        Quirk::ModPlugLoops,
+        Quirk::ModPlugOscillators,
+        Quirk::ModPlugPeriods,
+        Quirk::ModPlugPingPong,
     ];
 
     /// A short name for display.
@@ -69,8 +112,16 @@ impl Quirk {
             Quirk::LoopRestartsNextPattern => "E60 carries over",
             Quirk::SharedEffectMemory => "shared effect memory",
             Quirk::WholeHertz => "whole-hertz pitch",
+            Quirk::EmptyKeySwallowsCell => "empty key swallows the cell",
+            Quirk::FirstNoteMemory => "first note is C-0",
+            Quirk::GlideNeedsNote => "a glide needs a note",
+            Quirk::NotePanning => "panning per note",
             Quirk::ModPlugLevels => "modplug levels",
             Quirk::OneLoopAtATime => "one loop at a time",
+            Quirk::ModPlugLoops => "modplug pattern loops",
+            Quirk::ModPlugOscillators => "modplug vibrato",
+            Quirk::ModPlugPeriods => "modplug periods",
+            Quirk::ModPlugPingPong => "modplug ping-pong",
         }
     }
 }
@@ -97,7 +148,13 @@ impl Quirks {
             ],
             Format::S3m => &[Quirk::SharedEffectMemory],
             Format::Xm => &[Quirk::LoopAfterDelaySkipsRow, Quirk::LoopRestartsNextPattern],
-            Format::It => &[Quirk::WholeHertz],
+            Format::It => &[
+                Quirk::WholeHertz,
+                Quirk::EmptyKeySwallowsCell,
+                Quirk::FirstNoteMemory,
+                Quirk::GlideNeedsNote,
+                Quirk::NotePanning,
+            ],
         };
         let mut quirks = Quirks::none();
         for quirk in list {

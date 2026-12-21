@@ -347,8 +347,11 @@ impl Filter {
     pub fn process(&mut self, samples: &mut [f32]) {
         let (a0, b0, b1) = (self.a0, self.b0, self.b1);
         let (mut y1, mut y2) = (self.y1, self.y2);
+        // What the filter remembers counts for at most twice full scale:
+        // with the resonance right up it rings, but does not run away.
+        const LIMIT: f32 = 65536.0;
         for sample in samples {
-            let y = *sample * a0 + y1 * b0 + y2 * b1;
+            let y = *sample * a0 + y1.clamp(-LIMIT, LIMIT) * b0 + y2.clamp(-LIMIT, LIMIT) * b1;
             y2 = y1;
             y1 = y;
             *sample = y;
@@ -464,5 +467,20 @@ mod tests {
         let mut alternating: Vec<f32> = (0..4000).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
         filter.process(&mut alternating);
         assert!(alternating[3999].abs() < 0.01);
+    }
+
+    #[test]
+    fn a_ringing_filter_does_not_run_away() {
+        // Full resonance, driven hard at its own frequency for a second.
+        let mut filter = Filter::default();
+        filter.set(80.0, 127, 48_000);
+        let mut peak = 0.0f32;
+        for block in 0..100 {
+            let mut samples: Vec<f32> =
+                (0..480).map(|i| if ((block * 480 + i) / 18) % 2 == 0 { 32000.0 } else { -32000.0 }).collect();
+            filter.process(&mut samples);
+            peak = samples.iter().fold(peak, |peak, sample| peak.max(sample.abs()));
+        }
+        assert!(peak.is_finite() && peak < 2.0 * 65536.0, "{peak}");
     }
 }

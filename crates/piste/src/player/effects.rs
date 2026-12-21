@@ -5,7 +5,7 @@ use super::{Player, recall};
 use crate::module::{Format, NewNoteAction, VolCmd};
 use crate::quirks::Quirk;
 use crate::song::Song;
-use crate::tables::{IT_VOLUME_PORTA, retrigger_volume, waveform};
+use crate::tables::{IT_VOLUME_PORTA, hertz_linear_slide, hertz_slide, modplug_slide, retrigger_volume, waveform};
 
 /// An effect, whichever format wrote it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -52,7 +52,7 @@ pub(super) enum Fx {
     PatternDelay(u8),
     /// Extra ticks on this row.
     FineDelay(u8),
-    /// 0..=128.
+    /// 0..=128; anything above is ignored.
     GlobalVolume(u8),
     GlobalVolSlide(u8),
     KeyOff(u8),
@@ -72,6 +72,10 @@ pub(super) enum Fx {
     EnvelopeSwitch(u8),
     /// IT `Zxx`.
     Filter(u8),
+    /// OpenMPT's `\xx`: `Zxx`, reached by the end of the row.
+    SmoothFilter(u8),
+    /// IT `SFx`: which macro `Zxx` runs.
+    SetMacro(u8),
     /// The Amiga's LED filter: `E00` on, `E01` off.
     LedFilter(bool),
 }
@@ -103,6 +107,7 @@ fn decode_special(parameter: u8) -> Fx {
         12 => Fx::NoteCut(value),
         13 => Fx::NoteDelay(value),
         14 => Fx::PatternDelay(value),
+        15 => Fx::SetMacro(value),
         _ => Fx::None,
     }
 }
@@ -191,13 +196,14 @@ pub(super) fn decode(format: Format, effect: u8, parameter: u8) -> Fx {
                 19 => decode_special(parameter),
                 20 => Fx::Tempo(parameter),
                 21 => Fx::FineVibrato(parameter),
-                22 => Fx::GlobalVolume(if impulse { parameter.min(128) } else { parameter.min(64) * 2 }),
+                22 => Fx::GlobalVolume(if impulse { parameter } else { parameter.min(64) * 2 }),
                 23 => Fx::GlobalVolSlide(parameter),
                 24 if impulse => Fx::SetPan(parameter),
                 24 if parameter == 0xA4 => Fx::Surround(true),
                 24 => Fx::SetPan((parameter.min(0x80) as u32 * 255 / 0x80) as u8),
                 25 => Fx::Panbrello(parameter),
                 26 => Fx::Filter(parameter),
+                28 if impulse => Fx::SmoothFilter(parameter),
                 _ => Fx::None,
             }
         }
@@ -241,6 +247,7 @@ impl Player {
         let format = module.format;
         let scream = matches!(format, Format::S3m | Format::It);
         let quirks = self.quirks;
+        let cell = if format == Format::It { self.impulse_cell(module, channel, cell) } else { cell };
         let state = &mut self.channels[channel];
         state.cell = cell;
         state.vibrato_delta = 0;
@@ -267,17 +274,14 @@ impl Player {
         // Each effect's own memory.
         let classic_no_memory = quirks.has(Quirk::NoSlideMemory);
         let fx = match fx {
+            // Impulse Tracker's portamentos share memories across both
+            // columns, in an order of their own.
+            Fx::PortaUp(_) | Fx::PortaDown(_) | Fx::TonePorta(_) | Fx::TonePortaVol(_) if format == Format::It => {
+                super::impulse::slide_memories(state, fx, module.compatible_gxx)
+            }
             Fx::PortaUp(p) if !classic_no_memory => Fx::PortaUp(recall(&mut state.mem_porta_up, p)),
-            Fx::PortaDown(p) if !classic_no_memory => {
-                // Impulse Tracker's E and F share a memory.
-                let memory = if format == Format::It { &mut state.mem_porta_up } else { &mut state.mem_porta_down };
-                Fx::PortaDown(recall(memory, p))
-            }
-            Fx::TonePorta(p) => {
-                let shared = format == Format::It && !module.compatible_gxx;
-                let memory = if shared { &mut state.mem_porta_up } else { &mut state.mem_tone_porta };
-                Fx::TonePorta(recall(memory, p))
-            }
+            Fx::PortaDown(p) if !classic_no_memory => Fx::PortaDown(recall(&mut state.mem_porta_down, p)),
+            Fx::TonePorta(p) => Fx::TonePorta(recall(&mut state.mem_tone_porta, p)),
             Fx::Vibrato(p) | Fx::FineVibrato(p) => {
                 if p >> 4 != 0 {
                     state.vibrato_speed = p >> 4;
@@ -324,12 +328,40 @@ impl Player {
             Fx::Tempo(p) if format == Format::It => Fx::Tempo(recall(&mut state.mem_tempo, p)),
             other => other,
         };
+        let fx = match fx {
+            // The volume slide half of Impulse Tracker's `Lxy`, whose
+            // portamento half was seen to above.
+            Fx::TonePortaVol(p) if format == Format::It => Fx::TonePortaVol(recall(&mut state.mem_vol_slide, p)),
+            other => other,
+        };
+        if format == Format::It && !matches!(fx, Fx::PortaUp(_) | Fx::PortaDown(_) | Fx::TonePorta(_) | Fx::TonePortaVol(_)) {
+            super::impulse::slide_memories(state, fx, module.compatible_gxx);
+        }
+        if format == Format::It {
+            // Impulse Tracker keeps one depth for `Hxy` and the four times
+            // finer `Uxy`, and the volume column's depth overrules both.
+            if let Fx::Vibrato(p) = fx {
+                if p & 15 != 0 {
+                    state.vibrato_depth = (p & 15) * 4;
+                }
+            }
+            if cell.vol_cmd == VolCmd::VibratoDepth && cell.vol != 0 {
+                state.vibrato_depth = cell.vol.saturating_mul(4);
+            }
+        }
         state.fx = fx;
 
         // A delayed note waits, with the rest of its cell, for its tick.
         if let Fx::NoteDelay(ticks) = fx {
+            // Impulse Tracker has no delay of nothing: `SD0` is `SD1`. A
+            // delay the row is too short for never plays its note, but
+            // the instrument number is remembered.
+            let ticks = if format == Format::It { ticks.max(1) } else { ticks };
             if ticks > 0 {
                 state.delay = ticks as u32;
+                if format == Format::It && state.delay >= self.speed + self.fine_delay && cell.instrument != 0 {
+                    state.waiting_instrument = cell.instrument as usize;
+                }
                 return;
             }
         }
@@ -343,7 +375,11 @@ impl Player {
         let format = module.format;
         let scream = matches!(format, Format::S3m | Format::It);
         let fast = !self.quirks.is_empty() && module.fast_volume_slides && format == Format::S3m;
-        let every_tick = format == Format::It && !module.old_effects;
+        // Impulse Tracker's oscillators run on the first tick too; what
+        // "old effects" changes about that is in their own code.
+        let every_tick = format == Format::It;
+        let impulse_waves = format == Format::It && !self.quirks.has(Quirk::ModPlugOscillators);
+        let rule = self.slides(module);
         let row = self.row;
         let fx = self.channels[channel].fx;
         let state = &mut self.channels[channel];
@@ -386,34 +422,44 @@ impl Player {
             Fx::SetPan(p) => {
                 state.pan = p as i32;
                 state.surround = false;
+                state.restore_pan = None;
+                state.panbrello_hold = 0;
             }
             Fx::Surround(on) => state.surround = on,
             Fx::LedFilter(on) => self.led_filter = on,
-            Fx::GlobalVolume(p) => self.global_volume = p as i32,
+            // Impulse Tracker ignores a global volume above the maximum.
+            Fx::GlobalVolume(p) if p <= 128 => self.global_volume = p as i32,
             Fx::ChannelVolume(p) => {
                 if p <= 64 {
                     state.channel_volume = p as i32;
                 }
             }
             Fx::HighOffset(p) => state.high_offset = (p as u32) << 16,
-            Fx::FinePortaUp(p) => state.period -= p as i32 * 4,
-            Fx::FinePortaDown(p) => state.period += p as i32 * 4,
-            Fx::ExtraFinePortaUp(p) => state.period -= p as i32,
-            Fx::ExtraFinePortaDown(p) => state.period += p as i32,
+            Fx::FinePortaUp(p) => state.period = bend(state.period, p as i32 * 4, rule),
+            Fx::FinePortaDown(p) => state.period = bend(state.period, -(p as i32 * 4), rule),
+            Fx::ExtraFinePortaUp(p) => state.period = bend(state.period, p as i32, rule),
+            Fx::ExtraFinePortaDown(p) => state.period = bend(state.period, -(p as i32), rule),
             Fx::PortaUp(p) if scream => match p >> 4 {
-                0xF => state.period -= (p & 15) as i32 * 4,
-                0xE => state.period -= (p & 15) as i32,
+                0xF => state.period = bend(state.period, (p & 15) as i32 * 4, rule),
+                0xE => state.period = bend(state.period, (p & 15) as i32, rule),
                 _ => {}
             },
             Fx::PortaDown(p) if scream => match p >> 4 {
-                0xF => state.period += (p & 15) as i32 * 4,
-                0xE => state.period += (p & 15) as i32,
+                0xF => state.period = bend(state.period, -((p & 15) as i32 * 4), rule),
+                0xE => state.period = bend(state.period, -((p & 15) as i32), rule),
                 _ => {}
             },
             Fx::FineVolUp(p) => state.volume = (state.volume + p as i32).min(64),
             Fx::FineVolDown(p) => state.volume = (state.volume - p as i32).max(0),
             Fx::VolSlide(p) | Fx::TonePortaVol(p) | Fx::VibratoVol(p) => {
-                state.volume = (state.volume + slide(p, true, scream, fast)).clamp(0, 64);
+                let step = match (format, p) {
+                    // Impulse Tracker's slides by fifteen run on every
+                    // tick, the first included.
+                    (Format::It, 0x0F) => -15,
+                    (Format::It, 0xF0) => 15,
+                    _ => slide(p, true, scream, fast),
+                };
+                state.volume = (state.volume + step).clamp(0, 64);
             }
             Fx::GlobalVolSlide(p) if scream => {
                 self.global_volume = (self.global_volume + slide(p, true, true, false)).clamp(0, 128);
@@ -425,12 +471,21 @@ impl Player {
                 // The high nibble slides left in Impulse Tracker.
                 state.pan = (state.pan - slide(p, true, true, false) * 4).clamp(0, 255);
             }
+            // Impulse Tracker has four waveforms and takes any other
+            // number for the first.
+            Fx::VibratoWave(p) if impulse_waves => state.vibrato_wave = if p < 4 { p } else { 0 },
+            Fx::TremoloWave(p) if impulse_waves => state.tremolo_wave = if p < 4 { p } else { 0 },
+            Fx::PanbrelloWave(p) if impulse_waves => {
+                state.panbrello_wave = if p < 4 { p } else { 0 };
+                state.panbrello_position = 0;
+            }
             Fx::VibratoWave(p) => state.vibrato_wave = p,
             Fx::TremoloWave(p) => state.tremolo_wave = p,
             Fx::PanbrelloWave(p) => state.panbrello_wave = p,
             Fx::PatternLoop(count) => {
                 // Scream Tracker keeps one loop for the whole song, not one
                 // a channel.
+                let modplug_loops = self.quirks.has(Quirk::ModPlugLoops);
                 let waits = self.quirks.has(Quirk::OneLoopAtATime)
                     && self.channels.iter().enumerate().any(|(other, state)| other != channel && state.loop_count != 0);
                 let state = if format == Format::S3m { &mut self.channels[0] } else { &mut self.channels[channel] };
@@ -446,7 +501,7 @@ impl Player {
                     state.loop_count -= 1;
                     if state.loop_count > 0 {
                         jump = true;
-                    } else if scream {
+                    } else if scream && !modplug_loops {
                         // Done: a second loop command starts from here.
                         state.loop_row = row + 1;
                     }
@@ -460,7 +515,7 @@ impl Player {
                         // break to its left.
                         Format::Xm if self.break_row.is_some() => self.break_row = Some(target),
                         // Impulse Tracker: and cancels a jump to its left.
-                        Format::It => self.jump_order = None,
+                        Format::It if !modplug_loops => self.jump_order = None,
                         _ => {}
                     }
                 }
@@ -486,6 +541,8 @@ impl Player {
                 }
             }
             Fx::NoteCut(0) if format != Format::It => state.volume = 0,
+            Fx::SetMacro(p) if format == Format::It => state.active_macro = p,
+            Fx::Filter(p) | Fx::SmoothFilter(p) if format == Format::It => self.run_macro(song, channel, p, fx),
             Fx::Filter(p) => {
                 if p < 0x80 {
                     state.cutoff = p;
@@ -539,19 +596,23 @@ impl Player {
             Fx::Vibrato(_) | Fx::VibratoVol(_) if every_tick => self.vibrato(song, channel, false),
             Fx::FineVibrato(_) if every_tick => self.vibrato(song, channel, true),
             Fx::Tremolo(_) if every_tick => self.tremolo(song, channel),
-            Fx::Panbrello(_) if every_tick => self.panbrello(channel),
+            Fx::Panbrello(_) if every_tick => self.panbrello_impulse(channel),
             Fx::MultiRetrigger(p) if scream => self.multi_retrigger(song, channel, p, 0),
+            Fx::Tremor(p) if format == Format::It => self.tremor_impulse(song, channel, p, true),
             Fx::Tremor(p) if scream => self.tremor(song, channel, p),
             _ => {}
         }
         if self.channels[channel].cell.vol_cmd == VolCmd::VibratoDepth {
             let depth = self.channels[channel].cell.vol;
             if depth != 0 {
-                self.channels[channel].vibrato_depth = depth;
+                self.channels[channel].vibrato_depth = if format == Format::It { depth.saturating_mul(4) } else { depth };
             }
             if every_tick {
                 self.vibrato(song, channel, false);
             }
+        }
+        if format == Format::It {
+            self.panbrello_offset(channel);
         }
 
         let period = self.clamp_period(module, self.channels[channel].period);
@@ -568,6 +629,11 @@ impl Player {
         state.vibrato_delta = 0;
         state.tremolo_delta = 0;
         state.panbrello_delta = 0;
+        if song.module.format == Format::It {
+            // Impulse Tracker's arpeggio counts its ticks from the start
+            // of each playing of the row.
+            state.arpeggio_semitones = 0;
+        }
         self.first_tick(song, channel);
     }
 
@@ -577,14 +643,29 @@ impl Player {
         let format = module.format;
         let scream = matches!(format, Format::S3m | Format::It);
         let fast = !self.quirks.is_empty() && module.fast_volume_slides && format == Format::S3m;
+        let rule = self.slides(module);
         let tick = self.tick;
+        let glide = if format == Format::It { super::impulse::glide } else { tone_porta };
 
         let delay = self.channels[channel].delay;
         if delay != 0 {
             if tick == delay {
                 self.trigger(song, channel);
+                // To Impulse Tracker the delayed tick is the cell's first:
+                // a volume-column vibrato starts on it.
+                if format == Format::It && self.channels[channel].cell.vol_cmd == VolCmd::VibratoDepth {
+                    let depth = self.channels[channel].cell.vol;
+                    if depth != 0 {
+                        self.channels[channel].vibrato_depth = depth.saturating_mul(4);
+                    }
+                    self.vibrato(song, channel, false);
+                }
             }
-            return;
+            // ...and the ticks after it are its later ones, on which the
+            // volume column's slides run. Elsewhere the cell is spent.
+            if format != Format::It || tick <= delay {
+                return;
+            }
         }
 
         let state = &mut self.channels[channel];
@@ -608,19 +689,25 @@ impl Player {
             VolCmd::PanSlideLeft => state.pan = (state.pan - cell.vol as i32).max(0),
             VolCmd::PanSlideRight => state.pan = (state.pan + cell.vol as i32).min(255),
             VolCmd::PortaUp | VolCmd::PortaDown => {
-                let amount = recall(&mut state.mem_porta_up, cell.vol.saturating_mul(4)) as i32 * 4;
-                state.period += if cell.vol_cmd == VolCmd::PortaUp { -amount } else { amount };
+                // Impulse Tracker settled the row's slide memory at its
+                // start, and both columns slide by what it settled on.
+                let amount = if format == Format::It {
+                    state.mem_porta_up as i32 * 4
+                } else {
+                    recall(&mut state.mem_porta_up, cell.vol.saturating_mul(4)) as i32 * 4
+                };
+                let amount = if cell.vol_cmd == VolCmd::PortaUp { amount } else { -amount };
+                state.period = bend(state.period, amount, rule);
             }
+            VolCmd::TonePorta if format == Format::It => glide(state, state.mem_tone_porta, rule),
             VolCmd::TonePorta => {
                 let amount = if format == Format::Xm {
                     cell.vol.saturating_mul(16)
                 } else {
                     IT_VOLUME_PORTA[(cell.vol as usize).min(9)]
                 };
-                let shared = format == Format::It && !module.compatible_gxx;
-                let memory = if shared { &mut state.mem_porta_up } else { &mut state.mem_tone_porta };
-                let amount = recall(memory, amount);
-                tone_porta(state, amount);
+                let amount = recall(&mut state.mem_tone_porta, amount);
+                glide(state, amount, rule);
             }
             _ => {}
         }
@@ -632,22 +719,18 @@ impl Player {
         match fx {
             Fx::PortaUp(p) => {
                 if !scream || p < 0xE0 {
-                    state.period -= p as i32 * 4;
+                    state.period = bend(state.period, p as i32 * 4, rule);
                 }
             }
             Fx::PortaDown(p) => {
                 if !scream || p < 0xE0 {
-                    state.period += p as i32 * 4;
+                    state.period = bend(state.period, -(p as i32 * 4), rule);
                 }
             }
-            Fx::TonePorta(p) => tone_porta(state, p),
+            Fx::TonePorta(p) => glide(state, p, rule),
             Fx::TonePortaVol(p) => {
-                let amount = if format == Format::It && !module.compatible_gxx {
-                    state.mem_porta_up
-                } else {
-                    state.mem_tone_porta
-                };
-                tone_porta(state, amount);
+                let amount = state.mem_tone_porta;
+                glide(state, amount, rule);
                 state.volume = (state.volume + slide(p, false, scream, fast)).clamp(0, 64);
             }
             Fx::VolSlide(p) | Fx::VibratoVol(p) => {
@@ -676,11 +759,18 @@ impl Player {
                 };
             }
             Fx::NoteCut(at) => {
-                // Impulse Tracker treats a cut on tick 0 as one on tick 1.
+                // Impulse Tracker treats a cut on tick 0 as one on tick 1,
+                // and stops the note for good: a volume command after it
+                // has nothing to bring back.
                 if tick == (at as u32).max(1) {
-                    state.volume = 0;
+                    if format == Format::It {
+                        self.voices[channel].cut();
+                    } else {
+                        state.volume = 0;
+                    }
                 }
             }
+            Fx::SmoothFilter(p) if format == Format::It => self.run_macro(song, channel, p, fx),
             Fx::Tempo(p) if p < 0x20 && format == Format::It => {
                 // Impulse Tracker: T0x slides the tempo down, T1x up.
                 let step = (p & 15) as i32;
@@ -694,6 +784,7 @@ impl Player {
             Fx::Vibrato(_) | Fx::VibratoVol(_) => self.vibrato(song, channel, false),
             Fx::FineVibrato(_) => self.vibrato(song, channel, true),
             Fx::Tremolo(_) => self.tremolo(song, channel),
+            Fx::Panbrello(_) if format == Format::It => self.panbrello_impulse(channel),
             Fx::Panbrello(_) => self.panbrello(channel),
             Fx::Retrigger(every) => {
                 if every != 0 && tick % every as u32 == 0 {
@@ -701,6 +792,7 @@ impl Player {
                 }
             }
             Fx::MultiRetrigger(p) => self.multi_retrigger(song, channel, p, tick),
+            Fx::Tremor(p) if format == Format::It => self.tremor_impulse(song, channel, p, false),
             Fx::Tremor(p) => self.tremor(song, channel, p),
             Fx::KeyOff(at) => {
                 if tick == at as u32 {
@@ -709,6 +801,9 @@ impl Player {
             }
             _ => {}
         }
+        if format == Format::It {
+            self.panbrello_offset(channel);
+        }
 
         let period = self.clamp_period(module, self.channels[channel].period);
         self.channels[channel].period = period;
@@ -716,6 +811,9 @@ impl Player {
 
     fn vibrato(&mut self, song: &Song, channel: usize, fine: bool) {
         let module = &song.module;
+        if module.format == Format::It {
+            return self.vibrato_impulse(song, channel);
+        }
         let state = &mut self.channels[channel];
         let wave = waveform(state.vibrato_wave, state.vibrato_position, &mut self.random);
         let depth = state.vibrato_depth as i32;
@@ -731,6 +829,9 @@ impl Player {
 
     fn tremolo(&mut self, song: &Song, channel: usize) {
         let module = &song.module;
+        if module.format == Format::It {
+            return self.tremolo_impulse(song, channel);
+        }
         let state = &mut self.channels[channel];
         let wave = waveform(state.tremolo_wave, state.tremolo_position, &mut self.random);
         let divisor = if module.format == Format::It && !module.old_effects { 64 } else { 32 };
@@ -757,6 +858,9 @@ impl Player {
     }
 
     fn multi_retrigger(&mut self, song: &Song, channel: usize, parameter: u8, tick: u32) {
+        if song.module.format == Format::It {
+            return self.retrigger_impulse(song, channel, parameter);
+        }
         let interval = (parameter & 15) as u32;
         let scream = matches!(song.module.format, Format::S3m | Format::It);
         let state = &mut self.channels[channel];
@@ -786,13 +890,38 @@ impl Player {
     }
 }
 
+/// How a song's pitch slides are worked out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Slides {
+    /// On periods, by subtraction: Amiga periods, or the linear kind that
+    /// count sixty-fourths of a semitone.
+    Periods,
+    /// ModPlug Tracker's linear slides on whole Amiga periods.
+    ModPlug,
+    /// Impulse Tracker's Amiga slides on a whole number of hertz, held as
+    /// minus the frequency so that, as with periods, larger is lower.
+    Hertz,
+    /// Impulse Tracker's linear slides, on hertz held the same way.
+    HertzLinear,
+}
+
+/// A period after a pitch slide of `amount` (positive raises the pitch).
+pub(super) fn bend(period: i32, amount: i32, rule: Slides) -> i32 {
+    match rule {
+        Slides::Periods => period - amount,
+        Slides::ModPlug => modplug_slide(period, amount),
+        Slides::Hertz => hertz_slide(period, amount),
+        Slides::HertzLinear => hertz_linear_slide(period, amount),
+    }
+}
+
 /// Moves a channel's pitch towards the note it is gliding to.
-fn tone_porta(state: &mut super::Channel, amount: u8) {
+pub(super) fn tone_porta(state: &mut super::Channel, amount: u8, rule: Slides) {
     let step = amount as i32 * 4;
     if state.period < state.target_period {
-        state.period = (state.period + step).min(state.target_period);
+        state.period = bend(state.period, -step, rule).min(state.target_period);
     } else if state.period > state.target_period {
-        state.period = (state.period - step).max(state.target_period);
+        state.period = bend(state.period, step, rule).max(state.target_period);
     }
 }
 

@@ -7,6 +7,7 @@
 //! guard frames after the end continue the loop (or silence), so reads past
 //! the loop point see what will play next.
 
+use crate::mixer::FRAC_BITS;
 use crate::module::{Loop, LoopKind, Sample};
 
 /// Frames kept before the first playable frame.
@@ -43,17 +44,22 @@ impl Wave {
     }
 
     /// Lays out a sample's channels with `loop_` applied.
-    fn build_stereo(left: &[i16], right: &[i16], loop_: Loop) -> Wave {
-        let mut wave = Wave::build(left, loop_);
+    fn build_stereo(left: &[i16], right: &[i16], loop_: Loop, turn: Turn) -> Wave {
+        let mut wave = Wave::build_turning(left, loop_, turn);
         if right.len() == left.len() && !right.is_empty() {
-            wave.right = Wave::build(right, loop_).data;
+            wave.right = Wave::build_turning(right, loop_, turn).data;
         }
         wave
     }
 
     /// Lays out `frames` with `loop_` applied. Frames after a loop's end are
     /// never reached, so they are dropped.
+    #[cfg(test)]
     fn build(frames: &[i16], loop_: Loop) -> Wave {
+        Wave::build_turning(frames, loop_, Turn::AtEnd)
+    }
+
+    fn build_turning(frames: &[i16], loop_: Loop, turn: Turn) -> Wave {
         let length = frames.len() as u32;
         let (start, end) = (loop_.start.min(length), loop_.end.min(length));
         let active = loop_.kind != LoopKind::None && end > start && end - start >= 1;
@@ -75,8 +81,11 @@ impl Wave {
             // The way back mirrors the position about the loop's end: the
             // frame at the end itself (held from the last one), then back
             // down to the frame after the start, where the forward run
-            // resumes. A cycle is exactly twice the loop.
-            unrolled.push(body[body.len() - 1]);
+            // resumes. A cycle is exactly twice the loop. Impulse Tracker
+            // turns on the last frame instead, a cycle one frame shorter.
+            if turn == Turn::AtEnd {
+                unrolled.push(body[body.len() - 1]);
+            }
             unrolled.extend(body[1..].iter().rev());
         }
         let loop_len = unrolled.len();
@@ -101,6 +110,17 @@ impl Wave {
     }
 }
 
+/// Where a ping-pong loop turns back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Turn {
+    /// At the loop's end, as if a mirror stood there.
+    #[default]
+    AtEnd,
+    /// On the loop's last frame, which is then not played twice (Impulse
+    /// Tracker's own mixer).
+    OnLastFrame,
+}
+
 /// A sample's playback layouts.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Prepared {
@@ -109,9 +129,11 @@ pub(crate) struct Prepared {
     pub main: Wave,
     /// What plays while the key is held, when the sample has a sustain loop.
     pub sustain: Option<Wave>,
-    /// The sustain loop in the original sample, to translate a position in
+    /// The loops in the original sample, to translate a position in
     /// `sustain` back into `main` on release.
     sustain_loop: Loop,
+    main_loop: Loop,
+    turn: Turn,
     /// Frames in the sample as loaded.
     pub frames: u32,
 }
@@ -119,34 +141,73 @@ pub(crate) struct Prepared {
 impl Prepared {
     /// Builds the layouts and takes the sample's raw data, so the frames are
     /// held once.
+    #[cfg(test)]
     pub fn take(sample: &mut Sample) -> Prepared {
+        Prepared::take_turning(sample, Turn::AtEnd)
+    }
+
+    /// The same, with the ping-pong loops turning as `turn` says.
+    pub fn take_turning(sample: &mut Sample, turn: Turn) -> Prepared {
         let frames = std::mem::take(&mut sample.data);
         let right = std::mem::take(&mut sample.right);
         let length = frames.len() as u32;
-        let main = Wave::build_stereo(&frames, &right, sample.loop_);
+        let main = Wave::build_stereo(&frames, &right, sample.loop_, turn);
         let sustain_valid = sample.sustain.is_active() && sample.sustain.end <= length;
-        let sustain = sustain_valid.then(|| Wave::build_stereo(&frames, &right, sample.sustain));
-        Prepared { main, sustain, sustain_loop: if sustain_valid { sample.sustain } else { Loop::default() }, frames: length }
+        let sustain = sustain_valid.then(|| Wave::build_stereo(&frames, &right, sample.sustain, turn));
+        let clamped = |loop_: Loop| Loop { start: loop_.start.min(length), end: loop_.end.min(length), ..loop_ };
+        Prepared {
+            main_loop: if main.loops() { clamped(sample.loop_) } else { Loop::default() },
+            main,
+            sustain,
+            sustain_loop: if sustain_valid { sample.sustain } else { Loop::default() },
+            turn,
+            frames: length,
+        }
     }
 
     /// Where playback continues in `main` after leaving `sustain` at
-    /// `position` (whole frames).
-    pub fn release_position(&self, position: u32) -> u32 {
-        let (start, end) = (self.sustain_loop.start, self.sustain_loop.end);
-        let original = if position < end || end <= start {
-            position
-        } else {
-            // In the mirrored half of an unrolled ping-pong loop, where
-            // position `end + n` holds frame `end - n`.
-            let into = (position - end) % (end - start);
-            (end - into).min(end - 1)
+    /// `position` (frames with `FRAC_BITS` fractional bits).
+    ///
+    /// A note that was on its way back through a ping-pong sustain loop
+    /// turns forward, unless the sample's own loop is ping-pong too: then
+    /// it keeps going backwards, as Impulse Tracker's does.
+    pub fn release_position(&self, position: u64) -> u64 {
+        const ONE: u64 = 1 << FRAC_BITS;
+        let fixed = |frames: u32| (frames as u64) << FRAC_BITS;
+        // The frame a turn mirrors positions about.
+        let mirror = |end: u32| match self.turn {
+            Turn::AtEnd => fixed(end),
+            Turn::OnLastFrame => fixed(end) - ONE,
         };
-        if self.main.loops() && original >= self.main.loop_end {
-            let length = self.main.loop_end - self.main.loop_start;
-            self.main.loop_start + (original - self.main.loop_start) % length
-        } else {
-            original
+
+        // Back to a position in the sample as loaded, and a direction.
+        let (start, end) = (self.sustain_loop.start, self.sustain_loop.end);
+        let (mut original, mut backwards) = (position, false);
+        if end > start && position >= fixed(end) {
+            original = mirror(end).saturating_sub(position - fixed(end)).max(fixed(start));
+            backwards = true;
         }
+        if !self.main.loops() {
+            return original;
+        }
+
+        // Then into the sample's own loop.
+        let (start, end) = (self.main_loop.start, self.main_loop.end);
+        let length = fixed(end - start);
+        if original > fixed(end) {
+            original = fixed(start) + (original - fixed(end)) % length;
+        }
+        if self.main_loop.kind != LoopKind::PingPong || !backwards {
+            return original;
+        }
+        if original < fixed(start) {
+            // Below the loop there is nowhere to go back to: it turns at
+            // once, as it would at the loop's start.
+            let turned = 2 * fixed(start) - original;
+            return if turned >= (fixed(start) + fixed(end)) / 2 { fixed(start) } else { turned };
+        }
+        // The mirrored half of the unrolled loop is the way back.
+        (fixed(end) + mirror(end)).saturating_sub(original)
     }
 }
 
@@ -219,10 +280,39 @@ mod tests {
         let prepared = Prepared::take(&mut sample);
         assert!(sample.data.is_empty());
         assert_eq!(prepared.frames, 10);
-        assert_eq!(prepared.release_position(3), 3);
-        // Position 5 in the sustain wave is the mirrored frame 4.
-        assert_eq!(prepared.release_position(5), 4);
-        assert_eq!(prepared.release_position(6), 4);
-        assert_eq!(prepared.release_position(7), 3);
+        let released = |position: u32| (prepared.release_position((position as u64) << FRAC_BITS) >> FRAC_BITS) as u32;
+        assert_eq!(released(3), 3);
+        // Position 5 in the sustain wave is the mirror itself, past frame 4.
+        assert_eq!(released(5), 5);
+        assert_eq!(released(6), 4);
+        assert_eq!(released(7), 3);
+    }
+
+    #[test]
+    fn impulse_tracker_turns_on_the_last_frame() {
+        let wave = Wave::build_turning(&frames(), Loop { kind: LoopKind::PingPong, start: 2, end: 5 }, Turn::OnLastFrame);
+        assert_eq!((wave.loop_start, wave.loop_end), (2, 7));
+        let playable = &wave.data[GUARD_BEFORE..];
+        assert_eq!(&playable[..7], &[0, 1, 2, 3, 4, 4, 3]);
+        assert_eq!(&playable[7..10], &[2, 3, 4]);
+    }
+
+    #[test]
+    fn release_keeps_going_backwards_through_a_ping_pong_loop() {
+        // Sustain loop over frames 6..9, the sample's own over 2..8.
+        let mut sample = Sample {
+            data: frames(),
+            sustain: Loop { kind: LoopKind::PingPong, start: 6, end: 9 },
+            loop_: Loop { kind: LoopKind::PingPong, start: 2, end: 8 },
+            ..Sample::default()
+        };
+        let prepared = Prepared::take_turning(&mut sample, Turn::OnLastFrame);
+        let released = |position: u32| (prepared.release_position((position as u64) << FRAC_BITS) >> FRAC_BITS) as u32;
+        // Forwards at frame 7: carries on forwards.
+        assert_eq!(released(7), 7);
+        // Position 10 of the sustain wave is frame 7 on the way back, which
+        // in the main wave (2..8, then 7, 6, 5, 4, 3) is position 8.
+        assert_eq!(released(10), 8);
+        assert_eq!(prepared.main.data[GUARD_BEFORE + 8], 7);
     }
 }

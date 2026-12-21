@@ -34,7 +34,10 @@ pub fn effect_letter(format: Format, cell: &Cell) -> Option<u8> {
         Format::Mod | Format::Xm => {
             (cell.effect != 0 || cell.param != 0).then(|| LETTERS[(cell.effect as usize).min(35)])
         }
-        Format::S3m | Format::It => (1..=26).contains(&cell.effect).then(|| b'@' + cell.effect),
+        // 28 is `\`, OpenMPT's sliding `Zxx`.
+        Format::S3m | Format::It => {
+            ((1..=26).contains(&cell.effect) || cell.effect == 28).then(|| b'@' + cell.effect)
+        }
     }
 }
 

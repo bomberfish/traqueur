@@ -283,6 +283,33 @@ pub enum PanLaw {
     EqualPower,
 }
 
+/// Impulse Tracker's MIDI macros: what `Zxx` sends. A macro is a string
+/// of hex digits and letters that stand for values of the moment (`z` is
+/// the effect's parameter). The player understands the messages addressed
+/// to the tracker's own filter, `F0F000xx` (cutoff) and `F0F001xx`
+/// (resonance), and ignores the rest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Macros {
+    /// The sixteen macros `Z00`..`Z7F` can run; `SFx` picks which.
+    pub parametric: Vec<String>,
+    /// One for each of `Z80`..`ZFF`.
+    pub fixed: Vec<String>,
+}
+
+impl Default for Macros {
+    /// What Impulse Tracker starts with: `Z00`..`Z7F` set the cutoff and
+    /// `Z80`..`Z8F` the resonance, in sixteen steps.
+    fn default() -> Macros {
+        let mut parametric = vec![String::new(); 16];
+        parametric[0] = "F0F000z".to_string();
+        let mut fixed = vec![String::new(); 128];
+        for (step, macro_) in fixed.iter_mut().take(16).enumerate() {
+            *macro_ = format!("F0F001{:02X}", step * 8);
+        }
+        Macros { parametric, fixed }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Module {
     pub format: Format,
@@ -336,6 +363,8 @@ pub struct Module {
     pub amiga: bool,
     /// How a pan position divides a voice between left and right.
     pub pan_law: PanLaw,
+    /// IT: the song's own MIDI macros, when it brings any.
+    pub macros: Option<Macros>,
     /// The quirks of the tracker that made the file.
     pub quirks: crate::quirks::Quirks,
     /// Pattern highlighting hints.
@@ -382,6 +411,7 @@ impl Module {
             amiga_limits: false,
             amiga: false,
             pan_law: if format == Format::Xm { PanLaw::EqualPower } else { PanLaw::Linear },
+            macros: None,
             quirks: crate::quirks::Quirks::of(format),
             rows_per_beat: 4,
             rows_per_measure: 16,

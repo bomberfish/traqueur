@@ -104,6 +104,47 @@ pub(crate) fn waveform(kind: u8, position: u8, random: &mut u32) -> i32 {
     }
 }
 
+/// Impulse Tracker's oscillator waveforms, sampled at `position`, with an
+/// amplitude of 64: a sine, a ramp down, a square that swings one way
+/// only, and noise.
+pub(crate) fn impulse_waveform(kind: u8, position: u8, random: &mut u32) -> i32 {
+    match kind & 3 {
+        0 => ((position as f64 * std::f64::consts::TAU / 256.0).sin() * 64.0).round() as i32,
+        1 => 64 - (position as i32 + 1) / 2,
+        2 => {
+            if position < 128 {
+                64
+            } else {
+                0
+            }
+        }
+        _ => {
+            *random ^= *random << 13;
+            *random ^= *random >> 17;
+            *random ^= *random << 5;
+            (*random & 0x7F) as i32 - 64
+        }
+    }
+}
+
+/// ModPlug Tracker's oscillator waveforms, from its MOD player: 64 steps
+/// to the cycle and an amplitude of 127, the ramp starting from the middle.
+pub(crate) fn modplug_waveform(kind: u8, position: u8, random: &mut u32) -> i32 {
+    let position = (position & 63) as i32;
+    match kind & 3 {
+        0 => sine((position * 4) as u8),
+        1 => (if position < 32 { 0 } else { 255 }) - position * 4,
+        2 => {
+            if position < 32 {
+                127
+            } else {
+                -127
+            }
+        }
+        _ => waveform(3, 0, random),
+    }
+}
+
 /// Volume change applied by the multi-retrigger effects (`Rxy`, `Qxy`).
 pub(crate) fn retrigger_volume(kind: u8, volume: i32) -> i32 {
     match kind & 15 {
@@ -124,6 +165,91 @@ pub(crate) fn retrigger_volume(kind: u8, volume: i32) -> i32 {
         _ => volume,
     }
     .clamp(0, 64)
+}
+
+/// Scales `value` by a linear slide of `amount` sixty-fourths of a
+/// semitone, as Impulse Tracker does: a multiplication by a sixteen-bit
+/// factor, rounded to a whole number. Slides under a quarter of a semitone
+/// take one fine step; larger ones drop their odd sixty-fourths and go in
+/// steps of at most 255 sixteenths. A slide that rounding would swallow
+/// still moves the value by one.
+fn linear_slide(value: i64, amount: i32) -> i64 {
+    // The tracker's table of fine factors is off in two of its downward
+    // entries, and its slides with it.
+    let fine = |sixty_fourths: i32| match sixty_fourths {
+        -11 => 64888,
+        -15 => 64645,
+        _ => (65536.0 * 2f64.powf(sixty_fourths as f64 / 768.0)).round() as i64,
+    };
+    let coarse = |sixteenths: i32| (65536.0 * 2f64.powf(sixteenths as f64 / 192.0)).round() as i64;
+    let scale = |value: i64, factor: i64| (value * factor + 32768) >> 16;
+    let direction = amount.signum();
+    let mut size = amount.abs();
+    let mut slid = value;
+    if size < 16 {
+        slid = scale(slid, fine(direction * size));
+    } else {
+        size /= 4;
+        while size > 0 {
+            let step = size.min(255);
+            slid = scale(slid, coarse(direction * step));
+            size -= step;
+        }
+    }
+    if slid == value {
+        slid += direction as i64;
+    }
+    slid
+}
+
+/// A period after a linear slide of `amount` sixty-fourths of a semitone
+/// (positive raises the pitch), the way ModPlug Tracker worked it out:
+/// Impulse Tracker's arithmetic, on a whole Amiga period.
+pub(crate) fn modplug_slide(period: i32, amount: i32) -> i32 {
+    if period <= 0 || amount == 0 {
+        return period;
+    }
+    linear_slide(period as i64, -amount).clamp(1, i32::MAX as i64) as i32
+}
+
+/// A pitch after one of Impulse Tracker's linear slides of `amount`
+/// sixty-fourths of a semitone (positive raises the pitch). The pitch is
+/// minus a whole number of hertz.
+pub(crate) fn hertz_linear_slide(pitch: i32, amount: i32) -> i32 {
+    let frequency = -(pitch as i64);
+    if frequency <= 0 || amount == 0 {
+        return pitch;
+    }
+    -(linear_slide(frequency, amount).clamp(1, i32::MAX as i64) as i32)
+}
+
+/// The clock Impulse Tracker's Amiga slides divide: 8363 Hz at period 1712.
+const HERTZ_CLOCK: i64 = 1712 * 8363;
+
+/// A pitch after one of Impulse Tracker's Amiga slides of `amount` period
+/// units (positive raises the pitch). The pitch is minus a whole number of
+/// hertz, and the slide is worked out as if on the Amiga period that
+/// frequency stands for, the remainder dropped each time. A slide up
+/// through the top of the range gives the highest pitch there is.
+pub(crate) fn hertz_slide(pitch: i32, amount: i32) -> i32 {
+    let frequency = -(pitch as i64);
+    if frequency <= 0 || amount == 0 {
+        return pitch;
+    }
+    let divisor = HERTZ_CLOCK - frequency * amount as i64;
+    if divisor <= 0 {
+        return -i32::MAX;
+    }
+    -((HERTZ_CLOCK * frequency / divisor).clamp(1, i32::MAX as i64) as i32)
+}
+
+/// The frequency in hertz at which Impulse Tracker plays key `key` (0 is
+/// C-0) of a sample tuned to `c5_speed`: an equal-tempered semitone from a
+/// sixteen-bit table, the remainder dropped.
+pub(crate) fn hertz_note(key: i32, c5_speed: u32) -> i32 {
+    let semitone = (65536.0 * 2f64.powf((key.rem_euclid(12)) as f64 / 12.0)).round() as u64;
+    let octave = key.div_euclid(12).clamp(0, 10) as u32;
+    ((c5_speed as u64 * (semitone << octave)) >> 21).clamp(1, i32::MAX as u64) as i32
 }
 
 /// Portamento amounts for IT's volume-column `Gx`.
@@ -228,6 +354,46 @@ mod tests {
         // At phase 0 the full-band kernel is (nearly) the sample itself.
         let centre = sinc.tables[0][0];
         assert!(centre[3] > 0.99, "{centre:?}");
+    }
+
+    #[test]
+    fn modplug_slides_multiply_and_never_stall() {
+        // A semitone up from period 1712 is the next note's 1616.
+        assert_eq!(modplug_slide(1712, 64), 1616);
+        assert_eq!(modplug_slide(1616, -64), 1712);
+        // An octave in steps of 255 quarter-units.
+        assert_eq!(modplug_slide(1712, 768), 856);
+        // High up, a slide too fine to show still moves by one.
+        assert_eq!(modplug_slide(214, 1), 213);
+        assert_eq!(modplug_slide(214, -1), 215);
+    }
+
+    #[test]
+    fn impulse_tracker_linear_slides_multiply_whole_hertz() {
+        // A quarter of a semitone up, five times, from 11158 Hz.
+        let mut pitch = -11158;
+        for _ in 0..5 {
+            pitch = hertz_linear_slide(pitch, 16);
+        }
+        assert_eq!(pitch, -11993);
+        // The tracker's table is a little out fifteen fine steps down.
+        assert_eq!(hertz_linear_slide(-100_000, -15), -98_640);
+        assert_eq!(hertz_linear_slide(-100_000, -14), -98_744);
+        // Too fine to show, it still moves.
+        assert_eq!(hertz_linear_slide(-100, 1), -101);
+    }
+
+    #[test]
+    fn impulse_tracker_slides_whole_hertz_as_if_periods() {
+        // C-3 of a sample tuned to 11158 Hz, the remainder dropped.
+        assert_eq!(hertz_note(36, 11158), 2789);
+        assert_eq!(hertz_note(60, 8363), 8363);
+        // Down four period units: period 5133.4 becomes 5137.4.
+        assert_eq!(hertz_slide(-2789, -4), -2786);
+        assert_eq!(hertz_slide(-2789, 964), -3433);
+        // Up past a period of nothing: the top of the range.
+        assert_eq!(hertz_slide(-2789, 6000), -i32::MAX);
+        assert_eq!(hertz_slide(-1, -60000), -1);
     }
 
     #[test]

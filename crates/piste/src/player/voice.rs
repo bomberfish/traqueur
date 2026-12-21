@@ -1,7 +1,7 @@
 //! A sounding note: the mixer's cursor and gains, plus the envelope, fade
 //! and automatic-vibrato state that carry on after its channel moves on.
 
-use crate::mixer::{Cursor, FRAC_BITS, Filter, Gains};
+use crate::mixer::{Cursor, Filter, Gains};
 use crate::module::{Envelope, Format, Module, NewNoteAction, Sample};
 use crate::song::Song;
 use crate::tables::sine;
@@ -19,19 +19,11 @@ impl EnvelopeCursor {
     pub fn step(&mut self, envelope: &Envelope, released: bool, fasttracker: bool) -> (f32, bool) {
         let points = &envelope.points;
         let Some(last) = points.last() else { return (64.0, true) };
+        if !fasttracker {
+            return self.step_impulse(envelope, released);
+        }
 
-        // Value at the current tick, between the two points around it.
-        let after = points.iter().position(|point| point.tick > self.tick);
-        let value = match after {
-            Some(0) => points[0].value as f32,
-            Some(index) => {
-                let (a, b) = (points[index - 1], points[index]);
-                let span = (b.tick - a.tick).max(1) as f32;
-                let along = (self.tick - a.tick) as f32 / span;
-                a.value as f32 + (b.value as f32 - a.value as f32) * along
-            }
-            None => last.value as f32,
-        };
+        let value = value_at(envelope, self.tick);
         if self.ended {
             return (value, true);
         }
@@ -62,6 +54,73 @@ impl EnvelopeCursor {
     }
 }
 
+impl EnvelopeCursor {
+    /// The value last read from an Impulse Tracker envelope that is not
+    /// moving, or `None` if it has not been read at all.
+    pub fn held(&self, envelope: &Envelope) -> Option<f32> {
+        (self.tick > 0 && !envelope.points.is_empty()).then(|| value_at_impulse(envelope, self.tick - 1))
+    }
+
+    /// Impulse Tracker's envelope clock. `tick` is the position the next
+    /// tick will read. While the key is held the sustain loop is all there
+    /// is; after that the envelope's own loop takes over, and a position
+    /// past either loop's end goes back to its start, however far past.
+    /// The envelope has ended on the tick after its last point was read.
+    fn step_impulse(&mut self, envelope: &Envelope, released: bool) -> (f32, bool) {
+        let points = &envelope.points;
+        let Some(last) = points.last() else { return (64.0, true) };
+        let tick_of = |index: u8| points.get(index as usize).map_or(last.tick, |point| point.tick);
+        let mut position = self.tick;
+        let mut ended = false;
+        let (start, end) = match (envelope.sustain, envelope.loop_) {
+            (Some((start, end)), _) if !released => (tick_of(start), tick_of(end).saturating_add(1)),
+            (_, Some((start, end))) => (tick_of(start), tick_of(end).saturating_add(1)),
+            _ => {
+                ended = position > last.tick;
+                (last.tick, last.tick)
+            }
+        };
+        if position >= end {
+            position = start;
+        }
+        self.tick = position.saturating_add(1);
+        self.ended = ended;
+        (value_at_impulse(envelope, position), ended)
+    }
+}
+
+/// An Impulse Tracker envelope's value at a tick. Where two points share
+/// a tick, the first of them is the value on that tick.
+fn value_at_impulse(envelope: &Envelope, tick: u16) -> f32 {
+    let points = &envelope.points;
+    let Some(last) = points.last() else { return 64.0 };
+    let Some(index) = points.iter().position(|point| point.tick >= tick) else { return last.value as f32 };
+    let b = points[index];
+    if b.tick == tick || index == 0 {
+        return b.value as f32;
+    }
+    let a = points[index - 1];
+    let along = (tick - a.tick) as f32 / (b.tick - a.tick).max(1) as f32;
+    a.value as f32 + (b.value as f32 - a.value as f32) * along
+}
+
+/// An envelope's value at a tick, between the two points around it.
+fn value_at(envelope: &Envelope, tick: u16) -> f32 {
+    let points = &envelope.points;
+    let Some(last) = points.last() else { return 64.0 };
+    let after = points.iter().position(|point| point.tick > tick);
+    match after {
+        Some(0) => points[0].value as f32,
+        Some(index) => {
+            let (a, b) = (points[index - 1], points[index]);
+            let span = (b.tick - a.tick).max(1) as f32;
+            let along = (tick - a.tick) as f32 / span;
+            a.value as f32 + (b.value as f32 - a.value as f32) * along
+        }
+        None => last.value as f32,
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct Voice {
     pub active: bool,
@@ -69,6 +128,10 @@ pub(super) struct Voice {
     pub foreground: bool,
     /// Fading out fast, then free.
     pub dying: bool,
+    /// Dying and already silent when the tick began: it runs on, unheard,
+    /// to the tick's end (Impulse Tracker's channels do, and where one
+    /// stops matters if its sample is taken up again).
+    pub stopping: bool,
     /// Just started: its first ramp is the short one.
     pub fresh: bool,
     /// The pattern channel it belongs to.
@@ -104,6 +167,8 @@ pub(super) struct Voice {
     pub panning_envelope_on: bool,
     pub pitch_envelope_on: bool,
     pub key_off: bool,
+    /// `key_off` as it stood at the end of the last tick.
+    pub was_key_off: bool,
     pub fading: bool,
     /// 65536 down to 0.
     pub fade: i32,
@@ -116,15 +181,28 @@ pub(super) struct Voice {
 }
 
 impl Voice {
+    /// Silences the note for good: Impulse Tracker's cut is a fade that
+    /// is over at once.
+    pub fn cut(&mut self) {
+        self.dying = true;
+        self.fading = true;
+        self.fade = 0;
+    }
+
+    /// Starts all three envelopes over.
+    pub fn reset_envelopes(&mut self) {
+        self.volume_envelope = EnvelopeCursor::default();
+        self.panning_envelope = EnvelopeCursor::default();
+        self.pitch_envelope = EnvelopeCursor::default();
+    }
+
     /// Releases the key: leaves the sustain loop and, where the format
     /// says so, starts the fade-out.
     pub fn release(&mut self, song: &Song, module: &Module) {
         self.key_off = true;
         if self.in_sustain {
             if let Some(prepared) = song.waves.get(self.sample) {
-                let frames = (self.cursor.position >> FRAC_BITS) as u32;
-                let fraction = self.cursor.position & ((1 << FRAC_BITS) - 1);
-                self.cursor.position = ((prepared.release_position(frames) as u64) << FRAC_BITS) | fraction;
+                self.cursor.position = prepared.release_position(self.cursor.position);
             }
             self.in_sustain = false;
         }
@@ -136,7 +214,7 @@ impl Voice {
                 // ever, the fade is what ends the note.
                 if let Some(instrument) = envelope {
                     let volume = &instrument.volume_envelope;
-                    if !volume.enabled || volume.loop_.is_some() {
+                    if !self.volume_envelope_on || (volume.loop_.is_some() && instrument.fadeout != 0) {
                         self.fading = true;
                     }
                 }
@@ -180,24 +258,32 @@ impl Voice {
                 (value * self.vibrato_depth as i32) as f64 / 16384.0
             }
             Format::It => {
+                if vibrato.rate == 0 {
+                    return 0.0;
+                }
+                // The depth creeps up by `sweep` 256ths a tick, and only
+                // its whole part counts.
                 self.vibrato_depth = (self.vibrato_depth + vibrato.sweep as u32).min(full);
+                let depth = (self.vibrato_depth >> 8) as i32;
                 let position = self.vibrato_position;
                 self.vibrato_position = position.wrapping_add(vibrato.rate);
-                let value = match vibrato.waveform & 3 {
-                    0 => sine(position) / 2,
+                let value = match vibrato.waveform & 7 {
+                    0 => ((position as f64 * std::f64::consts::TAU / 256.0).sin() * 64.0).round() as i32,
                     1 => 64 - (position as i32 + 1) / 2,
+                    // The square wave swings one way only.
                     2 => {
                         if position < 128 {
                             64
                         } else {
-                            -64
+                            0
                         }
                     }
+                    4 => (position as i32 + 1) / 2 - 64,
                     // A cheap stand-in for IT's random waveform.
                     _ => ((position as i32).wrapping_mul(73) & 127) - 64,
                 };
                 // Positive raises the pitch, which is a smaller period.
-                -((value * self.vibrato_depth as i32) as f64) / 16384.0
+                -((value * depth / 64) as f64)
             }
             _ => 0.0,
         }
@@ -237,6 +323,38 @@ mod tests {
         assert_eq!(cursor.tick, 2);
         assert_eq!(cursor.step(&envelope, true, true).0, 64.0);
         assert_eq!(cursor.step(&envelope, true, true).0, 48.0);
+    }
+
+    #[test]
+    fn impulse_tracker_envelopes_end_a_tick_after_their_last_point() {
+        let envelope = envelope(&[(0, 64), (2, 0)]);
+        let mut cursor = EnvelopeCursor::default();
+        let steps: Vec<(f32, bool)> = (0..4).map(|_| cursor.step(&envelope, false, false)).collect();
+        assert_eq!(steps, [(64.0, false), (32.0, false), (0.0, false), (0.0, true)]);
+    }
+
+    #[test]
+    fn two_points_on_one_tick_give_impulse_tracker_the_first() {
+        let envelope = envelope(&[(0, 64), (0, 40), (4, 0)]);
+        let mut cursor = EnvelopeCursor::default();
+        let values: Vec<f32> = (0..3).map(|_| cursor.step(&envelope, false, false).0).collect();
+        assert_eq!(values, [64.0, 30.0, 20.0]);
+    }
+
+    #[test]
+    fn impulse_tracker_envelopes_go_back_to_a_loop_they_are_past() {
+        // A sustain loop on the last point and a loop over the first two:
+        // once released, the envelope is past its loop and returns to it.
+        let mut envelope = envelope(&[(0, 64), (2, 32), (6, 0)]);
+        envelope.sustain = Some((2, 2));
+        envelope.loop_ = Some((0, 1));
+        let mut cursor = EnvelopeCursor::default();
+        for _ in 0..12 {
+            cursor.step(&envelope, false, false);
+        }
+        assert_eq!(cursor.step(&envelope, false, false).0, 0.0);
+        let values: Vec<f32> = (0..4).map(|_| cursor.step(&envelope, true, false).0).collect();
+        assert_eq!(values, [64.0, 48.0, 32.0, 64.0]);
     }
 
     #[test]

@@ -15,9 +15,10 @@
 //! code concerned.
 
 use crate::load::reader::{LoadError, Pcm, Reader, Result, decode_text};
+use crate::quirks::{Quirk, Quirks};
 use crate::module::{
     Cell, ChannelSetting, DuplicateAction, DuplicateCheck, Envelope, EnvelopePoint, Format, Instrument, Loop, LoopKind,
-    Module, NOTE_CUT, NOTE_FADE, NOTE_OFF, NewNoteAction, ORDER_END, ORDER_SKIP, Pattern, Sample, VolCmd,
+    Macros, Module, NOTE_CUT, NOTE_FADE, NOTE_OFF, NewNoteAction, ORDER_END, ORDER_SKIP, Pattern, Sample, VolCmd,
 };
 
 const INSTRUMENT_SIZE: usize = 554;
@@ -259,6 +260,19 @@ pub fn load(data: &[u8]) -> Result<Module> {
     let packed: Vec<Option<(usize, &[u8])>> =
         pattern_offsets.iter().take(pattern_count).map(|offset| locate_pattern(&file, *offset)).collect();
 
+    // A pattern that is there but claims no rows, or too many, does not
+    // exist as far as playing goes: the orders that name it are passed
+    // over, like the `+++` marker.
+    for order in &mut module.orders {
+        let absent = pattern_offsets
+            .get(*order as usize)
+            .filter(|_| (*order as usize) < pattern_count)
+            .is_some_and(|offset| pattern_is_absent(&file, *offset));
+        if absent {
+            *order = ORDER_SKIP;
+        }
+    }
+
     // The channel count is libopenmpt's: one more than the highest channel
     // that any stored pattern gives a note, instrument, volume or effect
     // (repeating the previous value does not count), at least 1, and at
@@ -295,6 +309,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
         module.channel_settings.push(setting);
     }
 
+    let early_schism = (0x1000..=0x1050).contains(&header.cwtv);
     let mut total_cells = 0usize;
     let mut skipped = 0usize;
     for entry in &packed {
@@ -328,6 +343,11 @@ pub fn load(data: &[u8]) -> Result<Module> {
             if mask & 0x88 != 0 {
                 cell.effect = values.effect;
                 cell.param = values.param;
+                // Schism Tracker up to 0.50 took a global volume above the
+                // maximum for the maximum; Impulse Tracker ignores it.
+                if early_schism && cell.effect == 22 && cell.param > 0x80 {
+                    cell.param = 0x80;
+                }
             }
         });
         module.patterns.push(Pattern { rows, cells });
@@ -336,6 +356,16 @@ pub fn load(data: &[u8]) -> Result<Module> {
         module.warnings.push(format!("{skipped} oversized patterns left empty"));
     }
 
+    module.macros = extras.macros.filter(|macros| *macros != Macros::default());
+    if let Some(day) = origin.schism_day {
+        schism_quirks(day, module.linear_slides, &mut module.quirks);
+    }
+    // OpenMPT's own kind of IT file says how it wants to be played in an
+    // extension block. One without the block is from before there was
+    // anything to say: it plays by ModPlug Tracker's rules.
+    if origin.modplug_made && !data.windows(4).any(|tag| tag == b"STPM") {
+        module.quirks = super::modplug_quirks(Format::It);
+    }
     module.tracker = origin.tracker;
     if any_adpcm {
         module.tracker.push_str(" (ADPCM packed)");
@@ -391,6 +421,8 @@ struct Extras {
     modplug_chunks: bool,
     /// Channels named by ModPlug's `CNAM` chunk.
     named_channels: usize,
+    /// The MIDI macros, when the file embeds them.
+    macros: Option<Macros>,
 }
 
 fn read_extras(mut file: Reader, header: &Header, first_block: usize) -> Extras {
@@ -414,8 +446,16 @@ fn read_extras(mut file: Reader, header: &Header, first_block: usize) -> Extras 
     // MIDI macros: 9 global, 16 parametered and 128 fixed, 32 bytes each.
     if header.flags & FLAG_EMBEDDED_MIDI != 0 || header.special & SPECIAL_MIDI != 0 {
         const MIDI_CONFIG_SIZE: usize = (9 + 16 + 128) * 32;
-        if file.remaining() >= MIDI_CONFIG_SIZE {
-            let _ = file.skip(MIDI_CONFIG_SIZE);
+        if let Ok(config) = file.bytes(MIDI_CONFIG_SIZE) {
+            // Each is 32 bytes of text, ended by a NUL. The first nine are
+            // for MIDI output alone.
+            let text = |index: usize| {
+                let raw = &config[index * 32..(index + 1) * 32];
+                let end = raw.iter().position(|byte| *byte == 0).unwrap_or(raw.len());
+                raw[..end].iter().map(|byte| *byte as char).collect::<String>()
+            };
+            extras.macros =
+                Some(Macros { parametric: (9..25).map(text).collect(), fixed: (25..153).map(text).collect() });
         }
     }
 
@@ -446,6 +486,11 @@ struct Origin {
     /// ModPlug Tracker and OpenMPT up to 1.17.02.54 saved the volume
     /// column's vibrato *speed* where Impulse Tracker has vibrato depth.
     vibrato_speed_quirk: bool,
+    /// ModPlug Tracker or OpenMPT wrote the file as its own kind of IT,
+    /// not as one meant for Impulse Tracker.
+    modplug_made: bool,
+    /// For a Schism Tracker file, its version as days since 2009-10-31.
+    schism_day: Option<i64>,
 }
 
 /// Follows libopenmpt's identification, without the cases that need the
@@ -593,7 +638,8 @@ fn identify_tracker(
         };
     }
 
-    Origin { tracker, trust_data_flag, vibrato_speed_quirk }
+    let schism_day = (!modplug_made && mpt_version == 0 && cwtv >> 12 == 1).then(|| schism_day(cwtv, reserved));
+    Origin { tracker, trust_data_flag, vibrato_speed_quirk, modplug_made, schism_day }
 }
 
 fn impulse_tracker_version(cwtv: u16, cmwt: u16) -> String {
@@ -612,15 +658,57 @@ fn impulse_tracker_version(cwtv: u16, cmwt: u16) -> String {
 }
 
 /// Schism Tracker counts days from 2009-10-31 in the low 12 bits; 0xFFF
-/// means the count is in the reserved field instead.
+/// means the count is in the reserved field instead. Versions up to 0.50
+/// count as day 0.
+fn schism_day(cwtv: u16, reserved: u32) -> i64 {
+    let cwtv = (cwtv & 0x0FFF) as i64;
+    if cwtv <= 0x050 {
+        0
+    } else if cwtv < 0xFFF {
+        cwtv - 0x050
+    } else {
+        reserved as i64
+    }
+}
+
+/// Schism Tracker grew out of ModPlug's player and came to Impulse
+/// Tracker's ways one at a time. A file plays as the version that wrote
+/// it did, so the quirks it had not yet taken up are left out, and the
+/// ModPlug arithmetic it still had is put in.
+fn schism_quirks(day: i64, linear_slides: bool, quirks: &mut Quirks) {
+    // Days since 2009-10-31 of the releases that changed each thing.
+    const HERTZ_LINEAR: i64 = 1916; // 2015-01-29
+    const HERTZ_AMIGA: i64 = 4201; // 2021-05-02
+    const NOTE_PANNING: i64 = 4201; // 2021-05-02
+    const FIRST_NOTE_MEMORY: i64 = 4877; // 2023-03-09
+    const GLIDE_NEEDS_NOTE: i64 = 5101; // 2023-10-19
+    const EMPTY_KEY_SWALLOWS_CELL: i64 = 5307; // 2024-05-12
+    if day < HERTZ_LINEAR || (day < HERTZ_AMIGA && !linear_slides) {
+        quirks.set(Quirk::ModPlugPeriods);
+    }
+    if day < NOTE_PANNING {
+        quirks.unset(Quirk::NotePanning);
+    }
+    if day < FIRST_NOTE_MEMORY {
+        quirks.unset(Quirk::FirstNoteMemory);
+    }
+    if day < GLIDE_NEEDS_NOTE {
+        quirks.unset(Quirk::GlideNeedsNote);
+    }
+    if day < EMPTY_KEY_SWALLOWS_CELL {
+        quirks.unset(Quirk::EmptyKeySwallowsCell);
+    }
+}
+
 fn schism_tracker_version(cwtv: u16, reserved: u32) -> String {
+    let day = schism_day(cwtv, reserved);
     let cwtv = (cwtv & 0x0FFF) as i64;
     if cwtv <= 0x050 {
         return format!("Schism Tracker 0.{cwtv:02x}");
     }
     // Days from 0000-03-01 to 2009-10-31, and the usual inverse.
     const EPOCH: i64 = 734_016;
-    let date = EPOCH + if cwtv < 0xFFF { cwtv - 0x050 } else { reserved as i64 };
+    let date = EPOCH + day;
     let day_of_year = |year: i64| date - (365 * year + year / 4 - year / 100 + year / 400);
     let mut year = (10_000 * date + 14_780) / 3_652_425;
     let mut day = day_of_year(year);
@@ -742,9 +830,7 @@ fn read_envelope(reader: &mut Reader, centre: i16) -> Result<Envelope> {
             continue;
         }
         let previous = points.last().map_or(0, |point| point.tick);
-        if index == 0 {
-            tick = 0;
-        } else if tick < previous {
+        if index > 0 && tick < previous {
             // MPT 1.07 could lose the high byte of a position (NoGap.it);
             // libopenmpt restores it. Failing that, never go backwards.
             if tick & 0xFF00 == 0 {
@@ -756,6 +842,11 @@ fn read_envelope(reader: &mut Reader, centre: i16) -> Result<Envelope> {
             tick = tick.max(previous);
         }
         points.push(EnvelopePoint { tick, value: (value as i16 + centre).clamp(0, 64) as u8 });
+    }
+    // An envelope starts at tick 0 wherever its first point claims to be;
+    // the points after it were judged against that claim.
+    if let Some(first) = points.first_mut() {
+        first.tick = 0;
     }
     reader.skip(1)?;
 
@@ -973,9 +1064,27 @@ fn read_sample(file: &Reader, offset: usize, song: &Header, origin: &Origin, fra
                         loaded.warning = Some("packed data damaged or cut short");
                     }
                 } else if !bits16 && header.convert == CVT_ADPCM {
-                    sample.data = vec![0; frames];
+                    // The MODPlugin's packing: a table of sixteen steps,
+                    // then half a byte a frame, low half first, each
+                    // naming the step to take from the frame before.
+                    let table = reader.bytes_lenient(16);
+                    let packed = reader.bytes_lenient(frames.div_ceil(2));
+                    let mut data = Vec::with_capacity(frames + 1);
+                    let mut value = 0i8;
+                    if !stereo && table.len() == 16 {
+                        for byte in packed {
+                            for step in [byte & 15, byte >> 4] {
+                                value = value.wrapping_add(table[step as usize] as i8);
+                                data.push((value as i16) << 8);
+                            }
+                        }
+                    }
+                    if data.len() < frames {
+                        loaded.warning = Some("ADPCM data cut short");
+                    }
+                    data.resize(frames, 0);
+                    sample.data = data;
                     loaded.adpcm = true;
-                    loaded.warning = Some("ADPCM packing is not supported");
                 } else {
                     let pcm = Pcm {
                         bits16,
@@ -1159,6 +1268,20 @@ fn locate_pattern<'a>(file: &Reader<'a>, offset: usize) -> Option<(usize, &'a [u
     Some((rows, reader.bytes_lenient(packed_length)))
 }
 
+/// Whether the pattern at `offset` is stored with a row count no pattern
+/// can have (or is cut off before it says). Unlike a pattern with no
+/// offset, or one past the end of the file, such a pattern is not an empty
+/// one: it is not there at all.
+fn pattern_is_absent(file: &Reader, offset: usize) -> bool {
+    if offset == 0 {
+        return false;
+    }
+    let Ok(mut reader) = file.at(offset) else { return false };
+    let _ = reader.u16le();
+    let rows = reader.u16le().unwrap_or(0) as usize;
+    reader.skip(4).is_err() || !(1..=MAX_ROWS).contains(&rows)
+}
+
 /// A volume column byte as a command and its value.
 fn volume_column(byte: u8, vibrato_speed_quirk: bool) -> (VolCmd, u8) {
     match byte {
@@ -1234,7 +1357,8 @@ fn unpack_pattern(data: &[u8], rows: usize, vibrato_speed_quirk: bool, mut visit
             let Ok(param) = reader.u8() else { return };
             // Stored even when the effect is not one: a parameter alone
             // must still replace the remembered effect.
-            last.effect = if (1..=26).contains(&effect) { effect } else { 0 };
+            // 28 is OpenMPT's `\xx`, a `Zxx` that slides.
+            last.effect = if (1..=26).contains(&effect) || effect == 28 { effect } else { 0 };
             last.param = param;
         }
         visit(row, channel, mask, *last);
@@ -2065,6 +2189,78 @@ mod tests {
         assert_eq!(named(0x5131, 0x0214, &[0x02, 0x05, 0, 0]), "OpenMPT 1.31.05.02 (compatibility export)");
         assert_eq!(named(0x7123, 0x0214, &[0; 4]), "ITMCK 1.2.3");
         assert_eq!(named(0x9000, 0x0214, &[0; 4]), "Unknown");
+    }
+
+    #[test]
+    fn embedded_macros_are_kept_when_they_differ_from_the_defaults() {
+        let config = |parametric_1: &[u8]| {
+            let mut config = vec![0u8; 153 * 32];
+            config[9 * 32..9 * 32 + 7].copy_from_slice(b"F0F000z");
+            config[10 * 32..10 * 32 + parametric_1.len()].copy_from_slice(parametric_1);
+            for step in 0..16 {
+                let text = format!("F0F001{:02X}", step * 8);
+                config[(25 + step) * 32..(25 + step) * 32 + 8].copy_from_slice(text.as_bytes());
+            }
+            config
+        };
+        let mut file = TestFile::new();
+        file.special = SPECIAL_MIDI;
+        // Impulse Tracker's own set: nothing to remember.
+        file.extra = config(b"");
+        assert_eq!(load(&file.build()).unwrap().macros, None);
+        // A second macro for the resonance.
+        file.extra = config(b"F0F001z");
+        let macros = load(&file.build()).unwrap().macros.unwrap();
+        assert_eq!(macros.parametric[1], "F0F001z");
+        assert_eq!((macros.parametric.len(), macros.fixed.len()), (16, 128));
+        assert_eq!(macros.fixed[15], "F0F00178");
+    }
+
+    #[test]
+    fn modplug_adpcm_samples_unpack() {
+        // Steps of 0, 1, 2, -3 and so on; each half byte picks one.
+        let mut data: Vec<u8> = (0..16).map(|step| if step == 3 { 0xFD } else { step }).collect();
+        data.extend_from_slice(&[0x21, 0x13, 0x02]);
+        let mut file = TestFile::new();
+        file.samples.push((sample_header(SAMPLE_HAS_DATA, CVT_ADPCM, 5), data));
+        let module = load(&file.build()).unwrap();
+        let frames: Vec<i16> = module.samples[0].data.iter().map(|frame| frame >> 8).collect();
+        assert_eq!(frames, [1, 3, 0, 1, 3]);
+        assert!(module.tracker.ends_with("(ADPCM packed)"));
+    }
+
+    #[test]
+    fn quirks_follow_the_tracker_and_its_version() {
+        let quirks = |cwtv: u16, reserved: &[u8; 4], tail: &[u8]| {
+            let mut file = TestFile::new();
+            file.cwtv = cwtv;
+            let mut bytes = file.build();
+            bytes[0x3C..0x40].copy_from_slice(reserved);
+            bytes.extend_from_slice(tail);
+            load(&bytes).unwrap().quirks
+        };
+        // Impulse Tracker itself.
+        let impulse = quirks(0x0214, &[1, 0, 0, 0], b"");
+        assert!(impulse.has(Quirk::FirstNoteMemory) && !impulse.has(Quirk::ModPlugPeriods));
+        // The day counts are those of the releases named beside them.
+        assert_eq!(schism_tracker_version(0x1050 + 1916, 0), "Schism Tracker 2015-01-29");
+        assert_eq!(schism_tracker_version(0x1FFF, 4201), "Schism Tracker 2021-05-02");
+        assert_eq!(schism_tracker_version(0x1FFF, 4877), "Schism Tracker 2023-03-09");
+        assert_eq!(schism_tracker_version(0x1FFF, 5101), "Schism Tracker 2023-10-19");
+        assert_eq!(schism_tracker_version(0x1FFF, 5307), "Schism Tracker 2024-05-12");
+        // Early Schism Tracker still had ModPlug's periods and none of
+        // Impulse Tracker's oddities; today's has it the other way round.
+        let early = quirks(0x1050, &[0; 4], b"");
+        assert!(early.has(Quirk::ModPlugPeriods) && !early.has(Quirk::FirstNoteMemory));
+        assert!(early.has(Quirk::WholeHertz));
+        let late = quirks(0x1FFF, &6000u32.to_le_bytes(), b"");
+        assert!(!late.has(Quirk::ModPlugPeriods) && late.has(Quirk::EmptyKeySwallowsCell));
+        // OpenMPT's own kind of IT plays as ModPlug did unless it carries
+        // the block that says otherwise.
+        let bare = quirks(0x5129, b"OMPT", b"");
+        assert!(bare.has(Quirk::ModPlugLevels) && bare.has(Quirk::ModPlugPingPong));
+        let told = quirks(0x5129, b"OMPT", b"STPM");
+        assert!(!told.has(Quirk::ModPlugLevels) && told.has(Quirk::FirstNoteMemory));
     }
 
     /// A file with one of everything, for the damage tests.

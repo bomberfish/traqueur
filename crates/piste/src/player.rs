@@ -7,11 +7,12 @@
 //! module's flags.
 
 mod effects;
+mod impulse;
 mod voice;
 
 use std::sync::Arc;
 
-use effects::Fx;
+use effects::{Fx, Slides};
 use voice::{EnvelopeCursor, Voice};
 
 use crate::mixer::{self, FRAC_BITS, Interpolation};
@@ -24,6 +25,7 @@ use crate::quirks::{Quirk, Quirks};
 use crate::song::Song;
 use crate::tables::{
     OCTAVE_PERIODS, PAL_CLOCK, PERIOD_CLOCK, PROTRACKER_NOTES, PROTRACKER_PERIODS, fasttracker_period,
+    hertz_note,
 };
 
 /// Voices kept beyond one per channel, for notes still ringing after their
@@ -116,6 +118,28 @@ struct Channel {
     /// IT filter settings from `Zxx`, 0..=127.
     cutoff: u8,
     resonance: u8,
+
+    // Impulse Tracker's memories of what the channel was asked to play;
+    // `pattern_note` is its memory of the note last played.
+    /// The note last asked for, played or not (0 after a note-off or cut).
+    asked_note: u8,
+    /// The last note in the pattern, whatever came after.
+    last_note: u8,
+    /// An instrument number waiting for a note to take it up.
+    waiting_instrument: usize,
+    /// The instrument number last seen in the pattern, existing or not.
+    seen_instrument: usize,
+    /// The sample in use: one-based, 0 for none.
+    sample_number: usize,
+    /// A tone portamento has somewhere to go.
+    has_target: bool,
+    /// The panning and surround to return to at the next note, when an
+    /// instrument's or sample's own panning has taken their place.
+    restore_pan: Option<(i32, bool)>,
+    /// The last panbrello offset, which holds until a note or a panning.
+    panbrello_hold: i32,
+    /// The macro `Zxx` runs, of the sixteen (`SFx`).
+    active_macro: u8,
     /// Level for the interface's meters.
     level: [f32; 2],
 }
@@ -419,6 +443,19 @@ impl Player {
                 ..Channel::default()
             })
             .collect();
+        if module.format == Format::It {
+            // An Impulse Tracker channel is silent until an instrument
+            // number gives it a volume.
+            for channel in &mut self.channels {
+                channel.volume = 0;
+            }
+        }
+        if self.quirks.has(Quirk::FirstNoteMemory) {
+            for channel in &mut self.channels {
+                channel.pattern_note = 1;
+                channel.asked_note = 1;
+            }
+        }
         self.voices = (0..module.channels + BACKGROUND_VOICES).map(|_| Voice::default()).collect();
         self.order = order.min(module.orders.len().saturating_sub(1));
         self.row = row;
@@ -512,7 +549,16 @@ impl Player {
             };
             // A silent voice still moves, but need not be mixed.
             if voice.gains.is_silent() {
-                if voice.dying || !mixer::advance(wave, &mut voice.cursor, count as u64) {
+                // Impulse Tracker's foreground notes run on to the end of
+                // the tick, where the next tick finds them (the position
+                // matters if the channel takes the sample up again).
+                let lingers = voice.foreground && song.module.format == Format::It;
+                if voice.dying && lingers && !voice.stopping {
+                    // Ramped down to silence: Impulse Tracker's mixer
+                    // leaves such a note back at its top.
+                    voice.cursor.position = 0;
+                    voice.active = false;
+                } else if (voice.dying && !lingers) || !mixer::advance(wave, &mut voice.cursor, count as u64) {
                     voice.active = false;
                 }
                 continue;
@@ -778,7 +824,8 @@ impl Player {
             (self.loop_jump.is_some(), self.break_row.is_some(), self.jump_order.is_some());
         // A jump or break gives way to a pattern loop, except in FastTracker
         // always, and in Impulse Tracker when it is a jump.
-        let jump_wins = !looping || format == Format::Xm || (format == Format::It && jumping);
+        let modplug_loops = self.quirks.has(Quirk::ModPlugLoops);
+        let jump_wins = !looping || format == Format::Xm || (format == Format::It && jumping && !modplug_loops);
         if (breaking || jumping) && jump_wins {
             let mut order = self.jump_order.unwrap_or(self.order + 1);
             if order >= module.orders.len() {
@@ -786,7 +833,7 @@ impl Player {
             }
             self.broke = true;
             // Scream Tracker forgets its loops on leaving the pattern.
-            if order != self.order && format == Format::S3m {
+            if order != self.order && (format == Format::S3m || modplug_loops) {
                 for channel in &mut self.channels {
                     channel.loop_count = 0;
                 }
@@ -825,8 +872,36 @@ impl Player {
 
     // ---- pitch ---------------------------------------------------------------------------
 
+    /// Pitch is in the linear periods that count sixty-fourths of a
+    /// semitone: FastTracker's linear table. (Impulse Tracker's linear
+    /// slides work on hertz, ModPlug Tracker's on Amiga periods.)
     fn linear(&self, module: &Module) -> bool {
-        module.linear_slides && matches!(module.format, Format::Xm | Format::It)
+        module.linear_slides && module.format == Format::Xm
+    }
+
+    /// ModPlug Tracker's way with a linear-slide Impulse Tracker song is in
+    /// force: periods are whole Amiga periods at 8363 Hz, whatever the
+    /// sample's own rate, and slides multiply them.
+    fn modplug_periods(&self, module: &Module) -> bool {
+        module.format == Format::It && module.linear_slides && self.quirks.has(Quirk::ModPlugPeriods)
+    }
+
+    /// Impulse Tracker's own way with pitch is in force: a whole number of
+    /// hertz, kept negated in the channels' periods so that larger is
+    /// still lower. (ModPlug Tracker used periods: Scream Tracker's for a
+    /// song with Amiga slides, its own for linear ones.)
+    fn hertz(&self, module: &Module) -> bool {
+        module.format == Format::It && !self.quirks.has(Quirk::ModPlugPeriods)
+    }
+
+    fn slides(&self, module: &Module) -> Slides {
+        if self.modplug_periods(module) {
+            Slides::ModPlug
+        } else if self.hertz(module) {
+            if module.linear_slides { Slides::HertzLinear } else { Slides::Hertz }
+        } else {
+            Slides::Periods
+        }
     }
 
     /// The period at which `note` plays `sample`, or `None` when the note
@@ -847,7 +922,10 @@ impl Player {
                     Some(fasttracker_period(real, fine * 8).max(1))
                 }
             }
-            Format::It if module.linear_slides => Some(7680 - key * 64),
+            Format::It if self.modplug_periods(module) => {
+                Some((((OCTAVE_PERIODS[(key % 12) as usize] << 5) >> (key / 12)) as i32).max(1))
+            }
+            Format::It if self.hertz(module) => Some(-hertz_note(key, c5_speed)),
             Format::Mod => {
                 // ProTracker's own tables: the plain one where it reaches,
                 // else the finetuned octave shifted into place.
@@ -871,9 +949,11 @@ impl Player {
     fn frequency(&self, module: &Module, period: f64, c5_speed: u32) -> f64 {
         match module.format {
             Format::Xm if module.linear_slides => 8363.0 * 2f64.powf((4608.0 - period) / 768.0),
-            Format::It if module.linear_slides => {
-                let frequency = c5_speed as f64 * 2f64.powf((3840.0 - period) / 768.0);
-                // Impulse Tracker's pitch is a whole number of hertz.
+            Format::It if self.modplug_periods(module) => {
+                if period <= 0.0 { 0.0 } else { c5_speed as f64 * 1712.0 / period }
+            }
+            Format::It if self.hertz(module) => {
+                let frequency = (-period).max(0.0);
                 if self.quirks.has(Quirk::WholeHertz) { frequency.floor() } else { frequency }
             }
             _ if period <= 0.0 => 0.0,
@@ -884,12 +964,21 @@ impl Player {
 
     /// A period moved by a number of semitones (up is positive).
     fn transpose(&self, module: &Module, period: f64, semitones: f64) -> f64 {
-        if self.linear(module) { period - semitones * 64.0 } else { period * 2f64.powf(-semitones / 12.0) }
+        if self.linear(module) {
+            period - semitones * 64.0
+        } else if self.hertz(module) {
+            period * 2f64.powf(semitones / 12.0)
+        } else {
+            period * 2f64.powf(-semitones / 12.0)
+        }
     }
 
     fn clamp_period(&self, module: &Module, period: i32) -> i32 {
         if self.linear(module) {
             return period.clamp(-32768, 32767);
+        }
+        if self.hertz(module) {
+            return period.clamp(-i32::MAX, -1);
         }
         if !self.quirks.is_empty() && module.amiga_limits {
             // The Amiga's hardware range, in quarter periods.
@@ -963,19 +1052,18 @@ impl Player {
         self.voices[slot] = voice;
     }
 
-    /// Applies an instrument's duplicate check to the notes its channel has
-    /// left ringing.
+    /// Applies the duplicate checks of the notes a channel has sounding or
+    /// left ringing, now that it plays another: each earlier note is judged
+    /// by its own instrument's check, against a new note of that same
+    /// instrument.
     fn check_duplicates(&mut self, module: &Module, channel: usize, instrument: usize, sample: usize, note: u8) {
-        let Some(definition) = module.instruments.get(instrument.wrapping_sub(1)) else { return };
-        if definition.duplicate_check == DuplicateCheck::Off {
-            return;
-        }
         let song = self.song.clone();
-        let first = self.channels.len();
-        for voice in self.voices.iter_mut().skip(first) {
+        for index in 0..self.voices.len() {
+            let voice = &mut self.voices[index];
             if !voice.active || voice.channel != channel || voice.instrument != instrument {
                 continue;
             }
+            let Some(definition) = module.instruments.get(instrument.wrapping_sub(1)) else { return };
             let duplicate = match definition.duplicate_check {
                 DuplicateCheck::Note => voice.pattern_note == note,
                 DuplicateCheck::Sample => voice.sample == sample,
@@ -1122,6 +1210,9 @@ impl Player {
         let module = &song.module;
         let cell = self.channels[channel].cell;
         let fx = self.channels[channel].fx;
+        if module.format == Format::It {
+            return self.trigger_impulse(song, channel);
+        }
         let has_note = (1..=120).contains(&cell.note);
         let glide = matches!(fx, Fx::TonePorta(_) | Fx::TonePortaVol(_)) || cell.vol_cmd == VolCmd::TonePorta;
         let sounding = self.voices[channel].active && !self.voices[channel].dying;
@@ -1232,6 +1323,7 @@ impl Player {
     fn update_voices(&mut self, song: &Song) {
         let module = &song.module;
         let linear = self.linear(module);
+        let rule = self.slides(module);
         let master = module.mix_volume as f32 / 128.0 * if self.quirks.has(Quirk::ModPlugLevels) {
             // ModPlug turned the level down as channels were added.
             const PRE_AMP: [u8; 16] =
@@ -1250,7 +1342,7 @@ impl Player {
                 state.level = [0.0; 2];
                 continue;
             }
-            voice.period = state.period + state.vibrato_delta;
+            voice.period = effects::bend(state.period, -state.vibrato_delta, rule);
             voice.arpeggio = state.arpeggio_semitones;
             voice.c5_speed = state.c5_speed;
             voice.volume = if state.tremor_muted { 0 } else { (state.volume + state.tremolo_delta).clamp(0, 64) };
@@ -1268,6 +1360,13 @@ impl Player {
             if !self.voices[index].active {
                 continue;
             }
+            {
+                let voice = &mut self.voices[index];
+                if voice.dying && voice.gains.is_silent() && (voice.stopping || !voice.foreground) {
+                    voice.active = false;
+                    continue;
+                }
+            }
             let mut voice = std::mem::take(&mut self.voices[index]);
             let sample = &module.samples[voice.sample.min(module.samples.len().saturating_sub(1))];
             let instrument = voice.instrument.checked_sub(1).and_then(|at| module.instruments.get(at));
@@ -1278,9 +1377,21 @@ impl Player {
             let mut pitch_semitones = 0.0f64;
             let mut filter_scale = 1.0f32;
             if let Some(instrument) = instrument {
-                let released = voice.key_off;
                 let fasttracker = module.format == Format::Xm;
-                if instrument.volume_envelope.enabled && voice.volume_envelope_on {
+                // Impulse Tracker's envelopes learn of a key-off a tick
+                // late, and its envelope switches (`S77`..`S7C`) overrule
+                // the instrument's own.
+                let released = if fasttracker { voice.key_off } else { voice.was_key_off };
+                let runs = |envelope: &crate::module::Envelope, switched_on: bool| {
+                    switched_on && (envelope.enabled || !fasttracker) && !envelope.points.is_empty()
+                };
+                // Switched off, an Impulse Tracker envelope does not go
+                // away: it stops where it is and goes on being applied
+                // (unless it never started).
+                let paused = |envelope: &crate::module::Envelope, cursor: &EnvelopeCursor| {
+                    if fasttracker || !envelope.enabled { None } else { cursor.held(envelope) }
+                };
+                if runs(&instrument.volume_envelope, voice.volume_envelope_on) {
                     let (value, ended) = voice.volume_envelope.step(&instrument.volume_envelope, released, fasttracker);
                     envelope_volume = value / 64.0;
                     if ended && module.format == Format::It {
@@ -1289,15 +1400,24 @@ impl Player {
                         voice.fading = true;
                         if value <= 0.0 {
                             voice.dying = true;
+                            voice.fade = 0;
                         }
                     }
+                } else if let Some(value) = paused(&instrument.volume_envelope, &voice.volume_envelope) {
+                    envelope_volume = value / 64.0;
                 }
-                if instrument.panning_envelope.enabled && voice.panning_envelope_on {
+                if runs(&instrument.panning_envelope, voice.panning_envelope_on) {
                     let (value, _) = voice.panning_envelope.step(&instrument.panning_envelope, released, fasttracker);
                     envelope_pan = (value - 32.0) as i32;
+                } else if let Some(value) = paused(&instrument.panning_envelope, &voice.panning_envelope) {
+                    envelope_pan = (value - 32.0) as i32;
                 }
-                if instrument.pitch_envelope.enabled && voice.pitch_envelope_on {
-                    let (value, _) = voice.pitch_envelope.step(&instrument.pitch_envelope, released, fasttracker);
+                let pitch = if runs(&instrument.pitch_envelope, voice.pitch_envelope_on) {
+                    Some(voice.pitch_envelope.step(&instrument.pitch_envelope, released, fasttracker).0)
+                } else {
+                    paused(&instrument.pitch_envelope, &voice.pitch_envelope)
+                };
+                if let Some(value) = pitch {
                     if instrument.pitch_envelope.filter {
                         filter_scale = value / 64.0;
                     } else {
@@ -1309,10 +1429,14 @@ impl Player {
                 }
             }
             voice.fade -= voice.audition_fade;
-            if voice.fade <= 0 {
+            // Impulse Tracker's fade level counts only while fading: a
+            // note taken out of its fade is back at full level.
+            let fade = if module.format == Format::It && !voice.fading { 65536 } else { voice.fade };
+            if fade <= 0 {
                 voice.fade = 0;
                 voice.dying = true;
             }
+            voice.was_key_off = voice.key_off;
 
             // Pitch: period, arpeggio, envelope, automatic vibrato.
             let mut period = voice.period as f64;
@@ -1328,7 +1452,7 @@ impl Player {
             if vibrato != 0.0 {
                 period = self.transpose(module, period, -vibrato / 64.0);
             }
-            let period = if linear { period } else { period.max(1.0) };
+            let period = if linear || self.hertz(module) { period } else { period.max(1.0) };
             let frequency = self.frequency(module, period, voice.c5_speed) * self.pitch_factor;
             let step = (frequency / self.rate as f64).clamp(0.0, 1024.0);
             voice.cursor.increment = (step * (1u64 << FRAC_BITS) as f64) as u64;
@@ -1336,13 +1460,21 @@ impl Player {
             // Level.
             let instrument_volume = instrument.map_or(1.0, |instrument| instrument.global_volume as f32 / 128.0);
             let swing = (64 + voice.volume_swing).clamp(0, 128) as f32 / 64.0;
+            // Impulse Tracker's swing may also raise a note, as far as the
+            // sample's and instrument's own volumes leave room.
+            let room = if module.format == Format::It {
+                1.0 / (sample.global_volume as f32 / 64.0 * instrument_volume).max(1.0 / 128.0)
+            } else {
+                1.0
+            };
+            let swing = swing.min(room);
             let level = voice.volume as f32 / 64.0
                 * voice.channel_volume as f32 / 64.0
                 * envelope_volume
-                * (voice.fade as f32 / 65536.0)
+                * (fade.max(0) as f32 / 65536.0)
                 * (sample.global_volume as f32 / 64.0)
                 * instrument_volume
-                * swing.min(1.0)
+                * swing
                 * global;
             let silenced = voice.dying
                 || muted.get(voice.channel).copied().unwrap_or(false)
@@ -1369,7 +1501,11 @@ impl Player {
                 right = -amplitude * 0.5;
             }
             let ramp = if voice.fresh { ramp_fresh } else { ramp_normal };
+            let started = voice.fresh;
             voice.fresh = false;
+            if voice.dying && voice.gains.is_silent() {
+                voice.stopping = true;
+            }
             voice.gains.aim(left, right, ramp);
             if voice.foreground {
                 if let Some(state) = self.channels.get_mut(voice.channel) {
@@ -1382,9 +1518,14 @@ impl Player {
                 let cutoff = voice.cutoff as f32 * filter_scale;
                 if voice.cutoff < 127 || voice.resonance > 0 || filter_scale < 1.0 {
                     voice.filter.set(cutoff, voice.resonance, self.rate);
-                } else {
+                } else if started {
+                    // Wide open and without resonance, a note starts with
+                    // no filter at all...
                     voice.filter.disable();
                 }
+                // ...but a filter that opens that far while the note
+                // sounds stays as it last was: Impulse Tracker only looks
+                // at whether to filter when a note begins.
             }
 
             self.voices[index] = voice;
@@ -1632,6 +1773,380 @@ mod tests {
         sought.seek_seconds(1.0);
         assert_eq!((sought.order(), sought.row()), (played.order(), played.row()));
         assert!(sought.active_voices() <= 1);
+    }
+
+    /// Gives a module one instrument that plays sample 1 on every key.
+    fn with_instrument(mut module: Module, instrument: crate::module::Instrument) -> Module {
+        let mut instrument = instrument;
+        instrument.keymap = (1..=120u8).map(|note| (note, 1)).collect();
+        module.instruments.push(instrument);
+        module.use_instruments = true;
+        module
+    }
+
+    /// Plays `ticks` ticks without mixing.
+    fn run(player: &mut Player, ticks: usize) {
+        for _ in 0..ticks {
+            player.next_tick();
+        }
+    }
+
+    fn sounding(player: &Player) -> usize {
+        player.voices.iter().filter(|voice| voice.active && !voice.dying).count()
+    }
+
+    #[test]
+    fn a_duplicate_check_reaches_the_note_being_replaced() {
+        use crate::module::{DuplicateAction, DuplicateCheck, Instrument, NewNoteAction};
+        let play = |second: u8, check: DuplicateCheck| {
+            let mut cells = vec![note(61), note(second)];
+            cells.resize(8, Cell::default());
+            let instrument = Instrument {
+                new_note_action: NewNoteAction::Continue,
+                duplicate_check: check,
+                duplicate_action: DuplicateAction::Cut,
+                ..Instrument::default()
+            };
+            let module = with_instrument(module(Format::It, cells), instrument);
+            let mut player = Player::new(Song::new(module), 48_000);
+            run(&mut player, 8);
+            sounding(&player)
+        };
+        // The same note again cuts the first; another note leaves it be.
+        assert_eq!(play(61, DuplicateCheck::Note), 1);
+        assert_eq!(play(64, DuplicateCheck::Note), 2);
+        assert_eq!(play(64, DuplicateCheck::Instrument), 1);
+        assert_eq!(play(61, DuplicateCheck::Off), 2);
+    }
+
+    #[test]
+    fn modplug_plays_linear_slides_on_whole_periods() {
+        // G-8: Impulse Tracker plays the exact pitch; ModPlug Tracker the
+        // period 142, a little sharp of the true 142.5.
+        let play = |modplug: bool, cell: Cell| {
+            let mut cells = vec![note(104), cell];
+            cells.resize(4, Cell::default());
+            let mut module = module(Format::It, cells);
+            module.linear_slides = true;
+            if modplug {
+                module.quirks.set(Quirk::ModPlugPeriods);
+            }
+            let mut player = Player::new(Song::new(module), 48_000);
+            run(&mut player, 12);
+            let state = &player.channels[0];
+            (state.period, player.frequency(&player.song.module, state.period as f64, state.c5_speed))
+        };
+        let (period, frequency) = play(true, Cell::default());
+        assert_eq!(period, 142);
+        assert!((frequency - 8363.0 * 1712.0 / 142.0).abs() < 1e-6);
+        let (_, exact) = play(false, Cell::default());
+        assert!((exact / (8363.0 * 2f64.powf(43.0 / 12.0)) - 1.0).abs() < 1e-4);
+        // An extra-fine slide down (EE1) is too fine for so short a period,
+        // and moves it by a whole one all the same.
+        assert_eq!(play(true, effect(5, 0xE1)).0, 143);
+    }
+
+    /// A module like `module`, but its sample plays once and is over
+    /// within a row.
+    fn one_shot(format: Format, cells: Vec<Cell>) -> Module {
+        let mut module = module(format, cells);
+        module.samples[0].loop_ = Loop::default();
+        module
+    }
+
+    #[test]
+    fn impulse_tracker_replays_the_last_note_for_a_lone_instrument_number() {
+        let lone = Cell { instrument: 1, ..Cell::default() };
+        // While the note sounds, its number alone changes nothing...
+        let mut cells = vec![note(61), lone];
+        cells.resize(8, Cell::default());
+        let mut player = Player::new(Song::new(module(Format::It, cells.clone())), 48_000);
+        render(&mut player, 48_000 / 4);
+        assert!(player.voices[0].cursor.position >> FRAC_BITS > 0 && sounding(&player) == 1);
+        // ...but once the sample has run out, it plays the note again.
+        let mut player = Player::new(Song::new(one_shot(Format::It, cells.clone())), 48_000);
+        render(&mut player, 5 * 960);
+        assert_eq!(sounding(&player), 0);
+        run(&mut player, 2);
+        assert_eq!((player.row(), sounding(&player)), (1, 1));
+        // A note-off makes the channel forget its note.
+        cells[1] = Cell { note: NOTE_OFF, ..Cell::default() };
+        cells[2] = lone;
+        let mut player = Player::new(Song::new(one_shot(Format::It, cells)), 48_000);
+        render(&mut player, 48_000 / 3);
+        assert_eq!(sounding(&player), 0);
+    }
+
+    #[test]
+    fn impulse_tracker_carries_envelopes_from_note_to_note() {
+        use crate::module::{Envelope, EnvelopePoint, Instrument};
+        let position_after_two_notes = |carry: bool| {
+            let mut cells = vec![note(61), note(64)];
+            cells.resize(8, Cell::default());
+            let envelope = Envelope {
+                enabled: true,
+                carry,
+                points: vec![EnvelopePoint { tick: 0, value: 64 }, EnvelopePoint { tick: 100, value: 32 }],
+                ..Envelope::default()
+            };
+            let instrument = Instrument { volume_envelope: envelope, ..Instrument::default() };
+            let mut player = Player::new(Song::new(with_instrument(module(Format::It, cells), instrument)), 48_000);
+            run(&mut player, 8);
+            player.voices[0].volume_envelope.tick
+        };
+        assert_eq!(position_after_two_notes(false), 2);
+        assert_eq!(position_after_two_notes(true), 8);
+    }
+
+    #[test]
+    fn impulse_tracker_tremor_counts_on_and_off_ticks() {
+        // I21 from the second row: two ticks on, one off, carried from row
+        // to row.
+        let mut cells = vec![note(61), effect(9, 0x21), effect(9, 0)];
+        cells.resize(4, Cell::default());
+        let mut module = module(Format::It, cells);
+        module.initial_speed = 4;
+        let mut player = Player::new(Song::new(module), 48_000);
+        run(&mut player, 4);
+        let muted: Vec<bool> = (0..8)
+            .map(|_| {
+                player.next_tick();
+                player.channels[0].tremor_muted
+            })
+            .collect();
+        assert_eq!(muted, [false, false, true, false, false, true, false, false]);
+        // A row without the effect sounds throughout.
+        player.next_tick();
+        assert!(!player.channels[0].tremor_muted);
+    }
+
+    #[test]
+    fn an_empty_key_swallows_the_whole_cell() {
+        use crate::module::Instrument;
+        let rows_played = |quirks: bool| {
+            // A note of an instrument with no sample for it, beside a
+            // pattern break.
+            let mut cells = vec![Cell { effect: 3, ..note(61) }];
+            cells.resize(4, Cell::default());
+            let mut module = with_instrument(module(Format::It, cells), Instrument::default());
+            module.instruments[0].keymap = (1..=120u8).map(|note| (note, 0)).collect();
+            let song = Song::new(module);
+            let mut player = Player::new(song, 48_000);
+            player.set_quirks(quirks);
+            player.skip_to_end(60.0)
+        };
+        // The break is lost with the note: all four rows play.
+        assert!((rows_played(true) - 4.0 * 0.12).abs() < 1e-9);
+        assert!((rows_played(false) - 0.12).abs() < 1e-9);
+    }
+
+    #[test]
+    fn impulse_tracker_keeps_amiga_slide_pitch_in_whole_hertz() {
+        // C-3 of a sample tuned to 11158 Hz is 2789 Hz, whatever a period
+        // table would say, and a fine slide down (EF1) moves it as four
+        // period units would, the remainder dropped.
+        let mut cells = vec![note(37), effect(5, 0xF1)];
+        cells.resize(4, Cell::default());
+        let mut module = module(Format::It, cells);
+        module.samples[0].c5_speed = 11158;
+        let mut player = Player::new(Song::new(module), 48_000);
+        run(&mut player, 1);
+        let pitch = |player: &Player| {
+            let state = &player.channels[0];
+            player.frequency(&player.song.module, state.period as f64, state.c5_speed)
+        };
+        assert_eq!(pitch(&player), 2789.0);
+        run(&mut player, 6);
+        assert_eq!(pitch(&player), 2786.0);
+    }
+
+    #[test]
+    fn impulse_tracker_vibrato_moves_before_it_sounds() {
+        // H4F: a sixteen-tick cycle, fifteen sixteenths of a semitone
+        // deep, already under way on the row's first tick.
+        let mut cells = vec![note(61), effect(8, 0x4F)];
+        cells.resize(4, Cell::default());
+        let play = |old_effects: bool| {
+            let mut module = module(Format::It, cells.clone());
+            module.linear_slides = true;
+            module.old_effects = old_effects;
+            let mut player = Player::new(Song::new(module), 48_000);
+            run(&mut player, 6);
+            (0..5)
+                .map(|_| {
+                    player.next_tick();
+                    -player.channels[0].vibrato_delta
+                })
+                .collect::<Vec<i32>>()
+        };
+        assert_eq!(play(false), [22, 42, 55, 60, 55]);
+        // "Old effects": still on the first tick, twice as deep, inverted.
+        assert_eq!(play(true), [0, -45, -84, -110, -120]);
+
+        // ModPlug Tracker's own vibrato starts at the bottom of its swing.
+        let mut module = module(Format::It, cells.clone());
+        module.linear_slides = true;
+        module.quirks.set(Quirk::ModPlugOscillators);
+        let mut player = Player::new(Song::new(module), 48_000);
+        run(&mut player, 6);
+        let rises: Vec<i32> = (0..5)
+            .map(|_| {
+                player.next_tick();
+                -player.channels[0].vibrato_delta
+            })
+            .collect();
+        assert_eq!(rises, [-59, -54, -42, -22, 0]);
+    }
+
+    #[test]
+    fn a_glide_with_nothing_sounding_is_a_plain_note_to_impulse_tracker() {
+        // A note, a cut, then a note with a portamento (G01).
+        let cut = Cell { note: NOTE_CUT, ..Cell::default() };
+        let mut cells = vec![note(61), cut, Cell { effect: 7, param: 1, ..note(73) }];
+        cells.resize(4, Cell::default());
+        let play = |quirks: bool| {
+            let mut module = module(Format::It, cells.clone());
+            module.linear_slides = true;
+            let mut player = Player::new(Song::new(module), 48_000);
+            player.set_quirks(quirks);
+            // Into the second row: the cut note has ramped away, and is
+            // back at its top.
+            render(&mut player, 7 * 960);
+            assert!(!player.voices[0].active && player.voices[0].cursor.position == 0);
+            render(&mut player, 7 * 960);
+            (sounding(&player), player.channels[0].period)
+        };
+        // Impulse Tracker plays the new note at its own pitch; without
+        // that habit it sounds too, but glides there from the old one.
+        assert_eq!(play(true), (1, -16726));
+        assert_eq!(play(false), (1, -8393));
+    }
+
+    #[test]
+    fn a_finished_loop_moves_its_start_except_for_modplug() {
+        // SB0, SB1, nothing, SB1, then two more rows.
+        let mut cells = vec![effect(19, 0xB0), effect(19, 0xB1), Cell::default(), effect(19, 0xB1)];
+        cells.resize(6, Cell::default());
+        let rows = |modplug: bool| {
+            let mut module = module(Format::It, cells.clone());
+            if modplug {
+                module.quirks.set(Quirk::ModPlugLoops);
+            }
+            (Song::new(module).duration() / 0.12).round() as u32
+        };
+        // Impulse Tracker's second loop starts after the first: rows 0 1,
+        // 0 1, 2 3, 2 3, 4 5.
+        assert_eq!(rows(false), 10);
+        // ModPlug's goes back to the first loop's start, where the song
+        // has been before in just this state: it has come round.
+        assert_eq!(rows(true), 6);
+    }
+
+    #[test]
+    fn impulse_tracker_cuts_for_good_and_ignores_wild_global_volumes() {
+        // SC1, then a volume command: there is no note left to hear it.
+        let volume = Cell { vol_cmd: VolCmd::Volume, vol: 64, ..Cell::default() };
+        let mut cells = vec![Cell { effect: 19, param: 0xC1, ..note(61) }, volume];
+        cells.resize(4, Cell::default());
+        let mut player = Player::new(Song::new(module(Format::It, cells.clone())), 48_000);
+        render(&mut player, 9 * 960);
+        assert_eq!(sounding(&player), 0);
+        // V81 is no volume at all; V40 is half.
+        cells[0] = Cell { effect: 22, param: 0x81, ..note(61) };
+        cells[1] = effect(22, 0x40);
+        let mut player = Player::new(Song::new(module(Format::It, cells)), 48_000);
+        run(&mut player, 1);
+        assert_eq!(player.global_volume, 128);
+        run(&mut player, 6);
+        assert_eq!(player.global_volume, 64);
+    }
+
+    #[test]
+    fn switching_an_impulse_tracker_envelope_off_stops_it_where_it_is() {
+        use crate::module::{Envelope, EnvelopePoint, Instrument};
+        // A volume envelope falling to nothing; S77 on the second row.
+        let mut cells = vec![note(61), effect(19, 0x77)];
+        cells.resize(4, Cell::default());
+        let envelope = Envelope {
+            enabled: true,
+            points: vec![EnvelopePoint { tick: 0, value: 64 }, EnvelopePoint { tick: 16, value: 0 }],
+            ..Envelope::default()
+        };
+        let instrument = Instrument { volume_envelope: envelope, ..Instrument::default() };
+        let mut player = Player::new(Song::new(with_instrument(module(Format::It, cells), instrument)), 48_000);
+        run(&mut player, 1);
+        let full = player.voices[0].gains.target_left;
+        run(&mut player, 6);
+        let (position, level) = (player.voices[0].volume_envelope.tick, player.voices[0].gains.target_left);
+        // Six ticks were read; the sixth value, 44 of 64, is what holds.
+        assert_eq!(position, 6);
+        assert!((level / full - 44.0 / 64.0).abs() < 0.001);
+        run(&mut player, 8);
+        assert_eq!(player.voices[0].volume_envelope.tick, position);
+        assert_eq!(player.voices[0].gains.target_left, level);
+    }
+
+    #[test]
+    fn impulse_tracker_slides_in_both_columns_share_a_memory() {
+        // A slide down of 9 in the volume column beside E02: the effect
+        // column has the last word, and both columns slide by its 2.
+        let both = Cell { vol_cmd: VolCmd::PortaDown, vol: 9, effect: 5, param: 2, ..Cell::default() };
+        // Then G00 alone glides by that same 2 (the memory is shared).
+        let mut cells = vec![note(61), both, Cell { effect: 7, ..note(49) }];
+        cells.resize(4, Cell::default());
+        let mut module = module(Format::It, cells);
+        module.linear_slides = true;
+        let mut player = Player::new(Song::new(module), 48_000);
+        run(&mut player, 12);
+        let mut expected = -8363;
+        for _ in 0..10 {
+            expected = crate::tables::hertz_linear_slide(expected, -8);
+        }
+        assert_eq!(player.channels[0].period, expected);
+        run(&mut player, 6);
+        for _ in 0..5 {
+            expected = crate::tables::hertz_linear_slide(expected, -8);
+        }
+        assert_eq!(player.channels[0].period, expected);
+    }
+
+    #[test]
+    fn an_impulse_tracker_filter_opened_wide_mid_note_stays_on() {
+        // Z40 closes the filter half way; Z7F opens it fully, which only a
+        // new note takes for "no filter".
+        let mut cells = vec![Cell { effect: 26, param: 0x40, ..note(61) }, effect(26, 0x7F), note(61)];
+        cells.resize(4, Cell::default());
+        let mut player = Player::new(Song::new(module(Format::It, cells)), 48_000);
+        run(&mut player, 1);
+        assert!(player.voices[0].filter.enabled);
+        run(&mut player, 6);
+        assert!(player.voices[0].filter.enabled);
+        run(&mut player, 6);
+        assert!(!player.voices[0].filter.enabled);
+    }
+
+    #[test]
+    fn zxx_runs_the_macro_the_channel_has_chosen() {
+        // The song's second macro sets the resonance. Z30 with the first
+        // macro is a cutoff; after SF1 it is a resonance; \\10 slides the
+        // resonance down to 0x10 by the end of its row.
+        let mut macros = crate::module::Macros::default();
+        macros.parametric[1] = "F0F001z".to_string();
+        let mut cells =
+            vec![Cell { effect: 26, param: 0x30, ..note(61) }, effect(19, 0xF1), effect(26, 0x50), effect(28, 0x10)];
+        cells.resize(6, Cell::default());
+        let mut module = module(Format::It, cells);
+        module.macros = Some(macros);
+        let mut player = Player::new(Song::new(module), 48_000);
+        run(&mut player, 1);
+        assert_eq!((player.channels[0].cutoff, player.channels[0].resonance), (0x30, 0));
+        run(&mut player, 12);
+        assert_eq!((player.channels[0].cutoff, player.channels[0].resonance), (0x30, 0x50));
+        run(&mut player, 8);
+        let midway = player.channels[0].resonance;
+        assert!(midway < 0x50 && midway > 0x10, "{midway}");
+        run(&mut player, 3);
+        assert_eq!(player.channels[0].resonance, 0x10);
     }
 
     #[test]

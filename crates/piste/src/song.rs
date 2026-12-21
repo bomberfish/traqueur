@@ -3,10 +3,10 @@
 use std::sync::{Arc, OnceLock};
 
 use crate::load::LoadError;
-use crate::module::{Envelope, Instrument, Module};
+use crate::module::{Envelope, Format, Instrument, Module};
 use crate::player::Player;
 use crate::quirks::Quirk;
-use crate::wave::Prepared;
+use crate::wave::{Prepared, Turn};
 
 /// A module together with its samples laid out for playback. Immutable and
 /// cheap to share: players and the interface hold it by [`Arc`].
@@ -32,7 +32,14 @@ impl Song {
         sanitise(&mut module);
         let suspect = module.quirks.has(Quirk::VblankSuspect);
         module.quirks.unset(Quirk::VblankSuspect);
-        let waves = module.samples.iter_mut().map(Prepared::take).collect();
+        // Impulse Tracker's ping-pong loops turn a frame early; ModPlug
+        // Tracker played its own files with the usual kind.
+        let turn = if module.format == Format::It && !module.quirks.has(Quirk::ModPlugPingPong) {
+            Turn::OnLastFrame
+        } else {
+            Turn::AtEnd
+        };
+        let waves = module.samples.iter_mut().map(|sample| Prepared::take_turning(sample, turn)).collect();
         let mut song = Arc::new(Song { module, waves, duration: OnceLock::new() });
         if suspect {
             // Read as tempos, do the song's Fxx commands make it implausibly
@@ -113,23 +120,22 @@ fn sanitise(module: &mut Module) {
         }
     }
 
-    let samples = module.samples.len();
     for instrument in &mut module.instruments {
-        sanitise_instrument(instrument, samples);
+        sanitise_instrument(instrument);
     }
     if module.instruments.is_empty() {
         module.use_instruments = false;
     }
 }
 
-fn sanitise_instrument(instrument: &mut Instrument, samples: usize) {
+fn sanitise_instrument(instrument: &mut Instrument) {
     instrument.keymap.resize(120, (0, 0));
-    for (index, (note, sample)) in instrument.keymap.iter_mut().enumerate() {
+    // A sample number the file has no sample for stays as it is: to
+    // Impulse Tracker that is a key with a (silent) sample, not a key with
+    // none, and the two play differently. The player checks the number.
+    for (index, (note, _)) in instrument.keymap.iter_mut().enumerate() {
         if !(1..=120).contains(note) {
             *note = index as u8 + 1;
-        }
-        if *sample as usize > samples {
-            *sample = 0;
         }
     }
     instrument.global_volume = instrument.global_volume.min(128);
