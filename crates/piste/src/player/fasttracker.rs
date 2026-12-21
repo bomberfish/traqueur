@@ -869,7 +869,13 @@ impl Player {
         if renew && !glide && named.is_some() {
             self.voices[channel].restart_envelopes();
         }
-        let Some(sample) = sample else { return };
+        let Some(sample) = sample else {
+            // No sample to play: the note is silence.
+            if !glide {
+                self.voices[channel].active = false;
+            }
+            return;
+        };
         if !glide || state.period == 0 {
             state.period = period;
         }
@@ -1231,6 +1237,18 @@ mod tests {
         module.samples[0].vibrato.depth = 15;
         let bends: Vec<f64> = (0..16).map(|_| voice.auto_vibrato(Format::Xm, &module.samples[0])).collect();
         assert!(bends.iter().all(|bend| bend.fract() == 0.0) && bends.iter().any(|&bend| bend != 0.0), "{bends:?}");
+    }
+
+    #[test]
+    fn a_note_on_an_instrument_that_is_not_there_is_silence() {
+        let mut cells = vec![cell(61, 1), Cell::default(), cell(61, 5), Cell::default()];
+        cells.resize(8, Cell::default());
+        let mut player = player(song(cells));
+        let (left, _) = peaks(&mut player, 960 * 6);
+        assert!(left > 0.05);
+        peaks(&mut player, 960 * 6);
+        let (left, right) = peaks(&mut player, 960 * 6 * 2);
+        assert!(left < 1e-4 && right < 1e-4, "{left} {right}");
     }
 
     #[test]
