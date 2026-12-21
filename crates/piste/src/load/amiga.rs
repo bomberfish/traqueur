@@ -444,6 +444,9 @@ fn load_signed(data: &[u8]) -> Result<Module> {
     let mut patterns: Vec<Pattern> =
         (0..pattern_count).map(|_| Pattern { rows: ROWS, cells: vec![Cell::default(); ROWS * channels] }).collect();
     let mut only_amiga_notes = true;
+    // Notes below ProTracker's range still play on the Amiga, from the
+    // period in the file; only those above it cannot.
+    let mut amiga_playable = true;
     // For telling files timed by the screen's refresh, where every Fxx is
     // a speed: they hold slow "tempos", and never a speed and a tempo on
     // one row.
@@ -463,6 +466,7 @@ fn load_signed(data: &[u8]) -> Result<Module> {
             }
             if cell.note != 0 && !AMIGA_NOTES.contains(&cell.note) {
                 only_amiga_notes = false;
+                amiga_playable &= cell.note < *AMIGA_NOTES.start();
             }
             let (row, channel) = (index / read_channels, index % read_channels + first_channel);
             if index % read_channels == 0 {
@@ -584,7 +588,7 @@ fn load_signed(data: &[u8]) -> Result<Module> {
             module.quirks.unset(Quirk::ArpeggioWraparound);
         }
     }
-    module.amiga = only_amiga_notes && !generic;
+    module.amiga = amiga_playable && !generic;
     module.warnings = warnings;
     let long_samples = module.samples.iter().any(|sample| sample.data.len() > 65535);
     if matches!(&magic, b"M.K." | b"M!K!") && slow_tempos && !surely_cia && !long_samples {
@@ -1151,6 +1155,24 @@ mod tests {
         let module = load(&file).unwrap();
         assert!(module.samples[0].data.is_empty());
         assert_eq!(module.samples[1].data, [0x100, 0x200, 0x300, 0x400]);
+    }
+
+    #[test]
+    fn notes_below_protracker_range_still_play_on_the_amiga() {
+        let with = |period: u16| {
+            let file = build(
+                31,
+                b"M.K.",
+                (header("", 2, 0, 64, 0, 1), vec![1, 2, 3, 4]),
+                (1, 127, &[0]),
+                4,
+                &[&[(0, 0, cell(period, 1, 0, 0))]],
+            );
+            load(&file).unwrap().amiga
+        };
+        // An octave below C-1, and one above B-3.
+        assert!(with(1712));
+        assert!(!with(57));
     }
 
     #[test]
