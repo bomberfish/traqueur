@@ -12,9 +12,9 @@ render. "Closer" means a score at least 0.02 higher.
 | Format | Reference | Files | piste closer | Tied | libopenmpt closer |
 |---|---|---|---|---|---|
 | MOD | pt2-clone (ProTracker 2.3D), A1200 Paula emulation | 31 | 30 | 1 | 0 |
-| XM | ft2play (FastTracker 2.09) | 64 | 16 | 47 | 1 |
-| IT | it2play (Impulse Tracker 2.15, SB16 driver) | 117 | 16 | 97 | 4 |
-| S3M | st3play (Scream Tracker 3.21) | 22 | 4 | 16 | 2 |
+| XM | ft2play (FastTracker 2.09) | 64 | 17 | 46 | 1 |
+| IT | it2play (Impulse Tracker 2.15, SB16 driver) | 116 | 10 | 103 | 3 |
+| S3M | st3play (Scream Tracker 3.21) | 22 | 1 | 20 | 1 |
 
 How each format is scored:
 
@@ -32,11 +32,17 @@ How each format is scored:
 The files where libopenmpt comes out ahead:
 
 - **XM:** one file, made with ModPlug Tracker.
-- **IT:** two files where Impulse Tracker's own output differs from both
-  players only in level and fine mixing detail. One file is silent in
-  both players, so its score compares noise. The fourth is a stereo test.
-- **S3M:** two files where both players score poorly against Scream
+- **IT:** three files.
+  - In one, Impulse Tracker's own output differs from both players only
+    in level and fine mixing detail.
+  - One is silent in both players, so its score compares noise.
+  - The third is a stereo test.
+- **S3M:** one file, which both players play poorly against Scream
   Tracker's Sound Blaster emulation.
+
+Both players are rendered with the same settings: linear interpolation
+with volume ramping for XM, nearest-neighbour for S3M, and linear without
+ramping for IT.
 
 Row orders match FastTracker 2, Scream Tracker 3 and Impulse Tracker
 on every file not made with ModPlug Tracker.
