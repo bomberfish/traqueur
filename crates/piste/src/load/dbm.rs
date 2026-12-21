@@ -8,17 +8,20 @@
 //! translation of effects and the fitting of two effects into one cell
 //! follow it.
 //!
-//! Not supported: the echo effect (`Vxx` to `Zxx` and the `DSPE` chunk;
-//! channels sent through it are only given the level that keeps them
-//! about as loud), backwards playback (`E3x`), a sample offset beside two
-//! other effects, and songs after the first in a file that holds several.
+//! The echo (the `DSPE` chunk, `Vxx` to `Zxx`) becomes the module's
+//! [`Echo`], as libopenmpt plays it.
+//!
+//! Not supported: a sample offset beside two other effects, and songs
+//! after the first in a file that holds several.
 
 use crate::load::amigakit::{Cursor, Event, Fx, PADDING, chunk, chunks, clip_loop, decode_sample, text, write_effect};
 use crate::load::reader::{LoadError, Pcm, Result};
 use crate::module::{
-    ChannelSetting, Envelope, EnvelopePoint, Format, Instrument, Loop, LoopKind, Module, NOTE_OFF, ORDER_END, Pattern, Sample,
+    Cell, ChannelSetting, EFFECT_ECHO_SWITCH, Echo, Envelope, EnvelopePoint, Format, Instrument, Loop, LoopKind, Module, NOTE_OFF, ORDER_END, Pattern, Sample, VolCmd,
 };
 
+/// Impulse Tracker's `Oxx`.
+const IT_OFFSET: u8 = 15;
 const MAX_CHANNELS: usize = 192;
 const MAX_INSTRUMENTS: usize = 255;
 const MAX_SAMPLES: usize = 3999;
@@ -170,7 +173,7 @@ fn read_envelopes(mut chunk: Cursor, instruments: &mut [Instrument], panning: bo
 }
 
 /// Unpacks one pattern's cells.
-fn read_pattern(mut packed: Cursor, rows: usize, channels: usize, warnings: &mut Vec<String>) -> Vec<Event> {
+fn read_pattern(mut packed: Cursor, rows: usize, channels: usize) -> Vec<Event> {
     let mut events = vec![Event::default(); rows * channels];
     let mut row = 0;
     // Effects for the whole song that found no room in their own cell.
@@ -223,13 +226,6 @@ fn read_pattern(mut packed: Cursor, rows: usize, channels: usize, warnings: &mut
             }
             let (mut fx1, mut param1) = convert_effect(c1, p1);
             let (mut fx2, mut param2) = convert_effect(c2, p2);
-            if matches!(fx1, Fx::Echo | Fx::Macro) || matches!(fx2, Fx::Echo | Fx::Macro) {
-                let warning = "the echo effect is not supported";
-                if !warnings.iter().any(|known| known == warning) {
-                    warnings.push(warning.to_string());
-                }
-            }
-
             if fx2 == Fx::Volume || (fx2 == Fx::None && fx1 != Fx::Volume) {
                 core::mem::swap(&mut fx1, &mut fx2);
                 core::mem::swap(&mut param1, &mut param2);
@@ -248,6 +244,16 @@ fn read_pattern(mut packed: Cursor, rows: usize, channels: usize, warnings: &mut
         }
     }
     events
+}
+
+/// A cell for the player. An offset beside a portamento to a note does
+/// nothing, and is not remembered either.
+fn cell(event: Event) -> Cell {
+    let mut cell = event.to_it(false);
+    if cell.vol_cmd == VolCmd::TonePorta && cell.effect == IT_OFFSET {
+        (cell.effect, cell.param) = (0, 0);
+    }
+    cell
 }
 
 /// 32-bit samples, which libopenmpt scales to their peak on the way to 16
@@ -395,8 +401,8 @@ pub fn load(data: &[u8]) -> Result<Module> {
                 continue;
             }
             cell_budget -= rows * channels;
-            let events = read_pattern(body, rows, channels, &mut warnings);
-            patterns.push(Pattern { rows, cells: events.into_iter().map(|event| event.to_it(false)).collect() });
+            let events = read_pattern(body, rows, channels);
+            patterns.push(Pattern { rows, cells: events.into_iter().map(cell).collect() });
         }
     }
     while patterns.last().is_some_and(|pattern| pattern.rows == 0) {
@@ -450,34 +456,33 @@ pub fn load(data: &[u8]) -> Result<Module> {
         samples.push(sample);
     }
 
-    // The echo is not played. A channel sent through it is given the
-    // level that keeps it about as loud as the echo would leave it: the
-    // dry signal the echo lets through, plus the energy of its repeats.
-    let mut channel_settings = vec![ChannelSetting::default(); channels];
+    // The echo. Channels the `DSPE` chunk names feed it from the start;
+    // with any `Vxx` in the patterns, every channel can be switched to it.
+    let switched = patterns.iter().any(|pattern| pattern.cells.iter().any(|cell| cell.effect == EFFECT_ECHO_SWITCH));
+    // DigiBooster Pro 2.21's defaults.
+    let mut settings = [0, 80, 0, 150, 0, 80, 0, 255];
+    let mut feeding = vec![false; channels];
     let mut echo = chunk(&chunks, b"DSPE");
     if echo.len() != 0 {
         let count = echo.u16be() as usize;
-        let enabled: Vec<bool> = (0..count).map(|_| echo.u8() == 0).collect();
-        // Delay, feedback, mix and cross, each after an unused byte.
-        let settings = echo.take(8).unwrap_or(&[0, 80, 0, 150, 0, 80, 0, 255]);
-        let (feedback, mix, cross) = (settings[3] as f64, settings[5] as f64 / 256.0, settings[7] as f64);
-        let dry = 1.0 - mix;
-        // For a centred signal: what enters the delay line, and what comes
-        // round again.
-        let first = (256.0 - feedback) / 256.0;
-        let again = (feedback * (2.0 * cross - 256.0) / 65536.0).abs().min(0.95);
-        let wet = mix * first / (1.0 - again * again).sqrt();
-        let level = (dry * dry + wet * wet).sqrt().min(1.0);
-        let mut any = false;
-        for (setting, _) in channel_settings.iter_mut().zip(&enabled).filter(|(_, enabled)| **enabled) {
-            setting.volume = (64.0 * level).round() as u8;
-            any = true;
+        for index in 0..count {
+            // (A mask cut short reads as zeroes: on.)
+            let on = echo.u8() == 0;
+            if let Some(feeds) = feeding.get_mut(index) {
+                *feeds = on;
+            }
         }
-        let warning = "the echo effect is not supported";
-        if any && !warnings.iter().any(|known| known == warning) {
-            warnings.push(warning.to_string());
-        }
+        // Delay, feedback, mix and cross, each after an unused byte; all
+        // zero if the chunk is cut short.
+        settings = echo.take(8).map_or([0; 8], |raw| raw.try_into().unwrap_or([0; 8]));
     }
+    let echo = (switched || feeding.contains(&true)).then(|| Echo {
+        delay: settings[1],
+        feedback: settings[3],
+        mix: settings[5],
+        cross: settings[7],
+        channels: feeding,
+    });
 
     let mut module = Module::new(Format::It);
     module.type_name = "dbm".to_string();
@@ -485,18 +490,23 @@ pub fn load(data: &[u8]) -> Result<Module> {
     module.arpeggio = crate::module::Arpeggio::HeldFromSecond;
     // Vibrato by libopenmpt's own oscillators, silent on a row's first tick.
     module.vibrato = crate::module::Vibrato::Plain { shift: 7, rests: true };
+    // On DigiBooster's own wave, which tremolo reads too.
+    module.oscillator = crate::module::Oscillator::DigiBooster;
     module.format_name = "DigiBooster Pro".to_string();
     module.tracker = format!("DigiBooster Pro {version_high:x}.{version_low:x}");
     module.title = title;
     module.channels = channels;
-    module.channel_settings = channel_settings;
+    module.channel_settings = vec![ChannelSetting::default(); channels];
     module.orders = orders;
     module.patterns = patterns;
     module.samples = samples;
     module.use_instruments = !instruments.is_empty();
     module.instruments = instruments;
     module.old_effects = true;
+    module.first_tick_glide = true;
+    module.slides_at_speed_one = true;
     module.compatible_gxx = true;
+    module.echo = echo;
     module.warnings = warnings;
     Ok(module)
 }
@@ -504,7 +514,6 @@ pub fn load(data: &[u8]) -> Result<Module> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::module::VolCmd;
 
     fn chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
         let mut out = id.to_vec();
@@ -571,11 +580,13 @@ mod tests {
         assert_eq!((module.format, module.type_name.as_str()), (Format::It, "dbm"));
         assert_eq!(module.arpeggio, crate::module::Arpeggio::HeldFromSecond);
         assert_eq!(module.vibrato, crate::module::Vibrato::Plain { shift: 7, rests: true });
+        assert_eq!(module.oscillator, crate::module::Oscillator::DigiBooster);
         assert_eq!(module.tracker, "DigiBooster Pro 2.21");
         assert_eq!(module.title, "tiny song");
         assert_eq!(module.channels, 3);
         assert_eq!(module.orders, [0, 0]);
         assert!(module.use_instruments && module.old_effects && module.compatible_gxx);
+        assert!(module.first_tick_glide && module.slides_at_speed_one);
 
         // The second instrument disagrees about the loop: it gets a copy.
         assert_eq!(module.samples.len(), 2);
@@ -605,6 +616,56 @@ mod tests {
         // jump moves to a free cell of the row.
         assert_eq!((pattern.cells[3 + 2].effect, pattern.cells[3 + 2].param), (3, 12));
         assert_eq!((pattern.cells[3].effect, pattern.cells[3].param), (2, 1));
+    }
+
+    #[test]
+    fn the_echo_is_kept() {
+        // Without an echo chunk or switches: none.
+        assert_eq!(load(&tiny()).unwrap().echo, None);
+
+        // Channels 1 and 3 feed the echo; its settings follow the mask.
+        let mut file = tiny();
+        let mut dspe = be16(&[3]);
+        dspe.extend([0, 1, 0, 0, 90, 0, 100, 0, 110, 0, 120]);
+        file.extend(chunk(b"DSPE", &dspe));
+        let echo = load(&file).unwrap().echo.unwrap();
+        assert_eq!((echo.delay, echo.feedback, echo.mix, echo.cross), (90, 100, 110, 120));
+        assert_eq!(echo.channels, [true, false, true]);
+
+        // A mask of no channels and no switches: no echo.
+        let mut file = tiny();
+        let mut dspe = be16(&[3]);
+        dspe.extend([1, 1, 1, 0, 90, 0, 100, 0, 110, 0, 120]);
+        file.extend(chunk(b"DSPE", &dspe));
+        assert_eq!(load(&file).unwrap().echo, None);
+    }
+
+    #[test]
+    fn an_offset_beside_a_glide_is_dropped() {
+        let mut event = Event::default();
+        let lost = event.fill_two(Fx::TonePorta, 0x01, Fx::Offset, 0x30, true);
+        assert_eq!(lost.0, Fx::None);
+        let plain = event.to_it(false);
+        assert_eq!((plain.vol_cmd, plain.effect), (VolCmd::TonePorta, IT_OFFSET));
+        let kept = cell(event);
+        assert_eq!((kept.vol_cmd, kept.effect, kept.param), (VolCmd::TonePorta, 0, 0));
+    }
+
+    #[test]
+    fn echo_effects_are_translated() {
+        let (fx, param) = convert_effect(31, 0x11);
+        assert_eq!((fx, param), (Fx::Echo, 0x11));
+        // `Yxx` (the mix) at 0x40: setting 2, step 8.
+        let (fx, param) = convert_effect(34, 0x40);
+        assert_eq!((fx, param), (Fx::Macro, 128 + 2 * 32 + 8));
+        let mut event = Event::default();
+        event.set_fx(fx, param);
+        let cell = event.to_it(false);
+        assert_eq!((cell.effect, cell.param), (crate::module::EFFECT_ECHO_SETTING, 0xC8));
+        let mut event = Event::default();
+        event.set_fx(Fx::Echo, 0x11);
+        let cell = event.to_it(false);
+        assert_eq!((cell.effect, cell.param), (EFFECT_ECHO_SWITCH, 0x11));
     }
 
     #[test]

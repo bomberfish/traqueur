@@ -167,6 +167,16 @@ pub(crate) fn modplug_waveform(kind: u8, position: u8, random: &mut u32) -> i32 
     }
 }
 
+/// DigiBooster's vibrato and tremolo wave: 32 steps, two positions to a
+/// step.
+pub(crate) fn digibooster_waveform(position: u8) -> i32 {
+    const SINE: [i8; 32] = [
+        33, 52, 69, 84, 96, 107, 116, 122, 125, 127, 125, 122, 116, 107, 96, 84, 69, 52, 33, 13, -8, -31, -54, -79, -104, -128, -104, -79,
+        -54, -31, -8, 13,
+    ];
+    SINE[(position as usize / 2) & 31] as i32
+}
+
 /// Volume change applied by the multi-retrigger effects (`Rxy`, `Qxy`).
 pub(crate) fn retrigger_volume(kind: u8, volume: i32) -> i32 {
     match kind & 15 {

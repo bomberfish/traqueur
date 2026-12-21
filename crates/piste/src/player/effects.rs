@@ -100,6 +100,10 @@ pub(super) enum Fx {
     ReverseOffset(u8),
     /// See [`EFFECT_REVERSE_SAMPLE`](crate::module::EFFECT_REVERSE_SAMPLE).
     ReverseSample(u8),
+    /// See [`EFFECT_ECHO_SWITCH`](crate::module::EFFECT_ECHO_SWITCH).
+    EchoSwitch(u8),
+    /// See [`EFFECT_ECHO_SETTING`](crate::module::EFFECT_ECHO_SETTING).
+    EchoSetting(u8),
 }
 
 /// The fastest tempo an effect can ask for.
@@ -159,6 +163,8 @@ pub(super) fn decode(format: Format, effect: u8, parameter: u8) -> Fx {
             crate::module::EFFECT_PLAY_BACKWARDS => return Fx::PlayBackwards(parameter != 0),
             crate::module::EFFECT_REVERSE_OFFSET => return Fx::ReverseOffset(parameter),
             crate::module::EFFECT_REVERSE_SAMPLE => return Fx::ReverseSample(parameter),
+            crate::module::EFFECT_ECHO_SWITCH if format == Format::It => return Fx::EchoSwitch(parameter),
+            crate::module::EFFECT_ECHO_SETTING if format == Format::It => return Fx::EchoSetting(parameter),
             _ => {}
         }
     }
@@ -444,7 +450,8 @@ impl Player {
         let module = &song.module;
         let format = module.format;
         let scream = matches!(format, Format::S3m | Format::It);
-        let fast = module.fast_volume_slides && self.own_ways(module);
+        let speed_one = module.slides_at_speed_one && self.speed == 1;
+        let fast = (module.fast_volume_slides && self.own_ways(module)) || speed_one;
         // Impulse Tracker's oscillators run on the first tick too; what
         // "old effects" changes about that is in their own code.
         let every_tick = format == Format::It;
@@ -670,6 +677,24 @@ impl Player {
                 self.reverse_whole(song, channel, layout, 0);
                 self.channels[channel].reversed_until_note = true;
             }
+            Fx::EchoSwitch(p) => {
+                if let Some(echo) = self.echo.as_mut() {
+                    let (every, off) = (p >> 4, p & 15);
+                    if every <= 2 && off <= 1 {
+                        let range = if every == 1 { 0..echo.on.len() } else { channel..channel + 1 };
+                        for on in echo.on.iter_mut().take(range.end).skip(range.start) {
+                            *on = off == 0;
+                        }
+                    }
+                }
+            }
+            Fx::EchoSetting(p) => {
+                if let Some(echo) = self.echo.as_mut().filter(|echo| p >= 0x80 && echo.on.get(channel) == Some(&true)) {
+                    // A step of 32 on a scale of 127, then on one of 255.
+                    let step = ((p & 31) as u32 * 127 / 32) as f32;
+                    echo.set(((p >> 5) & 3) as usize, (step / 127.0 * 255.0).round() as u8);
+                }
+            }
             Fx::EnvelopePosition(p) => {
                 let voice = &mut self.voices[channel];
                 voice.volume_envelope.tick = p as u16;
@@ -749,8 +774,10 @@ impl Player {
         if module.glide_carry != GlideCarry::None {
             self.carry_glide(module, channel);
         }
-        if module.fast_portamentos {
+        if module.fast_portamentos || speed_one {
             self.first_tick_portamento(module, channel);
+        } else if module.first_tick_glide {
+            self.first_tick_glide(module, channel);
         }
         if module.first_tick_vibrato != FirstTick::Family && format != Format::It {
             self.first_tick_vibrato(song, channel);
@@ -778,6 +805,20 @@ impl Player {
         }
         if format == Format::It && state.cell.vol_cmd == VolCmd::TonePorta {
             glide(state, state.mem_tone_porta, rule);
+        }
+    }
+
+    /// The first tick of a row in a song whose portamentos to a note run
+    /// on it: the step a later tick would take.
+    fn first_tick_glide(&mut self, module: &crate::module::Module, channel: usize) {
+        let rule = self.slides(module);
+        let glide = if module.format == Format::It { super::impulse::glide } else { tone_porta };
+        let state = &mut self.channels[channel];
+        match state.fx {
+            Fx::TonePorta(p) => glide(state, p, rule),
+            Fx::TonePortaVol(_) => glide(state, state.mem_tone_porta, rule),
+            _ if module.format == Format::It && state.cell.vol_cmd == VolCmd::TonePorta => glide(state, state.mem_tone_porta, rule),
+            _ => {}
         }
     }
 

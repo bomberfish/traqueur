@@ -14,11 +14,11 @@ use super::{Player, recall};
 use crate::mixer::{Cursor, FRAC_BITS, Filter, Gains};
 use crate::module::{
     DuplicateAction, DuplicateCheck, Instrument, Module, NOTE_CUT, NOTE_MAX, NOTE_NONE, NOTE_OFF, NewNoteAction,
-    Sample, VolCmd,
+    Oscillator, Sample, VolCmd,
 };
 use crate::quirks::Quirk;
 use crate::song::Song;
-use crate::tables::{impulse_waveform, modplug_waveform};
+use crate::tables::{digibooster_waveform, impulse_waveform, modplug_waveform};
 
 fn is_note(note: u8) -> bool {
     (1..=NOTE_MAX).contains(&note)
@@ -641,10 +641,11 @@ impl Player {
             let was_active = voice.active;
             state.sample_number = sample;
             state.sample = sample - 1;
-            if state.vibrato_wave < 4 {
+            let digibooster = module.oscillator == Oscillator::DigiBooster;
+            if state.vibrato_wave < 4 && !digibooster {
                 state.vibrato_position = 0;
             }
-            if self.quirks.has(Quirk::ModPlugOscillators) {
+            if self.quirks.has(Quirk::ModPlugOscillators) || digibooster {
                 if state.vibrato_wave < 4 && !module.old_effects {
                     state.vibrato_position = 0x10;
                 }
@@ -924,7 +925,10 @@ impl Player {
             if first_tick && rests {
                 return;
             }
-            let wave = modplug_waveform(state.vibrato_wave, state.vibrato_position, &mut self.random);
+            let wave = match module.oscillator {
+                Oscillator::DigiBooster => digibooster_waveform(state.vibrato_position),
+                Oscillator::Family => modplug_waveform(state.vibrato_wave, state.vibrato_position, &mut self.random),
+            };
             state.vibrato_delta = wave * state.vibrato_depth as i32 / (1 << shift.min(16));
             if !first_tick {
                 state.vibrato_position = state.vibrato_position.wrapping_add(state.vibrato_speed);
@@ -956,10 +960,13 @@ impl Player {
     /// One tick of tremolo: read, then moved on.
     pub(super) fn tremolo_impulse(&mut self, song: &Song, channel: usize) {
         let first_tick = self.tick == 0;
-        let modplug = self.quirks.has(Quirk::ModPlugOscillators);
+        let digibooster = song.module.oscillator == Oscillator::DigiBooster;
+        let modplug = self.quirks.has(Quirk::ModPlugOscillators) || digibooster;
         let state = &mut self.channels[channel];
         // Impulse Tracker's volumes run four times finer than ours.
-        let fine = if modplug {
+        let fine = if digibooster {
+            digibooster_waveform(state.tremolo_position) * state.tremolo_depth as i32 / 16
+        } else if modplug {
             modplug_waveform(state.tremolo_wave, state.tremolo_position, &mut self.random) * state.tremolo_depth as i32 / 16
         } else {
             impulse_waveform(state.tremolo_wave, state.tremolo_position, &mut self.random) * state.tremolo_depth as i32 / 8

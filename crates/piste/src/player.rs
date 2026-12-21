@@ -6,6 +6,7 @@
 //! the places where trackers disagree branch on [`Format`] and the
 //! module's flags.
 
+mod echo;
 mod effects;
 mod fasttracker;
 mod impulse;
@@ -248,6 +249,8 @@ pub struct Player {
     seconds: f64,
     random: u32,
     audition: Option<usize>,
+    /// The song's echo, if it has one.
+    echo: Option<echo::Echo>,
 }
 
 /// Puts a voice's pending sample in place, `past` (in fixed-point frames)
@@ -347,6 +350,7 @@ impl Player {
             seconds: 0.0,
             random: 0x1234_5678,
             audition: None,
+            echo: None,
             song,
         };
         player.reset(0, 0);
@@ -526,6 +530,11 @@ impl Player {
         self.frames_left = 0;
         self.seconds = 0.0;
         self.audition = None;
+        self.echo = module.echo.as_ref().map(|settings| {
+            let mut echo = echo::Echo::new(settings, module.channels, CHUNK);
+            echo.clear(self.rate);
+            echo
+        });
         self.visited = module.orders.iter().map(|_| Vec::new()).collect();
         self.channels = module
             .channel_settings
@@ -675,6 +684,14 @@ impl Player {
                 }
                 _ => None,
             };
+            // A voice sent through the echo goes there, not to the output.
+            let (left, right) = match self.echo.as_mut() {
+                Some(echo) if echo.on.get(voice.channel) == Some(&true) => {
+                    echo.fed = true;
+                    (&mut echo.send_left[..count], &mut echo.send_right[..count])
+                }
+                _ => (&mut *left, &mut *right),
+            };
             let produced = if paula && !wave.is_stereo() {
                 // Paula multiplies each value by the volume as it fetches
                 // it, so a change of level is a step there, not a ramp; the
@@ -716,6 +733,9 @@ impl Player {
             if produced < count {
                 voice.active = false;
             }
+        }
+        if let Some(echo) = self.echo.as_mut() {
+            echo.process(self.rate, left, right);
         }
     }
 
@@ -2035,6 +2055,42 @@ mod tests {
     }
 
     #[test]
+    fn channels_play_through_the_echo_until_switched_off() {
+        use crate::module::{EFFECT_ECHO_SETTING, EFFECT_ECHO_SWITCH, Echo};
+        let with_echo = |cells: Vec<Cell>| {
+            let mut module = module(Format::It, cells);
+            // 100 ms, no feedback, all but a 256th wet.
+            module.echo = Some(Echo { delay: 50, feedback: 0, mix: 255, cross: 0, channels: vec![true] });
+            let mut player = Player::new(Song::new(module), 48_000);
+            render(&mut player, 9_600).0
+        };
+        let level = |samples: &[f32]| samples.iter().fold(0.0f32, |peak, value| peak.max(value.abs()));
+        let mut cells = vec![note(61)];
+        cells.resize(16, Cell::default());
+        let plain = render(&mut Player::new(Song::new(module(Format::It, cells.clone())), 48_000), 9_600).0;
+
+        // The note comes out a delay late.
+        let echoed = with_echo(cells.clone());
+        assert!(level(&echoed[..4_700]) < level(&plain) / 200.0);
+        assert!(level(&echoed[4_900..]) > level(&plain) * 0.9);
+
+        // Switched off on the first row, the channel goes straight out.
+        cells[0].effect = EFFECT_ECHO_SWITCH;
+        cells[0].param = 0x01;
+        assert_eq!(with_echo(cells.clone()), plain);
+
+        // A setting is changed only through a channel that feeds the echo:
+        // the mix down to nothing passes the note through dry.
+        cells[0] = Cell { effect: EFFECT_ECHO_SETTING, param: 0x80 | 0x40, ..note(61) };
+        let dry = with_echo(cells.clone());
+        assert!(level(&dry[..4_700]) > level(&plain) * 0.9);
+        cells[1] = effect(EFFECT_ECHO_SETTING, 0x80 | 0x5F);
+        cells[0].param = 0x01;
+        cells[0].effect = EFFECT_ECHO_SWITCH;
+        assert_eq!(with_echo(cells), plain);
+    }
+
+    #[test]
     fn a_note_plays_at_its_pitch() {
         let mut cells = vec![note(61)];
         cells.resize(64, Cell::default());
@@ -2725,6 +2781,72 @@ mod tests {
         let ((first, at), (second, _)) = deltas(Vibrato::Plain { shift: 7, rests: true });
         assert_eq!((first, at), (0, 40));
         assert_eq!(second, wave(40) * 60 / 128);
+    }
+
+    #[test]
+    fn digibooster_oscillators_read_their_own_wave() {
+        use crate::module::{Oscillator, Vibrato};
+        // H8F, then a new note under H8F: the vibrato reads DigiBooster's
+        // wave and carries on through the note.
+        let cells = vec![Cell { effect: 8, param: 0x8F, ..note(61) }, Cell { effect: 8, param: 0x8F, ..note(61) }];
+        let mut vibrato = module(Format::It, cells);
+        vibrato.vibrato = Vibrato::Plain { shift: 7, rests: true };
+        vibrato.oscillator = Oscillator::DigiBooster;
+        vibrato.old_effects = true;
+        let mut player = Player::new(Song::new(vibrato), 48_000);
+        run(&mut player, 2);
+        let wave = crate::tables::digibooster_waveform;
+        assert_eq!((player.channels[0].vibrato_delta, player.channels[0].vibrato_position), (wave(0) * 60 / 128, 8));
+        run(&mut player, 6);
+        assert_eq!((player.channels[0].vibrato_delta, player.channels[0].vibrato_position), (wave(40) * 60 / 128, 48));
+        assert_eq!((wave(0), wave(18), wave(50), wave(64)), (33, 127, -128, 33));
+
+        // Tremolo (R84) reads it too, a 64th of the depth in Impulse
+        // Tracker's units, and moves by the speed after the first tick.
+        let cells = vec![Cell { effect: 18, param: 0x84, ..note(61) }];
+        let mut tremolo = module(Format::It, cells);
+        tremolo.oscillator = Oscillator::DigiBooster;
+        tremolo.old_effects = true;
+        let mut player = Player::new(Song::new(tremolo), 48_000);
+        run(&mut player, 1);
+        assert_eq!((player.channels[0].tremolo_delta, player.channels[0].tremolo_position), ((33 * 4 / 16 + 2) / 4, 0));
+        run(&mut player, 2);
+        assert_eq!((player.channels[0].tremolo_delta, player.channels[0].tremolo_position), ((96 * 4 / 16 + 2) / 4, 16));
+    }
+
+    #[test]
+    fn digibooster_glides_on_the_first_tick_and_slides_at_speed_one() {
+        // G20 to C-6: one step on the row's first tick with the setting.
+        let glide = |first_tick_glide: bool| {
+            let cells = vec![note(61), Cell { effect: 7, param: 0x20, ..note(73) }];
+            let mut module = module(Format::It, cells);
+            module.first_tick_glide = first_tick_glide;
+            let mut player = Player::new(Song::new(module), 48_000);
+            run(&mut player, 6);
+            let before = player.channels[0].period;
+            run(&mut player, 1);
+            before - player.channels[0].period
+        };
+        assert_eq!(glide(false), 0);
+        assert!(glide(true) > 0);
+
+        // A01, then F10 and D02: at speed 1, a slide up and a volume slide
+        // down on the only tick.
+        let slides = |slides_at_speed_one: bool| {
+            let cells = vec![Cell { effect: 1, param: 1, ..note(61) }, effect(6, 0x10), effect(4, 0x02)];
+            let mut module = module(Format::It, cells);
+            module.slides_at_speed_one = slides_at_speed_one;
+            let mut player = Player::new(Song::new(module), 48_000);
+            run(&mut player, 1);
+            let (period, volume) = (player.channels[0].period, player.channels[0].volume);
+            run(&mut player, 1);
+            let period = period - player.channels[0].period;
+            run(&mut player, 1);
+            (period, volume - player.channels[0].volume)
+        };
+        assert_eq!(slides(false), (0, 0));
+        let (period, volume) = slides(true);
+        assert!(period > 0 && volume == 2);
     }
 
     #[test]
