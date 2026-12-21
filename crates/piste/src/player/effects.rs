@@ -331,11 +331,16 @@ impl Player {
         if format == Format::It && !matches!(fx, Fx::PortaUp(_) | Fx::PortaDown(_) | Fx::TonePorta(_) | Fx::TonePortaVol(_)) {
             super::impulse::slide_memories(state, fx, module.compatible_gxx);
         }
-        if let (Format::It, Fx::Vibrato(p)) = (format, fx) {
+        if format == Format::It {
             // Impulse Tracker keeps one depth for `Hxy` and the four times
-            // finer `Uxy`.
-            if p & 15 != 0 {
-                state.vibrato_depth = (p & 15) * 4;
+            // finer `Uxy`, and the volume column's depth overrules both.
+            if let Fx::Vibrato(p) = fx {
+                if p & 15 != 0 {
+                    state.vibrato_depth = (p & 15) * 4;
+                }
+            }
+            if cell.vol_cmd == VolCmd::VibratoDepth && cell.vol != 0 {
+                state.vibrato_depth = cell.vol.saturating_mul(4);
             }
         }
         state.fx = fx;
@@ -441,7 +446,14 @@ impl Player {
             Fx::FineVolUp(p) => state.volume = (state.volume + p as i32).min(64),
             Fx::FineVolDown(p) => state.volume = (state.volume - p as i32).max(0),
             Fx::VolSlide(p) | Fx::TonePortaVol(p) | Fx::VibratoVol(p) => {
-                state.volume = (state.volume + slide(p, true, scream, fast)).clamp(0, 64);
+                let step = match (format, p) {
+                    // Impulse Tracker's slides by fifteen run on every
+                    // tick, the first included.
+                    (Format::It, 0x0F) => -15,
+                    (Format::It, 0xF0) => 15,
+                    _ => slide(p, true, scream, fast),
+                };
+                state.volume = (state.volume + step).clamp(0, 64);
             }
             Fx::GlobalVolSlide(p) if scream => {
                 self.global_volume = (self.global_volume + slide(p, true, true, false)).clamp(0, 128);
@@ -609,6 +621,11 @@ impl Player {
         state.vibrato_delta = 0;
         state.tremolo_delta = 0;
         state.panbrello_delta = 0;
+        if song.module.format == Format::It {
+            // Impulse Tracker's arpeggio counts its ticks from the start
+            // of each playing of the row.
+            state.arpeggio_semitones = 0;
+        }
         self.first_tick(song, channel);
     }
 
@@ -626,8 +643,21 @@ impl Player {
         if delay != 0 {
             if tick == delay {
                 self.trigger(song, channel);
+                // To Impulse Tracker the delayed tick is the cell's first:
+                // a volume-column vibrato starts on it.
+                if format == Format::It && self.channels[channel].cell.vol_cmd == VolCmd::VibratoDepth {
+                    let depth = self.channels[channel].cell.vol;
+                    if depth != 0 {
+                        self.channels[channel].vibrato_depth = depth.saturating_mul(4);
+                    }
+                    self.vibrato(song, channel, false);
+                }
             }
-            return;
+            // ...and the ticks after it are its later ones, on which the
+            // volume column's slides run. Elsewhere the cell is spent.
+            if format != Format::It || tick <= delay {
+                return;
+            }
         }
 
         let state = &mut self.channels[channel];

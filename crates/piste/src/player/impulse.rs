@@ -216,6 +216,11 @@ impl Player {
                 let delta = if cell.vol_cmd == VolCmd::FineUp { amount } else { -amount };
                 state.volume = (state.volume + delta).clamp(0, 64);
             }
+            VolCmd::SlideUp | VolCmd::SlideDown => {
+                // The slide itself waits for the later ticks, but its
+                // parameter is remembered now, later ticks or none.
+                recall(&mut state.mem_volcol_slide, cell.vol);
+            }
             VolCmd::VibratoSpeed => state.vibrato_speed = cell.vol,
             _ => {}
         }
@@ -793,7 +798,9 @@ impl Player {
         let depth = state.vibrato_depth as i32;
         // How far the pitch rises, in the units slides use.
         let amount = if module.old_effects { -(wave * depth) / 32 } else { wave * depth / 64 };
-        state.vibrato_delta = -amount;
+        // A vibrato in each column makes two of these in a tick, and
+        // both count.
+        state.vibrato_delta -= amount;
     }
 
     /// One tick of tremolo: read, then moved on.

@@ -441,6 +441,13 @@ impl Player {
                 ..Channel::default()
             })
             .collect();
+        if module.format == Format::It {
+            // An Impulse Tracker channel is silent until an instrument
+            // number gives it a volume.
+            for channel in &mut self.channels {
+                channel.volume = 0;
+            }
+        }
         if self.quirks.has(Quirk::FirstNoteMemory) {
             for channel in &mut self.channels {
                 channel.pattern_note = 1;
