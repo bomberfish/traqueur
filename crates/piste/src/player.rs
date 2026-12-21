@@ -970,9 +970,14 @@ impl Player {
             }
             self.decide_next(module);
         } else {
+            let mut latch = GlobalLatch::new(self.latches_global(module));
             for channel in 0..self.channels.len() {
+                let before = self.global_volume;
                 self.channel_tick(&song, channel);
+                let set = matches!(self.channels[channel].fx, Fx::GlobalVolSlide(_));
+                latch.after(self, &song, channel, before, set);
             }
+            latch.finish(self);
         }
         self.update_voices(&song);
 
@@ -1151,10 +1156,15 @@ impl Player {
             self.row_started = true;
             self.rows_begun += 1;
             self.row_frames = 0;
+            let mut latch = GlobalLatch::new(self.latches_global(module));
             for channel in 0..self.channels.len() {
                 let cell = pattern.cells.get(self.row * module.channels + channel).copied().unwrap_or_default();
+                let before = self.global_volume;
                 self.channel_row(&song, channel, cell);
+                let set = matches!(self.channels[channel].fx, Fx::GlobalVolume(_));
+                latch.after(self, &song, channel, before, set);
             }
+            latch.finish(self);
             self.decide_next(module);
             return true;
         }
@@ -1245,6 +1255,12 @@ impl Player {
     /// ModPlug Tracker's way with a linear-slide Impulse Tracker song is in
     /// force: periods are whole Amiga periods at 8363 Hz, whatever the
     /// sample's own rate, and slides multiply them.
+    /// FastTracker 2's voices keep the global volume of the last tick that
+    /// touched them.
+    fn latches_global(&self, module: &Module) -> bool {
+        module.format == Format::Xm && !module.tracker.starts_with("ModPlug Tracker")
+    }
+
     fn modplug_periods(&self, module: &Module) -> bool {
         module.format == Format::It && module.linear_slides && self.quirks.has(Quirk::ModPlugPeriods)
     }
@@ -2084,6 +2100,7 @@ impl Player {
 
         let muted = &self.muted;
         let global = self.global_volume as f32 / 128.0;
+        let latching = self.latches_global(module);
         let separation = self.separation * module.pan_separation as f32 / 128.0;
         for index in 0..self.voices.len() {
             if !self.voices[index].active {
@@ -2267,7 +2284,12 @@ impl Player {
                 * instrument_volume
                 * swing
                 * voice.synth.gain()
-                * global;
+                * self
+                    .channels
+                    .get(voice.channel)
+                    .and_then(|state| state.ft.global)
+                    .filter(|_| voice.foreground && latching)
+                    .map_or(global, |global| global as f32 / 128.0);
             // A note cut keeps the last it had.
             if !voice.dying {
                 voice.final_volume = (level * 128.0).clamp(0.0, 128.0) as u8;
@@ -2414,6 +2436,45 @@ fn recall(memory: &mut u8, parameter: u8) -> u8 {
         *memory = parameter;
     }
     *memory
+}
+
+/// FastTracker 2's way with global volume over one tick, channel by
+/// channel. Each voice is handed the volume its channel works out, with the
+/// global volume of that moment, only on a tick that touched it; a change
+/// of global volume touches every voice, so those whose channels came
+/// before it are handed what they had just worked out, with the old.
+struct GlobalLatch {
+    on: bool,
+    seen: Vec<i32>,
+    changed_at: Option<usize>,
+}
+
+impl GlobalLatch {
+    fn new(on: bool) -> Self {
+        GlobalLatch { on, seen: Vec::new(), changed_at: None }
+    }
+
+    fn after(&mut self, player: &mut Player, song: &Song, channel: usize, before: i32, set: bool) {
+        if !self.on {
+            return;
+        }
+        if self.changed_at.is_none() && (set || player.global_volume != before) {
+            self.changed_at = Some(channel);
+        }
+        self.seen.push(player.global_volume);
+        let state = &player.channels[channel];
+        if self.changed_at.is_some() || state.ft.global.is_none() || player.fasttracker_touched(song, channel) {
+            player.channels[channel].ft.global = Some(player.global_volume);
+        }
+    }
+
+    fn finish(self, player: &mut Player) {
+        if let Some(changed_at) = self.changed_at {
+            for (channel, global) in self.seen.into_iter().enumerate().take(changed_at) {
+                player.channels[channel].ft.global = Some(global);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

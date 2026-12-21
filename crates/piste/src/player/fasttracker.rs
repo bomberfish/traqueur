@@ -60,10 +60,47 @@ pub(super) struct State {
     /// `Cxx`, the volume column, a cut, tremor), which FastTracker ramps
     /// to in 5 ms rather than over the whole tick.
     pub(super) quick: bool,
+    /// The global volume this channel's voice was last given. FastTracker
+    /// 2 hands a voice its volume only on a tick that touched it, so a
+    /// change of global volume reaches a channel when its own volume next
+    /// changes (or at once, for the channels after the one changing it).
+    pub(super) global: Option<i32>,
 }
 
 fn is_note(note: u8) -> bool {
     (1..=120).contains(&note)
+}
+
+impl Player {
+    /// Whether FastTracker 2 would hand channel `channel`'s voice a new
+    /// volume this tick: a note, an instrument number or a volume effect
+    /// ran, or an envelope or fade-out is moving it.
+    pub(super) fn fasttracker_touched(&self, song: &Song, channel: usize) -> bool {
+        let module = &song.module;
+        let state = &self.channels[channel];
+        let voice = &self.voices[channel];
+        let first = self.tick == 0;
+        let cell = state.cell;
+        let delayed = state.delay != 0;
+        let note_tick = if delayed { self.tick == state.delay } else { first };
+        if note_tick && (cell.note != 0 || cell.instrument != 0) {
+            return true;
+        }
+        let column = match cell.vol_cmd {
+            VolCmd::Volume | VolCmd::FineUp | VolCmd::FineDown => note_tick,
+            VolCmd::SlideUp | VolCmd::SlideDown => !first,
+            _ => false,
+        };
+        let effect = match state.fx {
+            Fx::SetVolume(_) | Fx::FineVolUp(_) | Fx::FineVolDown(_) => first,
+            Fx::VolSlide(_) | Fx::TonePortaVol(_) | Fx::VibratoVol(_) | Fx::Tremolo(_) | Fx::Tremor(_) => !first,
+            Fx::NoteCut(p) | Fx::KeyOff(p) => self.tick == p as u32,
+            _ => false,
+        };
+        let enveloped =
+            definition(module, state.instrument).is_some_and(|instrument| instrument.volume_envelope.enabled);
+        column || effect || (voice.active && (enveloped || voice.key_off || voice.fading))
+    }
 }
 
 fn definition(module: &Module, number: usize) -> Option<&Instrument> {
@@ -1294,6 +1331,30 @@ mod tests {
         module.quirks.unset(Quirk::ArpeggioCountsDown);
         let mut other = player(module);
         assert_eq!(periods(&mut other, 6), vec![base, x, y, base, x, y]);
+    }
+
+    #[test]
+    fn fasttracker_hands_a_voice_the_global_volume_only_when_touching_it() {
+        // Channel 0 plays; channel 1 sets the global volume to nothing.
+        let mut module = song(Vec::new());
+        module.channels = 2;
+        module.channel_settings = vec![Default::default(); 2];
+        let global_off = Cell { effect: 16, param: 0, ..Cell::default() };
+        let volume = Cell { vol_cmd: VolCmd::Volume, vol: 64, ..Cell::default() };
+        let mut cells = vec![cell(61, 1), global_off, Cell::default(), Cell::default(), volume, Cell::default()];
+        cells.resize(16, Cell::default());
+        module.patterns[0] = Pattern { rows: 8, cells };
+        let mut ft2 = player(module.clone());
+        // The voice was handed its volume before the change: it plays on.
+        assert!(peaks(&mut ft2, 960 * 12).0 > 0.1);
+        // Its own volume touched again, it takes up the new global volume.
+        peaks(&mut ft2, 960 * 2);
+        assert_eq!(peaks(&mut ft2, 960 * 4), (0.0, 0.0));
+        // Other trackers silence it at once.
+        module.tracker = "ModPlug Tracker 1.16".into();
+        let mut modplug = player(module);
+        peaks(&mut modplug, 960 * 2);
+        assert_eq!(peaks(&mut modplug, 960 * 4), (0.0, 0.0));
     }
 
     #[test]
