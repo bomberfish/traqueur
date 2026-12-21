@@ -107,6 +107,10 @@ pub(super) struct Voice {
     pub foreground: bool,
     /// Fading out fast, then free.
     pub dying: bool,
+    /// Dying and already silent when the tick began: it runs on, unheard,
+    /// to the tick's end (Impulse Tracker's channels do, and where one
+    /// stops matters if its sample is taken up again).
+    pub stopping: bool,
     /// Just started: its first ramp is the short one.
     pub fresh: bool,
     /// The pattern channel it belongs to.

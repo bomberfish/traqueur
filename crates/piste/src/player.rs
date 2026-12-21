@@ -540,7 +540,16 @@ impl Player {
             };
             // A silent voice still moves, but need not be mixed.
             if voice.gains.is_silent() {
-                if voice.dying || !mixer::advance(wave, &mut voice.cursor, count as u64) {
+                // Impulse Tracker's foreground notes run on to the end of
+                // the tick, where the next tick finds them (the position
+                // matters if the channel takes the sample up again).
+                let lingers = voice.foreground && song.module.format == Format::It;
+                if voice.dying && lingers && !voice.stopping {
+                    // Ramped down to silence: Impulse Tracker's mixer
+                    // leaves such a note back at its top.
+                    voice.cursor.position = 0;
+                    voice.active = false;
+                } else if (voice.dying && !lingers) || !mixer::advance(wave, &mut voice.cursor, count as u64) {
                     voice.active = false;
                 }
                 continue;
@@ -1347,6 +1356,13 @@ impl Player {
             if !self.voices[index].active {
                 continue;
             }
+            {
+                let voice = &mut self.voices[index];
+                if voice.dying && voice.gains.is_silent() && (voice.stopping || !voice.foreground) {
+                    voice.active = false;
+                    continue;
+                }
+            }
             let mut voice = std::mem::take(&mut self.voices[index]);
             let sample = &module.samples[voice.sample.min(module.samples.len().saturating_sub(1))];
             let instrument = voice.instrument.checked_sub(1).and_then(|at| module.instruments.get(at));
@@ -1460,6 +1476,9 @@ impl Player {
             }
             let ramp = if voice.fresh { ramp_fresh } else { ramp_normal };
             voice.fresh = false;
+            if voice.dying && voice.gains.is_silent() {
+                voice.stopping = true;
+            }
             voice.gains.aim(left, right, ramp);
             if voice.foreground {
                 if let Some(state) = self.channels.get_mut(voice.channel) {
@@ -1929,6 +1948,30 @@ mod tests {
         assert_eq!(play(false), [20, 40, 52, 60, 52]);
         // "Old effects": still on the first tick, twice as deep, inverted.
         assert_eq!(play(true), [0, -44, -84, -108, -120]);
+    }
+
+    #[test]
+    fn a_glide_with_nothing_sounding_is_a_plain_note_to_impulse_tracker() {
+        // A note, a cut, then a note with a portamento (G01).
+        let cut = Cell { note: NOTE_CUT, ..Cell::default() };
+        let mut cells = vec![note(61), cut, Cell { effect: 7, param: 1, ..note(73) }];
+        cells.resize(4, Cell::default());
+        let play = |quirks: bool| {
+            let mut module = module(Format::It, cells.clone());
+            module.linear_slides = true;
+            let mut player = Player::new(Song::new(module), 48_000);
+            player.set_quirks(quirks);
+            // Into the second row: the cut note has ramped away, and is
+            // back at its top.
+            render(&mut player, 7 * 960);
+            assert!(!player.voices[0].active && player.voices[0].cursor.position == 0);
+            render(&mut player, 7 * 960);
+            (sounding(&player), player.channels[0].period)
+        };
+        // Impulse Tracker plays the new note at its own pitch; without
+        // that habit it sounds too, but glides there from the old one.
+        assert_eq!(play(true), (1, 7680 - 72 * 64));
+        assert_eq!(play(false), (1, 7680 - 60 * 64 - 4));
     }
 
     #[test]

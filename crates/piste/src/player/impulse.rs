@@ -466,7 +466,18 @@ impl Player {
         state.has_target = false;
         voice.vibrato_position = 0;
         voice.vibrato_depth = 0;
-        if voice.active {
+        // A note that had stopped is given its sample back, and picks up
+        // where it stopped unless a note beside the number starts it over.
+        if !voice.active {
+            voice.active = true;
+            voice.dying = false;
+            voice.stopping = false;
+            voice.foreground = true;
+            voice.channel = channel;
+            voice.gains = Gains::default();
+            voice.sample = usize::MAX;
+        }
+        {
             let prepared = &song.waves[sample - 1];
             let hold = prepared.sustain.is_some() && (!glide || (definition.is_some() && !was_key_off));
             let wave = if hold { prepared.sustain.as_ref().unwrap_or(&prepared.main) } else { &prepared.main };
@@ -614,6 +625,7 @@ impl Player {
             voice.active = !prepared.main.is_empty();
             voice.foreground = true;
             voice.dying = false;
+            voice.stopping = false;
             voice.fresh = true;
             voice.channel = channel;
             voice.sample = sample - 1;
