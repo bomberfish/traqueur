@@ -1174,9 +1174,11 @@ impl Player {
         let (looping, breaking, jumping) =
             (self.loop_jump.is_some(), self.break_row.is_some(), self.jump_order.is_some());
         // A jump or break gives way to a pattern loop, except in FastTracker
-        // always, and in Impulse Tracker when it is a jump.
+        // always (not ModPlug Tracker's XMs), and in Impulse Tracker when it
+        // is a jump.
         let modplug_loops = self.quirks.has(Quirk::ModPlugLoops);
-        let jump_wins = !looping || format == Format::Xm || (format == Format::It && jumping && !modplug_loops);
+        let fasttracker = format == Format::Xm && !module.tracker.starts_with("ModPlug Tracker");
+        let jump_wins = !looping || fasttracker || (format == Format::It && jumping && !modplug_loops);
         if (breaking || jumping) && jump_wins {
             let mut order = self.jump_order.unwrap_or(self.order + 1);
             if order >= module.orders.len() {
@@ -3667,6 +3669,20 @@ mod tests {
             }
         }
         assert_eq!(rows, [(0, 0), (0, 1), (0, 2), (1, 1), (1, 2)]);
+
+        // In ModPlug Tracker's XMs the loop comes first, and the jump after
+        // it, to the next pattern's start.
+        let mut modplug = player.song.module.clone();
+        modplug.tracker = "ModPlug Tracker 1.16".to_string();
+        let mut player = Player::new(Song::new(modplug), 48_000);
+        let mut rows = Vec::new();
+        for _ in 0..7 * 6 {
+            player.next_tick();
+            if rows.last() != Some(&(player.order, player.row)) {
+                rows.push((player.order, player.row));
+            }
+        }
+        assert_eq!(rows, [(0, 0), (0, 1), (0, 2), (0, 1), (0, 2), (1, 0), (1, 1)]);
     }
 
     #[test]
