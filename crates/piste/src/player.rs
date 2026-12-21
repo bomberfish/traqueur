@@ -815,7 +815,8 @@ impl Player {
             (self.loop_jump.is_some(), self.break_row.is_some(), self.jump_order.is_some());
         // A jump or break gives way to a pattern loop, except in FastTracker
         // always, and in Impulse Tracker when it is a jump.
-        let jump_wins = !looping || format == Format::Xm || (format == Format::It && jumping);
+        let modplug_loops = self.quirks.has(Quirk::ModPlugLoops);
+        let jump_wins = !looping || format == Format::Xm || (format == Format::It && jumping && !modplug_loops);
         if (breaking || jumping) && jump_wins {
             let mut order = self.jump_order.unwrap_or(self.order + 1);
             if order >= module.orders.len() {
@@ -823,7 +824,7 @@ impl Player {
             }
             self.broke = true;
             // Scream Tracker forgets its loops on leaving the pattern.
-            if order != self.order && format == Format::S3m {
+            if order != self.order && (format == Format::S3m || modplug_loops) {
                 for channel in &mut self.channels {
                     channel.loop_count = 0;
                 }
@@ -1972,6 +1973,26 @@ mod tests {
         // that habit it sounds too, but glides there from the old one.
         assert_eq!(play(true), (1, 7680 - 72 * 64));
         assert_eq!(play(false), (1, 7680 - 60 * 64 - 4));
+    }
+
+    #[test]
+    fn a_finished_loop_moves_its_start_except_for_modplug() {
+        // SB0, SB1, nothing, SB1, then two more rows.
+        let mut cells = vec![effect(19, 0xB0), effect(19, 0xB1), Cell::default(), effect(19, 0xB1)];
+        cells.resize(6, Cell::default());
+        let rows = |modplug: bool| {
+            let mut module = module(Format::It, cells.clone());
+            if modplug {
+                module.quirks.set(Quirk::ModPlugLoops);
+            }
+            (Song::new(module).duration() / 0.12).round() as u32
+        };
+        // Impulse Tracker's second loop starts after the first: rows 0 1,
+        // 0 1, 2 3, 2 3, 4 5.
+        assert_eq!(rows(false), 10);
+        // ModPlug's goes back to the first loop's start, where the song
+        // has been before in just this state: it has come round.
+        assert_eq!(rows(true), 6);
     }
 
     #[test]

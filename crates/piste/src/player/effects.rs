@@ -459,6 +459,7 @@ impl Player {
             Fx::PatternLoop(count) => {
                 // Scream Tracker keeps one loop for the whole song, not one
                 // a channel.
+                let modplug_loops = self.quirks.has(Quirk::ModPlugLoops);
                 let waits = self.quirks.has(Quirk::OneLoopAtATime)
                     && self.channels.iter().enumerate().any(|(other, state)| other != channel && state.loop_count != 0);
                 let state = if format == Format::S3m { &mut self.channels[0] } else { &mut self.channels[channel] };
@@ -474,7 +475,7 @@ impl Player {
                     state.loop_count -= 1;
                     if state.loop_count > 0 {
                         jump = true;
-                    } else if scream {
+                    } else if scream && !modplug_loops {
                         // Done: a second loop command starts from here.
                         state.loop_row = row + 1;
                     }
@@ -488,7 +489,7 @@ impl Player {
                         // break to its left.
                         Format::Xm if self.break_row.is_some() => self.break_row = Some(target),
                         // Impulse Tracker: and cancels a jump to its left.
-                        Format::It => self.jump_order = None,
+                        Format::It if !modplug_loops => self.jump_order = None,
                         _ => {}
                     }
                 }

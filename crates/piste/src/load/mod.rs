@@ -19,6 +19,8 @@ pub(crate) fn modplug_quirks(format: Format) -> Quirks {
     quirks.set(Quirk::ModPlugLevels);
     quirks.set(Quirk::OneLoopAtATime);
     if format == Format::It {
+        quirks.set(Quirk::ModPlugLoops);
+        quirks.set(Quirk::LoopAfterDelaySkipsRow);
         quirks.set(Quirk::ModPlugPeriods);
         quirks.set(Quirk::ModPlugPingPong);
     }
