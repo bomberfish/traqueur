@@ -15,6 +15,7 @@
 //! code concerned.
 
 use crate::load::reader::{LoadError, Pcm, Reader, Result, decode_text};
+use crate::quirks::{Quirk, Quirks};
 use crate::module::{
     Cell, ChannelSetting, DuplicateAction, DuplicateCheck, Envelope, EnvelopePoint, Format, Instrument, Loop, LoopKind,
     Module, NOTE_CUT, NOTE_FADE, NOTE_OFF, NewNoteAction, ORDER_END, ORDER_SKIP, Pattern, Sample, VolCmd,
@@ -336,6 +337,15 @@ pub fn load(data: &[u8]) -> Result<Module> {
         module.warnings.push(format!("{skipped} oversized patterns left empty"));
     }
 
+    if let Some(day) = origin.schism_day {
+        schism_quirks(day, module.linear_slides, &mut module.quirks);
+    }
+    // OpenMPT's own kind of IT file says how it wants to be played in an
+    // extension block. One without the block is from before there was
+    // anything to say: it plays by ModPlug Tracker's rules.
+    if origin.modplug_made && !data.windows(4).any(|tag| tag == b"STPM") {
+        module.quirks = super::modplug_quirks(Format::It);
+    }
     module.tracker = origin.tracker;
     if any_adpcm {
         module.tracker.push_str(" (ADPCM packed)");
@@ -446,6 +456,11 @@ struct Origin {
     /// ModPlug Tracker and OpenMPT up to 1.17.02.54 saved the volume
     /// column's vibrato *speed* where Impulse Tracker has vibrato depth.
     vibrato_speed_quirk: bool,
+    /// ModPlug Tracker or OpenMPT wrote the file as its own kind of IT,
+    /// not as one meant for Impulse Tracker.
+    modplug_made: bool,
+    /// For a Schism Tracker file, its version as days since 2009-10-31.
+    schism_day: Option<i64>,
 }
 
 /// Follows libopenmpt's identification, without the cases that need the
@@ -593,7 +608,8 @@ fn identify_tracker(
         };
     }
 
-    Origin { tracker, trust_data_flag, vibrato_speed_quirk }
+    let schism_day = (!modplug_made && mpt_version == 0 && cwtv >> 12 == 1).then(|| schism_day(cwtv, reserved));
+    Origin { tracker, trust_data_flag, vibrato_speed_quirk, modplug_made, schism_day }
 }
 
 fn impulse_tracker_version(cwtv: u16, cmwt: u16) -> String {
@@ -612,15 +628,49 @@ fn impulse_tracker_version(cwtv: u16, cmwt: u16) -> String {
 }
 
 /// Schism Tracker counts days from 2009-10-31 in the low 12 bits; 0xFFF
-/// means the count is in the reserved field instead.
+/// means the count is in the reserved field instead. Versions up to 0.50
+/// count as day 0.
+fn schism_day(cwtv: u16, reserved: u32) -> i64 {
+    let cwtv = (cwtv & 0x0FFF) as i64;
+    if cwtv <= 0x050 {
+        0
+    } else if cwtv < 0xFFF {
+        cwtv - 0x050
+    } else {
+        reserved as i64
+    }
+}
+
+/// Schism Tracker grew out of ModPlug's player and came to Impulse
+/// Tracker's ways one at a time. A file plays as the version that wrote
+/// it did, so the quirks it had not yet taken up are left out, and the
+/// ModPlug arithmetic it still had is put in.
+fn schism_quirks(day: i64, linear_slides: bool, quirks: &mut Quirks) {
+    // Days since 2009-10-31 of the releases that changed each thing.
+    const HERTZ_LINEAR: i64 = 1916; // 2015-01-29
+    const HERTZ_AMIGA: i64 = 4201; // 2021-05-02
+    const FIRST_NOTE_MEMORY: i64 = 4877; // 2023-03-09
+    const EMPTY_KEY_SWALLOWS_CELL: i64 = 5307; // 2024-05-12
+    if day < HERTZ_LINEAR || (day < HERTZ_AMIGA && !linear_slides) {
+        quirks.set(Quirk::ModPlugPeriods);
+    }
+    if day < FIRST_NOTE_MEMORY {
+        quirks.unset(Quirk::FirstNoteMemory);
+    }
+    if day < EMPTY_KEY_SWALLOWS_CELL {
+        quirks.unset(Quirk::EmptyKeySwallowsCell);
+    }
+}
+
 fn schism_tracker_version(cwtv: u16, reserved: u32) -> String {
+    let day = schism_day(cwtv, reserved);
     let cwtv = (cwtv & 0x0FFF) as i64;
     if cwtv <= 0x050 {
         return format!("Schism Tracker 0.{cwtv:02x}");
     }
     // Days from 0000-03-01 to 2009-10-31, and the usual inverse.
     const EPOCH: i64 = 734_016;
-    let date = EPOCH + if cwtv < 0xFFF { cwtv - 0x050 } else { reserved as i64 };
+    let date = EPOCH + day;
     let day_of_year = |year: i64| date - (365 * year + year / 4 - year / 100 + year / 400);
     let mut year = (10_000 * date + 14_780) / 3_652_425;
     let mut day = day_of_year(year);
@@ -2065,6 +2115,39 @@ mod tests {
         assert_eq!(named(0x5131, 0x0214, &[0x02, 0x05, 0, 0]), "OpenMPT 1.31.05.02 (compatibility export)");
         assert_eq!(named(0x7123, 0x0214, &[0; 4]), "ITMCK 1.2.3");
         assert_eq!(named(0x9000, 0x0214, &[0; 4]), "Unknown");
+    }
+
+    #[test]
+    fn quirks_follow_the_tracker_and_its_version() {
+        let quirks = |cwtv: u16, reserved: &[u8; 4], tail: &[u8]| {
+            let mut file = TestFile::new();
+            file.cwtv = cwtv;
+            let mut bytes = file.build();
+            bytes[0x3C..0x40].copy_from_slice(reserved);
+            bytes.extend_from_slice(tail);
+            load(&bytes).unwrap().quirks
+        };
+        // Impulse Tracker itself.
+        let impulse = quirks(0x0214, &[1, 0, 0, 0], b"");
+        assert!(impulse.has(Quirk::FirstNoteMemory) && !impulse.has(Quirk::ModPlugPeriods));
+        // The day counts are those of the releases named beside them.
+        assert_eq!(schism_tracker_version(0x1050 + 1916, 0), "Schism Tracker 2015-01-29");
+        assert_eq!(schism_tracker_version(0x1FFF, 4201), "Schism Tracker 2021-05-02");
+        assert_eq!(schism_tracker_version(0x1FFF, 4877), "Schism Tracker 2023-03-09");
+        assert_eq!(schism_tracker_version(0x1FFF, 5307), "Schism Tracker 2024-05-12");
+        // Early Schism Tracker still had ModPlug's periods and none of
+        // Impulse Tracker's oddities; today's has it the other way round.
+        let early = quirks(0x1050, &[0; 4], b"");
+        assert!(early.has(Quirk::ModPlugPeriods) && !early.has(Quirk::FirstNoteMemory));
+        assert!(early.has(Quirk::WholeHertz));
+        let late = quirks(0x1FFF, &6000u32.to_le_bytes(), b"");
+        assert!(!late.has(Quirk::ModPlugPeriods) && late.has(Quirk::EmptyKeySwallowsCell));
+        // OpenMPT's own kind of IT plays as ModPlug did unless it carries
+        // the block that says otherwise.
+        let bare = quirks(0x5129, b"OMPT", b"");
+        assert!(bare.has(Quirk::ModPlugLevels) && bare.has(Quirk::ModPlugPingPong));
+        let told = quirks(0x5129, b"OMPT", b"STPM");
+        assert!(!told.has(Quirk::ModPlugLevels) && told.has(Quirk::FirstNoteMemory));
     }
 
     /// A file with one of everything, for the damage tests.

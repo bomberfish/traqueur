@@ -18,6 +18,7 @@ use crate::module::{
 };
 use crate::quirks::Quirk;
 use crate::song::Song;
+use crate::tables::impulse_waveform;
 
 fn is_note(note: u8) -> bool {
     (1..=NOTE_MAX).contains(&note)
@@ -675,6 +676,65 @@ impl Player {
         state.tremor_muted = state.tremor_count & (RUNNING | SOUNDING) == RUNNING;
     }
 
+    /// One tick of vibrato. The oscillator moves on before it is read, on
+    /// every tick of the row; "old effects" holds it still on the first
+    /// tick, doubles the depth and turns the wave upside down.
+    pub(super) fn vibrato_impulse(&mut self, song: &Song, channel: usize) {
+        let module = &song.module;
+        let first_tick = self.tick == 0;
+        let linear = self.linear(module);
+        let state = &mut self.channels[channel];
+        if !first_tick || !module.old_effects {
+            state.vibrato_position = state.vibrato_position.wrapping_add(state.vibrato_speed.wrapping_mul(4));
+        }
+        let wave = impulse_waveform(state.vibrato_wave, state.vibrato_position, &mut self.random);
+        let depth = state.vibrato_depth as i32;
+        // How far the pitch rises, in the units slides use.
+        let mut amount = if module.old_effects { -(wave * depth) / 32 } else { wave * depth / 64 };
+        if linear && amount.abs() >= 16 {
+            // Past a quarter of a semitone only whole sixteenths count.
+            amount = amount / 4 * 4;
+        }
+        state.vibrato_delta = -amount;
+    }
+
+    /// One tick of tremolo: read, then moved on.
+    pub(super) fn tremolo_impulse(&mut self, song: &Song, channel: usize) {
+        let first_tick = self.tick == 0;
+        let state = &mut self.channels[channel];
+        let wave = impulse_waveform(state.tremolo_wave, state.tremolo_position, &mut self.random);
+        // Impulse Tracker's volumes run four times finer than ours.
+        let fine = wave * state.tremolo_depth as i32 / 8;
+        state.tremolo_delta = (fine + 2).div_euclid(4);
+        if !first_tick || !song.module.old_effects {
+            state.tremolo_position = state.tremolo_position.wrapping_add(state.tremolo_speed.wrapping_mul(4));
+        }
+    }
+
+    /// One tick of panbrello. The noise waveform holds each value for as
+    /// many ticks as the speed says.
+    pub(super) fn panbrello_impulse(&mut self, channel: usize) {
+        let state = &mut self.channels[channel];
+        let wave = impulse_waveform(state.panbrello_wave, state.panbrello_position, &mut self.random);
+        if state.panbrello_wave & 3 == 3 {
+            if state.panbrello_position == 0 || state.panbrello_position >= state.panbrello_speed {
+                state.panbrello_position = 0;
+                state.panbrello_hold = wave;
+            }
+            state.panbrello_position = state.panbrello_position.wrapping_add(1);
+        } else {
+            state.panbrello_position = state.panbrello_position.wrapping_add(state.panbrello_speed);
+            state.panbrello_hold = wave;
+        }
+    }
+
+    /// The panning offset a panbrello leaves behind: it holds its last
+    /// value until a note or a panning command.
+    pub(super) fn panbrello_offset(&mut self, channel: usize) {
+        let state = &mut self.channels[channel];
+        state.panbrello_delta = (state.panbrello_hold * state.panbrello_depth as i32 + 2) / 8;
+    }
+
     /// `Oxx` beside a note, or beside an instrument number alone, which
     /// applies it to the note already sounding.
     fn offset_impulse(&mut self, song: &Song, channel: usize) {
@@ -713,11 +773,11 @@ impl Player {
 /// One tick of a tone portamento. Impulse Tracker forgets where it was
 /// heading once it has arrived, and an instrument change makes it forget
 /// too: a later portamento with no note then has nowhere to go.
-pub(super) fn glide(state: &mut super::Channel, amount: u8, modplug: bool) {
+pub(super) fn glide(state: &mut super::Channel, amount: u8, rule: super::effects::Slides) {
     if !state.has_target {
         return;
     }
-    super::effects::tone_porta(state, amount, modplug);
+    super::effects::tone_porta(state, amount, rule);
     if state.period == state.target_period {
         state.has_target = false;
     }

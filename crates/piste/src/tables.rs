@@ -104,6 +104,29 @@ pub(crate) fn waveform(kind: u8, position: u8, random: &mut u32) -> i32 {
     }
 }
 
+/// Impulse Tracker's oscillator waveforms, sampled at `position`, with an
+/// amplitude of 64: a sine, a ramp down, a square that swings one way
+/// only, and noise.
+pub(crate) fn impulse_waveform(kind: u8, position: u8, random: &mut u32) -> i32 {
+    match kind & 3 {
+        0 => ((position as f64 * std::f64::consts::TAU / 256.0).sin() * 64.0).round() as i32,
+        1 => 64 - (position as i32 + 1) / 2,
+        2 => {
+            if position < 128 {
+                64
+            } else {
+                0
+            }
+        }
+        _ => {
+            *random ^= *random << 13;
+            *random ^= *random >> 17;
+            *random ^= *random << 5;
+            (*random & 0x7F) as i32 - 64
+        }
+    }
+}
+
 /// Volume change applied by the multi-retrigger effects (`Rxy`, `Qxy`).
 pub(crate) fn retrigger_volume(kind: u8, volume: i32) -> i32 {
     match kind & 15 {
@@ -155,6 +178,35 @@ pub(crate) fn modplug_slide(period: i32, amount: i32) -> i32 {
         slid += if amount > 0 { -1 } else { 1 };
     }
     slid.clamp(1, i32::MAX as i64) as i32
+}
+
+/// The clock Impulse Tracker's Amiga slides divide: 8363 Hz at period 1712.
+const HERTZ_CLOCK: i64 = 1712 * 8363;
+
+/// A pitch after one of Impulse Tracker's Amiga slides of `amount` period
+/// units (positive raises the pitch). The pitch is minus a whole number of
+/// hertz, and the slide is worked out as if on the Amiga period that
+/// frequency stands for, the remainder dropped each time. A slide up
+/// through the top of the range gives the highest pitch there is.
+pub(crate) fn hertz_slide(pitch: i32, amount: i32) -> i32 {
+    let frequency = -(pitch as i64);
+    if frequency <= 0 || amount == 0 {
+        return pitch;
+    }
+    let divisor = HERTZ_CLOCK - frequency * amount as i64;
+    if divisor <= 0 {
+        return -i32::MAX;
+    }
+    -((HERTZ_CLOCK * frequency / divisor).clamp(1, i32::MAX as i64) as i32)
+}
+
+/// The frequency in hertz at which Impulse Tracker plays key `key` (0 is
+/// C-0) of a sample tuned to `c5_speed`: an equal-tempered semitone from a
+/// sixteen-bit table, the remainder dropped.
+pub(crate) fn hertz_note(key: i32, c5_speed: u32) -> i32 {
+    let semitone = (65536.0 * 2f64.powf((key.rem_euclid(12)) as f64 / 12.0)).round() as u64;
+    let octave = key.div_euclid(12).clamp(0, 10) as u32;
+    ((c5_speed as u64 * (semitone << octave)) >> 21).clamp(1, i32::MAX as u64) as i32
 }
 
 /// Portamento amounts for IT's volume-column `Gx`.
@@ -271,6 +323,19 @@ mod tests {
         // High up, a slide too fine to show still moves by one.
         assert_eq!(modplug_slide(214, 1), 213);
         assert_eq!(modplug_slide(214, -1), 215);
+    }
+
+    #[test]
+    fn impulse_tracker_slides_whole_hertz_as_if_periods() {
+        // C-3 of a sample tuned to 11158 Hz, the remainder dropped.
+        assert_eq!(hertz_note(36, 11158), 2789);
+        assert_eq!(hertz_note(60, 8363), 8363);
+        // Down four period units: period 5133.4 becomes 5137.4.
+        assert_eq!(hertz_slide(-2789, -4), -2786);
+        assert_eq!(hertz_slide(-2789, 964), -3433);
+        // Up past a period of nothing: the top of the range.
+        assert_eq!(hertz_slide(-2789, 6000), -i32::MAX);
+        assert_eq!(hertz_slide(-1, -60000), -1);
     }
 
     #[test]

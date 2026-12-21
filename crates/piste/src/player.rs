@@ -12,7 +12,7 @@ mod voice;
 
 use std::sync::Arc;
 
-use effects::Fx;
+use effects::{Fx, Slides};
 use voice::{EnvelopeCursor, Voice};
 
 use crate::mixer::{self, FRAC_BITS, Interpolation};
@@ -25,7 +25,7 @@ use crate::quirks::{Quirk, Quirks};
 use crate::song::Song;
 use crate::tables::{
     OCTAVE_PERIODS, PAL_CLOCK, PERIOD_CLOCK, PROTRACKER_NOTES, PROTRACKER_PERIODS, fasttracker_period,
-    modplug_slide,
+    hertz_note,
 };
 
 /// Voices kept beyond one per channel, for notes still ringing after their
@@ -864,6 +864,23 @@ impl Player {
         module.format == Format::It && module.linear_slides && self.quirks.has(Quirk::ModPlugPeriods)
     }
 
+    /// Impulse Tracker's own way with a song that has Amiga slides is in
+    /// force: pitch is a whole number of hertz, kept negated in the
+    /// channels' periods. (ModPlug Tracker used Scream Tracker's periods.)
+    fn hertz(&self, module: &Module) -> bool {
+        module.format == Format::It && !module.linear_slides && !self.quirks.has(Quirk::ModPlugPeriods)
+    }
+
+    fn slides(&self, module: &Module) -> Slides {
+        if self.modplug_periods(module) {
+            Slides::ModPlug
+        } else if self.hertz(module) {
+            Slides::Hertz
+        } else {
+            Slides::Periods
+        }
+    }
+
     /// The period at which `note` plays `sample`, or `None` when the note
     /// is out of the format's range.
     fn note_period(&self, module: &Module, note: u8, sample: &Sample, c5_speed: u32, finetune: i8) -> Option<i32> {
@@ -886,6 +903,7 @@ impl Player {
                 Some((((OCTAVE_PERIODS[(key % 12) as usize] << 5) >> (key / 12)) as i32).max(1))
             }
             Format::It if module.linear_slides => Some(7680 - key * 64),
+            Format::It if self.hertz(module) => Some(-hertz_note(key, c5_speed)),
             Format::Mod => {
                 // ProTracker's own tables: the plain one where it reaches,
                 // else the finetuned octave shifted into place.
@@ -917,6 +935,10 @@ impl Player {
                 // Impulse Tracker's pitch is a whole number of hertz.
                 if self.quirks.has(Quirk::WholeHertz) { frequency.floor() } else { frequency }
             }
+            Format::It if self.hertz(module) => {
+                let frequency = (-period).max(0.0);
+                if self.quirks.has(Quirk::WholeHertz) { frequency.floor() } else { frequency }
+            }
             _ if period <= 0.0 => 0.0,
             Format::Mod => PAL_CLOCK / period,
             _ => PERIOD_CLOCK / period,
@@ -925,12 +947,21 @@ impl Player {
 
     /// A period moved by a number of semitones (up is positive).
     fn transpose(&self, module: &Module, period: f64, semitones: f64) -> f64 {
-        if self.linear(module) { period - semitones * 64.0 } else { period * 2f64.powf(-semitones / 12.0) }
+        if self.linear(module) {
+            period - semitones * 64.0
+        } else if self.hertz(module) {
+            period * 2f64.powf(semitones / 12.0)
+        } else {
+            period * 2f64.powf(-semitones / 12.0)
+        }
     }
 
     fn clamp_period(&self, module: &Module, period: i32) -> i32 {
         if self.linear(module) {
             return period.clamp(-32768, 32767);
+        }
+        if self.hertz(module) {
+            return period.clamp(-i32::MAX, -1);
         }
         if !self.quirks.is_empty() && module.amiga_limits {
             // The Amiga's hardware range, in quarter periods.
@@ -1275,7 +1306,7 @@ impl Player {
     fn update_voices(&mut self, song: &Song) {
         let module = &song.module;
         let linear = self.linear(module);
-        let modplug_periods = self.modplug_periods(module);
+        let rule = self.slides(module);
         let master = match module.format {
             // MOD files carry no mixing level: fewer channels play louder.
             Format::Mod => (256 / module.channels.max(1)).clamp(32, 128) as f32 / 128.0,
@@ -1298,11 +1329,7 @@ impl Player {
                 state.level = [0.0; 2];
                 continue;
             }
-            voice.period = if modplug_periods {
-                modplug_slide(state.period, -state.vibrato_delta)
-            } else {
-                state.period + state.vibrato_delta
-            };
+            voice.period = effects::bend(state.period, -state.vibrato_delta, rule);
             voice.arpeggio = state.arpeggio_semitones;
             voice.c5_speed = state.c5_speed;
             voice.volume = if state.tremor_muted { 0 } else { (state.volume + state.tremolo_delta).clamp(0, 64) };
@@ -1390,7 +1417,7 @@ impl Player {
             if vibrato != 0.0 {
                 period = self.transpose(module, period, -vibrato / 64.0);
             }
-            let period = if linear { period } else { period.max(1.0) };
+            let period = if linear || rule == Slides::Hertz { period } else { period.max(1.0) };
             let frequency = self.frequency(module, period, voice.c5_speed) * self.pitch_factor;
             let step = (frequency / self.rate as f64).clamp(0.0, 1024.0);
             voice.cursor.increment = (step * (1u64 << FRAC_BITS) as f64) as u64;
@@ -1857,6 +1884,50 @@ mod tests {
         // The break is lost with the note: all four rows play.
         assert!((rows_played(true) - 4.0 * 0.12).abs() < 1e-9);
         assert!((rows_played(false) - 0.12).abs() < 1e-9);
+    }
+
+    #[test]
+    fn impulse_tracker_keeps_amiga_slide_pitch_in_whole_hertz() {
+        // C-3 of a sample tuned to 11158 Hz is 2789 Hz, whatever a period
+        // table would say, and a fine slide down (EF1) moves it as four
+        // period units would, the remainder dropped.
+        let mut cells = vec![note(37), effect(5, 0xF1)];
+        cells.resize(4, Cell::default());
+        let mut module = module(Format::It, cells);
+        module.samples[0].c5_speed = 11158;
+        let mut player = Player::new(Song::new(module), 48_000);
+        run(&mut player, 1);
+        let pitch = |player: &Player| {
+            let state = &player.channels[0];
+            player.frequency(&player.song.module, state.period as f64, state.c5_speed)
+        };
+        assert_eq!(pitch(&player), 2789.0);
+        run(&mut player, 6);
+        assert_eq!(pitch(&player), 2786.0);
+    }
+
+    #[test]
+    fn impulse_tracker_vibrato_moves_before_it_sounds() {
+        // H4F: a sixteen-tick cycle, fifteen sixteenths of a semitone
+        // deep, already under way on the row's first tick.
+        let mut cells = vec![note(61), effect(8, 0x4F)];
+        cells.resize(4, Cell::default());
+        let play = |old_effects: bool| {
+            let mut module = module(Format::It, cells.clone());
+            module.linear_slides = true;
+            module.old_effects = old_effects;
+            let mut player = Player::new(Song::new(module), 48_000);
+            run(&mut player, 6);
+            (0..5)
+                .map(|_| {
+                    player.next_tick();
+                    -player.channels[0].vibrato_delta
+                })
+                .collect::<Vec<i32>>()
+        };
+        assert_eq!(play(false), [20, 40, 52, 60, 52]);
+        // "Old effects": still on the first tick, twice as deep, inverted.
+        assert_eq!(play(true), [0, -44, -84, -108, -120]);
     }
 
     #[test]
