@@ -2222,6 +2222,10 @@ impl Player {
                 * swing
                 * voice.synth.gain()
                 * global;
+            // A note cut keeps the last it had.
+            if !voice.dying {
+                voice.final_volume = (level * 128.0).clamp(0.0, 128.0) as u8;
+            }
             let silenced = voice.dying
                 || muted.get(voice.channel).copied().unwrap_or(false)
                 || module.channel_settings.get(voice.channel).is_some_and(|setting| setting.muted);
@@ -3823,6 +3827,24 @@ mod tests {
         run(&mut player, 6);
         assert_eq!((player.channels[0].cutoff, player.channels[1].cutoff), (127, 127));
         assert_eq!((player.channels[0].resonance, player.channels[1].resonance), (0, 0));
+    }
+
+    #[test]
+    fn a_macros_u_is_the_volume_the_mixer_last_worked_out() {
+        // A note at volume 32, cut; then a note whose Z00 runs "F0F000u".
+        let mut macros = crate::module::Macros::default();
+        macros.parametric[0] = "F0F000u".to_string();
+        let cut = Cell { note: NOTE_CUT, ..Cell::default() };
+        let cells = vec![Cell { vol_cmd: VolCmd::Volume, vol: 32, ..note(61) }, cut, Cell { effect: 26, param: 0, ..note(61) }];
+        let mut module = module(Format::It, cells);
+        module.macros = Some(macros);
+        let mut player = Player::new(Song::new(module), 48_000);
+        let speed = player.speed as usize;
+        render(&mut player, 960 * speed * 2 - 100);
+        // Half volume is 64 of 128; the cut leaves it as it was.
+        assert_eq!(player.voices[0].final_volume, 64);
+        render(&mut player, 960);
+        assert_eq!(player.channels[0].cutoff, 64);
     }
 
     #[test]

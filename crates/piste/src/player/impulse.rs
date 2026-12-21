@@ -844,7 +844,15 @@ impl Player {
                 * instrument.map_or(128, |instrument| instrument.global_volume as i64)
                 / 128)
             >> 20;
-        let velocity = (level / 2).clamp(1, 127) as u8;
+        // A muted channel sends nothing for either volume.
+        let muted = module.channel_settings.get(channel).is_some_and(|setting| setting.muted);
+        let velocity = if muted { 0 } else { (level / 2).clamp(1, 127) as u8 };
+        let final_volume = match self.voices[channel].final_volume {
+            _ if muted => 0,
+            0 => 1,
+            level if level >= 128 => level - 1,
+            level => level,
+        };
         let mut bytes = [0u8; 32];
         let mut count = 0;
         let mut half: Option<u8> = None;
@@ -871,7 +879,10 @@ impl Player {
                     match letter {
                         b'z' => Some(parameter),
                         b'n' => Some(state.last_note.saturating_sub(1)),
-                        b'v' | b'u' => Some(velocity),
+                        b'v' => Some(velocity),
+                        // The volume the mixer last worked out, kept a
+                        // MIDI value as the velocity is.
+                        b'u' => Some(final_volume),
                         b'x' | b'y' => Some((state.pan / 2).clamp(0, 127) as u8),
                         b'o' => Some(state.mem_offset),
                         b'h' => Some((channel & 0x7F) as u8),
