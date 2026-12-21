@@ -368,11 +368,14 @@ impl Player {
         while !self.ended && self.seconds < seconds {
             let mut frames = self.next_tick() as usize;
             // (In steps, where synthetic voices change waveform.)
-            while frames > 0 {
+            loop {
                 let count = self.frames_to_wave_change(&song, frames);
                 self.advance_voices(count as u64);
                 self.change_waves(&song, count);
                 frames -= count;
+                if frames == 0 {
+                    break;
+                }
             }
         }
         self.frames_left = 0;
