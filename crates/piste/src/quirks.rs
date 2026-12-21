@@ -107,10 +107,13 @@ pub enum Quirk {
     /// of six its `y` comes before its `x`, and it stands on whatever note
     /// slides have brought the pitch to.
     ArpeggioCountsDown,
+    /// FastTracker: a period slid below its lowest octave wraps round to
+    /// high pitches rather than falling silent.
+    FrequencyWraps,
 }
 
 impl Quirk {
-    pub const ALL: [Quirk; 29] = [
+    pub const ALL: [Quirk; 30] = [
         Quirk::VblankTiming,
         Quirk::VblankSuspect,
         Quirk::TempoOnSecondTick,
@@ -140,6 +143,7 @@ impl Quirk {
         Quirk::GlideArrivesFromBelow,
         Quirk::RetriggerFirstTick,
         Quirk::ArpeggioCountsDown,
+        Quirk::FrequencyWraps,
     ];
 
     /// A short name for display.
@@ -174,6 +178,7 @@ impl Quirk {
             Quirk::GlideArrivesFromBelow => "glide sticks above",
             Quirk::RetriggerFirstTick => "Rxy first-tick rules",
             Quirk::ArpeggioCountsDown => "arpeggio counts down",
+            Quirk::FrequencyWraps => "pitch wraps round",
         }
     }
 }
@@ -212,6 +217,7 @@ impl Quirks {
                 Quirk::GlideArrivesFromBelow,
                 Quirk::RetriggerFirstTick,
                 Quirk::ArpeggioCountsDown,
+                Quirk::FrequencyWraps,
             ],
             Format::It => &[
                 Quirk::WholeHertz,

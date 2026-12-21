@@ -1003,6 +1003,9 @@ impl Player {
             Pitch::TunedPeriods => return c5_speed as f64 * 1712.0 / period,
             Pitch::OctavePeriods => return c5_speed as f64 * 856.0 / period,
         }
+        if let Some(frequency) = fasttracker::frequency(module, period, self.quirks) {
+            return frequency;
+        }
         match module.format {
             Format::Xm if module.linear_slides => 8363.0 * 2f64.powf((4608.0 - period) / 768.0),
             Format::It if self.modplug_periods(module) => {

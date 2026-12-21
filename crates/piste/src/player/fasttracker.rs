@@ -91,6 +91,36 @@ fn note_of(linear: bool, period: i32, finetune: i32) -> i32 {
     low
 }
 
+/// The frequency of a period as FastTracker works it out: the linear
+/// table gives a frequency in its top octave in steps of a sixteenth of a
+/// hertz, which is halved for each octave down; Amiga periods divide a
+/// clock, the remainder dropped. Only FastTracker's own files (and MO3's
+/// copies of them) count this way.
+pub(super) fn frequency(module: &Module, period: f64, quirks: Quirks) -> Option<f64> {
+    if module.format != Format::Xm || !matches!(module.type_name.as_str(), "xm" | "mo3") {
+        return None;
+    }
+    // FastTracker's periods are whole and sixteen bits wide.
+    let period = (period.max(0.0) as u32) & 0xFFFF;
+    let sixteenths = if module.linear_slides {
+        let octave = if quirks.has(Quirk::FrequencyWraps) {
+            // Past the lowest octave the shift wraps round, and the pitch
+            // jumps about.
+            14u32.wrapping_sub((9216 + 767u32).wrapping_sub(period) / 768) & 0x1F
+        } else if period > 29 * 768 {
+            return Some(0.0);
+        } else {
+            period / 768 + 2
+        };
+        // The table: 8363 Hz times 64, down an octave over 768 steps.
+        let step = (535_232.0 * (-((period % 768) as f64) / 768.0).exp2()) as u64;
+        (step << 6) >> octave
+    } else {
+        (8363 * 1712 * 16) / period.max(1) as u64
+    };
+    Some(sixteenths as f64 / 16.0)
+}
+
 /// An envelope's value at a tick. Where points share a tick, the first of
 /// them counts.
 fn value_at(envelope: &Envelope, tick: u16) -> f32 {
@@ -1161,6 +1191,46 @@ mod tests {
         module.quirks.unset(Quirk::ArpeggioCountsDown);
         let mut other = player(module);
         assert_eq!(periods(&mut other, 6), vec![base, x, y, base, x, y]);
+    }
+
+    #[test]
+    fn pitch_by_fasttrackers_tables() {
+        let mut module = song(vec![Cell::default()]);
+        let xm = Quirks::of(Format::Xm);
+        // C-4 is 8363 Hz; a period up is a 768th of an octave down, from
+        // a table of whole numbers, in sixteenths of a hertz.
+        assert_eq!(frequency(&module, 4608.0, xm), Some(8363.0));
+        assert_eq!(frequency(&module, 4609.0, xm), Some(((534_749u64 << 6) >> 8) as f64 / 16.0));
+        // Parts of a period do not count.
+        assert_eq!(frequency(&module, 4608.9, xm), frequency(&module, 4608.0, xm));
+        // Below the lowest octave FastTracker's octave shift wraps round;
+        // without the quirk the pitch goes on down, and then stops.
+        assert_eq!(frequency(&module, 9983.0, xm), frequency(&module, 9983.0, Quirks::none()));
+        assert_ne!(frequency(&module, 10_000.0, xm), frequency(&module, 10_000.0, Quirks::none()));
+        assert!(frequency(&module, 10_000.0, Quirks::none()).unwrap() < 100.0);
+        assert_eq!(frequency(&module, 29.0 * 768.0 + 1.0, Quirks::none()), Some(0.0));
+        // Amiga periods divide the clock, the remainder dropped.
+        module.linear_slides = false;
+        assert_eq!(frequency(&module, 1712.0, xm), Some(8363.0));
+        assert_eq!(frequency(&module, 1000.0, xm), Some(((8363 * 1712 * 16) / 1000) as f64 / 16.0));
+        // Other formats keep their own reckoning.
+        module.type_name = "dbm".into();
+        assert_eq!(frequency(&module, 1712.0, xm), None);
+    }
+
+    #[test]
+    fn auto_vibrato_moves_whole_periods() {
+        // A shallow automatic vibrato bends by less than a period, which
+        // FastTracker's sums cut towards zero: the pitch never moves.
+        let mut module = song(vec![cell(61, 1)]);
+        module.samples[0].vibrato = crate::module::AutoVibrato { waveform: 0, sweep: 0, depth: 1, rate: 16 };
+        let mut voice = Voice::default();
+        for _ in 0..64 {
+            assert_eq!(voice.auto_vibrato(Format::Xm, &module.samples[0]), 0.0);
+        }
+        module.samples[0].vibrato.depth = 15;
+        let bends: Vec<f64> = (0..16).map(|_| voice.auto_vibrato(Format::Xm, &module.samples[0])).collect();
+        assert!(bends.iter().all(|bend| bend.fract() == 0.0) && bends.iter().any(|&bend| bend != 0.0), "{bends:?}");
     }
 
     #[test]
