@@ -58,7 +58,8 @@ pub enum VolCmd {
 /// and IT, 1..=26 for `A-Z` and 0 for "nothing". MOD has a few more, which
 /// only converted formats use: [`EFFECT_SYNTH_PORTA`], [`EFFECT_RETUNE`],
 /// [`EFFECT_TEMPO`] and [`EFFECT_PARAMETER_LOW`]; and every family but
-/// XM's has the note slides from [`EFFECT_NOTE_SLIDE_UP`] on.
+/// XM's has the note slides from [`EFFECT_NOTE_SLIDE_UP`] on, and
+/// [`EFFECT_KEY_OFF`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Cell {
     pub note: u8,
@@ -101,6 +102,10 @@ pub const EFFECT_NOTE_SLIDE_DOWN: u8 = 41;
 pub const EFFECT_NOTE_SLIDE_UP_RETRIGGER: u8 = 42;
 /// As [`EFFECT_NOTE_SLIDE_DOWN`], starting the sample over at each step.
 pub const EFFECT_NOTE_SLIDE_DOWN_RETRIGGER: u8 = 43;
+/// Effect beyond the letters, in every family but FastTracker's (whose
+/// `Kxx` it is with a parameter of 0): releases the key on the row's
+/// first tick, after any note beside it has started.
+pub const EFFECT_KEY_OFF: u8 = 44;
 
 impl Cell {
     pub fn is_empty(&self) -> bool {

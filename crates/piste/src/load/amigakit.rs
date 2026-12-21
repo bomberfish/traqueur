@@ -11,7 +11,7 @@
 //! that both show the same patterns.
 
 use crate::load::reader::Pcm;
-use crate::module::{Cell, ChannelSetting, NOTE_OFF, VolCmd};
+use crate::module::{Cell, ChannelSetting, VolCmd};
 
 /// A cursor that never fails: reading past the end yields zeros and does
 /// not move, which is how truncated chunked files are best read.
@@ -569,12 +569,8 @@ impl Event {
                 }
                 self.set_fx(Fx::None, 0);
             }
-            Fx::KeyOff => {
-                if self.param == 0 && self.note == 0 {
-                    self.note = NOTE_OFF;
-                }
-                self.set_fx(Fx::None, 0);
-            }
+            // Whatever its parameter, on the first tick.
+            Fx::KeyOff => self.param = 0,
             Fx::ExtraFinePorta => {
                 let value = self.param & 0x0F;
                 match self.param >> 4 {
@@ -612,12 +608,12 @@ impl Event {
             Fx::Panbrello => 25,
             Fx::NoteSlideUp => crate::module::EFFECT_NOTE_SLIDE_UP,
             Fx::NoteSlideDown => crate::module::EFFECT_NOTE_SLIDE_DOWN,
+            Fx::KeyOff => crate::module::EFFECT_KEY_OFF,
             // No letter, or (echo macros) one that would mean something
             // else to the player.
             Fx::None
             | Fx::Volume
             | Fx::ModEx
-            | Fx::KeyOff
             | Fx::ExtraFinePorta
             | Fx::EnvelopePosition
             | Fx::Macro
@@ -654,6 +650,7 @@ impl Event {
             Fx::ModEx => (14, self.param),
             Fx::Speed => (15, self.param.min(0x1F)),
             Fx::Tempo => (15, self.param.max(0x20)),
+            Fx::KeyOff => (crate::module::EFFECT_KEY_OFF, 0),
             _ => (0, 0),
         };
         let (vol_cmd, vol) = self.volume_column();

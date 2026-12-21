@@ -2260,6 +2260,21 @@ mod tests {
     }
 
     #[test]
+    fn a_key_off_effect_releases_the_note_beside_it_at_once() {
+        use crate::module::EFFECT_KEY_OFF;
+        for format in [Format::Mod, Format::S3m, Format::It] {
+            // Whatever its parameter, on the first tick, after the note.
+            let cells = vec![Cell { effect: EFFECT_KEY_OFF, param: 3, ..note(61) }, Cell::default()];
+            let mut module = module(format, cells);
+            module.samples[0].sustain = Loop { kind: LoopKind::Forward, start: 0, end: 64 };
+            let mut player = Player::new(Song::new(module), 48_000);
+            run(&mut player, 1);
+            let voice = &player.voices[0];
+            assert!(voice.active && voice.key_off && !voice.in_sustain, "{format:?}");
+        }
+    }
+
+    #[test]
     fn impulse_tracker_vibrato_moves_before_it_sounds() {
         // H4F: a sixteen-tick cycle, fifteen sixteenths of a semitone
         // deep, already under way on the row's first tick.

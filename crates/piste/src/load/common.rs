@@ -6,8 +6,8 @@
 
 use crate::load::reader::{Pcm, Reader};
 use crate::module::{
-    Cell, EFFECT_NOTE_SLIDE_DOWN, EFFECT_NOTE_SLIDE_DOWN_RETRIGGER, EFFECT_NOTE_SLIDE_UP, EFFECT_NOTE_SLIDE_UP_RETRIGGER,
-    Format, NOTE_CUT, NOTE_NONE, NOTE_OFF, ORDER_END, ORDER_SKIP, Pattern, VolCmd,
+    Cell, EFFECT_KEY_OFF, EFFECT_NOTE_SLIDE_DOWN, EFFECT_NOTE_SLIDE_DOWN_RETRIGGER, EFFECT_NOTE_SLIDE_UP, EFFECT_NOTE_SLIDE_UP_RETRIGGER,
+    Format, NOTE_CUT, ORDER_END, ORDER_SKIP, Pattern, VolCmd,
 };
 
 /// The most silence, in frames, added in all to samples whose data the
@@ -157,12 +157,6 @@ impl Event {
         if scream && self.cmd == Cmd::ModEx && self.param == 0xC0 {
             self.note = NOTE_CUT;
         }
-        if self.cmd == Cmd::KeyOff && rules.family == Format::It {
-            if self.note == NOTE_NONE && self.param == 0 {
-                self.note = NOTE_OFF;
-            }
-            self.cmd = Cmd::None;
-        }
         let (effect, param) = match rules.family {
             Format::Mod | Format::Xm => classic(self.cmd, self.param, rules),
             Format::S3m | Format::It => scream_tracker(self.cmd, self.param, rules),
@@ -218,6 +212,7 @@ fn classic(cmd: Cmd, param: u8, rules: &Rules) -> (u8, u8) {
         Cmd::GlobalVolume if extended => (16, if rules.global7 { param / 2 } else { param }),
         Cmd::GlobalVolSlide if extended => (17, param),
         Cmd::KeyOff if extended => (20, param),
+        Cmd::KeyOff => (EFFECT_KEY_OFF, 0),
         Cmd::EnvelopePosition if extended => (21, param),
         Cmd::PanSlide if extended => (25, param),
         Cmd::Tremor if extended => (29, param),
@@ -236,7 +231,9 @@ fn scream_tracker(cmd: Cmd, param: u8, rules: &Rules) -> (u8, u8) {
     let low = param & 15;
     let letter = |letter: u8| letter - b'@';
     match cmd {
-        Cmd::None | Cmd::Volume | Cmd::Volume8 | Cmd::ReverseOffset | Cmd::KeyOff | Cmd::EnvelopePosition => (0, 0),
+        Cmd::None | Cmd::Volume | Cmd::Volume8 | Cmd::ReverseOffset | Cmd::EnvelopePosition => (0, 0),
+        // On the first tick, whatever its parameter.
+        Cmd::KeyOff => (EFFECT_KEY_OFF, 0),
         Cmd::Finetune => (0, 0),
         Cmd::NoteSlideUp => (EFFECT_NOTE_SLIDE_UP, param),
         Cmd::NoteSlideDown => (EFFECT_NOTE_SLIDE_DOWN, param),
@@ -689,7 +686,9 @@ mod tests {
         let moved = event(Cmd::Volume, 80).cell(&s3m);
         assert_eq!((moved.vol_cmd, moved.vol, moved.effect), (VolCmd::Volume, 64, 0));
         assert_eq!(cell(event(Cmd::Volume, 40), &protracker), (12, 40));
-        assert_eq!(event(Cmd::KeyOff, 0).cell(&it).note, NOTE_OFF);
+        // Key-off is an effect of its own outside FastTracker's family.
+        assert_eq!(cell(event(Cmd::KeyOff, 3), &it), (EFFECT_KEY_OFF, 0));
+        assert_eq!(cell(event(Cmd::KeyOff, 3), &xm), (20, 3));
         // A volume column busy with a slide swaps places with a volume effect.
         let swapped = Event { vol_cmd: VolCmd::PortaUp, vol: 4, ..event(Cmd::Volume8, 0x80) }.cell(&it);
         assert_eq!((swapped.vol_cmd, swapped.vol, swapped.effect, swapped.param), (VolCmd::Volume, 32, 6, 0x10));

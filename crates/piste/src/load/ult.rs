@@ -297,7 +297,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::module::{NOTE_OFF, ORDER_SKIP};
+    use crate::module::ORDER_SKIP;
 
     /// One channel, one pattern, one looped 8-bit sample, version 1.6.
     fn demo() -> Vec<u8> {
@@ -355,8 +355,9 @@ mod tests {
         let cell = cells[0];
         assert_eq!((cell.note, cell.instrument, cell.vol_cmd, cell.vol), (61, 1, VolCmd::Volume, 32));
         assert_eq!((cell.effect, cell.param), (6, 0x10));
-        // "Release the loop" is a note off.
-        assert_eq!((cells[1].note, cells[2].note), (NOTE_OFF, NOTE_OFF));
+        // "Release the loop" is a key-off on the first tick.
+        let key_off = (crate::module::NOTE_NONE, crate::module::EFFECT_KEY_OFF);
+        assert_eq!([(cells[1].note, cells[1].effect), (cells[2].note, cells[2].effect)], [key_off, key_off]);
         // A break to row 40 and a speed: the break is the weightier, and
         // the speed finds no other channel to go to.
         assert_eq!((cells[3].effect, cells[3].param), (3, 40));

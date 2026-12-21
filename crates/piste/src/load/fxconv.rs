@@ -503,6 +503,12 @@ impl Cmd {
             },
             Format::Mod | Format::Xm => self.fx.number().map(|number| (number, param)),
         };
+        // Key-off is only FastTracker's letter; elsewhere it is an effect
+        // of its own, on the first tick whatever its parameter.
+        let stored = match (format, self.fx) {
+            (Format::Mod | Format::S3m | Format::It, Fx::KeyOff) => Some((crate::module::EFFECT_KEY_OFF, 0)),
+            _ => stored,
+        };
         let (effect, param) = match stored {
             Some(pair) => pair,
             None => {

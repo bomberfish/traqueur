@@ -144,6 +144,9 @@ pub(super) fn decode(format: Format, effect: u8, parameter: u8) -> Fx {
         if (EFFECT_NOTE_SLIDE_UP..=EFFECT_NOTE_SLIDE_DOWN_RETRIGGER).contains(&effect) {
             return Fx::NoteSlide { parameter, up, retrigger };
         }
+        if effect == crate::module::EFFECT_KEY_OFF {
+            return Fx::KeyOff(0);
+        }
     }
     match format {
         Format::Mod | Format::Xm => {
