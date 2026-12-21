@@ -1019,7 +1019,20 @@ impl Player {
             && module.pitch == Pitch::Family
             && module.type_name == "mod"
             && (module.channels == 4 || self.quirks.has(Quirk::TempoOnSecondTick));
-        if !amiga || self.tempo_fraction != 0 {
+        if self.tempo_fraction != 0 {
+            return None;
+        }
+        // Scream Tracker's own files on a Sound Blaster: a tick is a whole
+        // number of samples at the rate it counts on, 125 / 50 of it over
+        // the tempo, cut short.
+        if let (Format::S3m, Some(mix_rate)) = (module.format, module.mix_rate) {
+            if !self.quirks.has(Quirk::St3PeriodLimits) {
+                return None;
+            }
+            let samples = (mix_rate * 125 / (self.tempo.max(1) * 50)).max(1);
+            return Some(self.rate as f64 * samples as f64 / mix_rate as f64 / self.tempo_factor);
+        }
+        if !amiga {
             return None;
         }
         const CIA_CLOCK: f64 = 28_375_160.0 / 40.0;
@@ -2255,7 +2268,11 @@ impl Player {
                 // bits at its own mixing rate: the pitch that comes out.
                 let hertz = crate::tables::PERIOD_CLOCK as u64 / period as u64;
                 let speed = (hertz << 16) / mix_rate as u64;
-                ((speed * mix_rate as u64) << (FRAC_BITS - 16)) / self.rate as u64
+                // The Sound Blaster then plays them at its own rate, a
+                // million over 256 less its time constant, which in stereo
+                // falls short of the 22000 Hz Scream Tracker counts on.
+                let constant: u64 = if mix_rate == 22000 { 210 } else { 233 };
+                ((speed * 1_000_000) << (FRAC_BITS - 16)) / ((256 - constant) * self.rate as u64)
             } else if module.format == Format::Xm
                 && matches!(module.type_name.as_str(), "xm" | "mo3")
                 && !self.quirks.has(Quirk::ModPlugPeriods)
@@ -4075,12 +4092,13 @@ mod tests {
         render(&mut player, 960);
         assert_eq!(player.voices[0].cursor.increment, 11418 << (FRAC_BITS - 16));
         // Scream Tracker's from its clock over a whole period, 14317056 /
-        // 1712 = 8362 Hz, stepped at its own 22000 Hz: 24909 steps there.
+        // 1712 = 8362 Hz, stepped at its own 22000 Hz: 24909 steps there,
+        // which the Sound Blaster plays at a million over 46, 21739 Hz.
         let mut scream = module(Format::S3m, vec![note(61)]);
         scream.mix_rate = Some(22_000);
         let mut player = Player::new(Song::new(scream), 48_000);
         render(&mut player, 960);
-        assert_eq!(player.voices[0].cursor.increment, ((24909u64 * 22_000) << (FRAC_BITS - 16)) / 48_000);
+        assert_eq!(player.voices[0].cursor.increment, ((24909u64 * 1_000_000) << (FRAC_BITS - 16)) / (46 * 48_000));
     }
 
     #[test]
