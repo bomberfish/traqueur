@@ -105,7 +105,19 @@ impl Traqueur {
         let mut interpolation = chips();
         for mode in Interpolation::ALL {
             interpolation = interpolation.child(
-                self.chip(mode.label(), config.audio.interpolation == mode, t).on_mouse_down(
+                self.chip(mode.label(), config.audio.interpolation == mode, t)
+                    .id(mode.label())
+                    .tooltip(tip(
+                        "interpolation",
+                        None,
+                        Some(match mode {
+                            Interpolation::Nearest => "none: each sample value held until the next, as old trackers on the PC did; crunchy, with aliasing",
+                            Interpolation::Linear => "linear: a straight line between sample values; smoother, a little dull at the top",
+                            Interpolation::Cubic => "cubic: a curve through four sample values; smooth and cheap",
+                            Interpolation::Sinc => "sinc: an 8-tap windowed sinc filter; the cleanest, with the least aliasing (the default)",
+                        }),
+                    ))
+                    .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         this.cfg.config.audio.interpolation = mode;
