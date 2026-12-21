@@ -678,7 +678,8 @@ struct Origin {
     /// volume (0..=256).
     preamp: Option<u32>,
     global_volume: Option<u32>,
-    /// The FastTracker behaviours OpenMPT was told to follow, a bit each.
+    /// The FastTracker behaviours OpenMPT was told to follow, a bit each:
+    /// none unless its settings say, once there are settings at all.
     behaviours: Option<Vec<u8>>,
     /// What the instruments and samples have shown so far.
     instrument_kind: Option<u8>,
@@ -928,6 +929,7 @@ impl Origin {
         let mut openmpt_made = openmpt_made;
         if let Some(start) = rest.windows(4).position(|window| window == b"STPM") {
             openmpt_made = true;
+            self.behaviours = Some(Vec::new());
             let mut r = Reader::new(&rest[start + 4..]);
             while let (Ok(code), Ok(size)) = (r.u32le(), r.u16le()) {
                 if code & 0x8080_8080 != 0 || code & 0x6060_6060 == 0 {
@@ -940,10 +942,10 @@ impl Origin {
                 match &code.to_be_bytes() {
                     b"PMM." => {
                         self.levels = match value {
-                            0..=2 => Levels::ModPlug,
+                            3 => Levels::Balance,
                             4 => Levels::Plain,
                             5 => Levels::FastTracker,
-                            _ => Levels::Balance,
+                            _ => Levels::ModPlug,
                         }
                     }
                     b"SPA." => self.preamp = Some(value),
@@ -1855,6 +1857,12 @@ mod tests {
         let module = load(&signed(b"plain title         ", b"OpenMPT 1.31.06.00  ", 0, 0, &tail)).unwrap();
         assert!(module.quirks.has(Quirk::FinetuneEighths));
         assert!(!module.quirks.has(Quirk::ArpeggioCountsDown) && !module.quirks.has(Quirk::PanEnvelopeSticks));
+        // Settings without the list: none of FastTracker's ways.
+        let mut tail = b"STPM".to_vec();
+        tail.extend(b"VWSL\x04\x00");
+        tail.extend(0x0120_0079u32.to_le_bytes());
+        let module = load(&signed(b"plain title         ", b"OpenMPT 1.20.00.79  ", 0, 0, &tail)).unwrap();
+        assert!(!module.quirks.has(Quirk::ArpeggioCountsDown) && !module.quirks.has(Quirk::DelayedNoteRetriggers));
         // FastTracker's own files keep every quirk.
         let module = load(&signed(b"plain title         ", b"FastTracker v2.00   ", 0, 5, &[])).unwrap();
         assert_eq!(module.quirks, Quirks::of(Format::Xm));
