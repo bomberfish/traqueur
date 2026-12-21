@@ -55,9 +55,9 @@ pub enum VolCmd {
 ///
 /// `effect` is the format's own effect number: for MOD and XM, 0..=35 for
 /// the letters `0-9A-Z` (effect 0 with parameter 0 is "nothing"); for S3M
-/// and IT, 1..=26 for `A-Z` and 0 for "nothing". MOD has two more, which
-/// only converted formats use: [`EFFECT_SYNTH_PORTA`] and
-/// [`EFFECT_RETUNE`].
+/// and IT, 1..=26 for `A-Z` and 0 for "nothing". MOD has a few more, which
+/// only converted formats use: [`EFFECT_SYNTH_PORTA`], [`EFFECT_RETUNE`],
+/// [`EFFECT_TEMPO`] and [`EFFECT_PARAMETER_LOW`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Cell {
     pub note: u8,
@@ -77,6 +77,15 @@ pub const EFFECT_SYNTH_PORTA: u8 = 36;
 /// MOD-family effect beyond the letters: the note beside it does not
 /// start, but moves the sounding note to its pitch at once.
 pub const EFFECT_RETUNE: u8 = 37;
+
+/// MOD-family effect beyond the letters: sets the tempo to its parameter,
+/// whatever that is (`Fxx` takes parameters below 32 for speeds). With
+/// [`EFFECT_PARAMETER_LOW`] in the same channel on the row below, the
+/// two make one number: this parameter times 256, plus that one.
+pub const EFFECT_TEMPO: u8 = 38;
+/// MOD-family effect beyond the letters: the low byte of the parameter
+/// of the effect above it. It does nothing by itself.
+pub const EFFECT_PARAMETER_LOW: u8 = 39;
 
 impl Cell {
     pub fn is_empty(&self) -> bool {
@@ -298,6 +307,21 @@ pub enum PanLaw {
     EqualPower,
 }
 
+/// What a vibrato does on the first tick of a row, where a song's format
+/// departs from its family's way. (ProTracker, Scream Tracker 3 and
+/// FastTracker, as played here, let the pitch rest on that tick; Impulse
+/// Tracker's vibrato has rules of its own.)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FirstTick {
+    /// As the family does.
+    #[default]
+    Family,
+    /// It sounds, from where it stood, but does not move on.
+    Hold,
+    /// It sounds and moves on, as on any other tick.
+    Run,
+}
+
 /// Impulse Tracker's MIDI macros: what `Zxx` sends. A macro is a string
 /// of hex digits and letters that stand for values of the moment (`z` is
 /// the effect's parameter). The player understands the messages addressed
@@ -374,8 +398,27 @@ pub struct Module {
     pub old_effects: bool,
     /// IT "compatible Gxx".
     pub compatible_gxx: bool,
-    /// S3M: volume slides also run on the first tick of a row.
+    /// Volume slides also run on the first tick of a row (Scream Tracker
+    /// 3.0, OctaMED).
     pub fast_volume_slides: bool,
+    /// Portamentos up, down and to a note also run on the first tick of
+    /// a row (OctaMED unless it is told to slide as Soundtracker does,
+    /// Oktalyzer, Digital Tracker, Composer 669).
+    pub fast_portamentos: bool,
+    /// What a vibrato does on the first tick of a row.
+    pub first_tick_vibrato: FirstTick,
+    /// Envelopes stand still on the first tick of a row (OctaMED, whose
+    /// hold and decay count that way).
+    pub envelopes_skip_first_tick: bool,
+    /// In a song with instruments, an instrument number with no note
+    /// beside it starts the sounding note's envelopes and fade over, and
+    /// brings back the default volume of the sample that is sounding
+    /// rather than that of the instrument named (OctaMED).
+    pub lone_instrument_restarts_envelopes: bool,
+    /// The lowest and highest period a channel may reach, in the player's
+    /// units (four to an Amiga period), for formats with limits of their
+    /// own. Applied whatever `amiga_limits` says.
+    pub period_limits: Option<(u32, u32)>,
     /// Scream Tracker 2: the speed effect's parameter is the tracker's
     /// tempo byte. Its high nibble is the ticks per row, and the whole of
     /// it sets the length of a tick, which seldom makes a whole tempo.
@@ -432,6 +475,11 @@ impl Module {
             old_effects: false,
             compatible_gxx: false,
             fast_volume_slides: false,
+            fast_portamentos: false,
+            first_tick_vibrato: FirstTick::Family,
+            envelopes_skip_first_tick: false,
+            lone_instrument_restarts_envelopes: false,
+            period_limits: None,
             st2_tempo: false,
             amiga_limits: false,
             amiga: false,

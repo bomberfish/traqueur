@@ -24,11 +24,11 @@
 //!   file that goes there has all its notes written an octave lower, and
 //!   its key maps make up for it.
 //! - "Hold" and "decay" become a volume envelope. MED does not count the
-//!   first tick of a row against them, so the envelope is stretched for the
-//!   song's initial speed.
-//! - Tempos are whole numbers, and in an effect they lie between 32 and
-//!   255; speeds stop at 31.
-//! - "Set pitch" becomes a portamento at full speed. Commands for MIDI and
+//!   first tick of a row against them; the module says so, and the player's
+//!   envelopes rest on that tick.
+//! - Tempos in an effect are whole numbers (those `Fxx` cannot say are
+//!   written with [`EFFECT_TEMPO`]); speeds stop at 31.
+//! - "Set pitch" is written with [`EFFECT_RETUNE`]. Commands for MIDI and
 //!   the synthesiser, relative sample offsets and backwards play have no
 //!   counterpart and are dropped.
 //! - Only the first song of a multi-song file gets an order list; the
@@ -38,7 +38,8 @@ use std::collections::BTreeMap;
 
 use crate::load::reader::{LoadError, Pcm, Reader, Result};
 use crate::module::{
-    Cell, ChannelSetting, Envelope, EnvelopePoint, Format, Instrument, Loop, LoopKind, Module, NOTE_CUT, NOTE_MAX,
+    Cell, ChannelSetting, EFFECT_PARAMETER_LOW, EFFECT_RETUNE, EFFECT_TEMPO, Envelope, EnvelopePoint, FirstTick, Format, Instrument, Loop,
+    LoopKind, Module, NOTE_CUT, NOTE_MAX,
     NOTE_MIN, ORDER_END, ORDER_SKIP, Pattern, Sample, VolCmd,
 };
 
@@ -1685,22 +1686,18 @@ fn read_songs(file: &mut Cursor, version: u8, channels: usize, song_count: usize
 /// The envelope that plays an instrument's hold and decay: full volume
 /// for `hold` ticks, then down to nothing.
 ///
-/// MED counts neither against the first tick of a row, which libopenmpt
-/// follows by not moving its envelopes then. The player here moves them on
-/// every tick, so each point is put where that would be reached at the
-/// song's initial speed.
-fn hold_envelope(hold: u8, decay: u8, speed: u32) -> Envelope {
-    let pause = speed.max(2) - 1;
-    // The tick on which the envelope has moved `steps` times.
-    let reached = |steps: u32| if steps == 0 { 0 } else { steps + 1 + (steps - 1) / pause };
-    let hold = hold as u32;
-    let fall = if decay != 0 { 64 / decay as u32 } else { 0 };
-    let point = |tick: u32, value: u8| EnvelopePoint { tick: tick.min(u16::MAX as u32) as u16, value };
-    Envelope {
-        enabled: true,
-        points: vec![point(0, 64), point(reached(hold) - 1, 64), point(reached(hold + fall), 0)],
-        ..Envelope::default()
+/// MED counts neither against the first tick of a row; the module says
+/// so ([`Module::envelopes_skip_first_tick`]) and the player's envelopes
+/// stand still then.
+fn hold_envelope(hold: u8, decay: u8) -> Envelope {
+    let hold = hold.max(1) as u16;
+    let fall = if decay != 0 { 64 / decay as u16 } else { 0 };
+    let point = |tick: u16, value: u8| EnvelopePoint { tick, value };
+    let mut points = vec![point(0, 64), point(hold - 1, 64), point(hold + fall, 0)];
+    if hold == 1 {
+        points.remove(0);
     }
+    Envelope { enabled: true, points, ..Envelope::default() }
 }
 
 /// `round(8363 * 2^(semitones / 12 + finetune / 96))`: the rate a sample
@@ -1736,26 +1733,19 @@ fn effect(entry: &Entry, below: Option<&Entry>, extended: bool) -> (u8, u8) {
         Fx::Extended => (14, param),
         // `F20` would be a tempo.
         Fx::Speed => (15, param.clamp(1, 31)),
-        Fx::Tempo => {
-            let tempo = match below {
-                // More than a byte holds: as fast as a byte can say.
-                Some(below) if below.fx == Fx::ExtraParam => 255,
-                _ => param,
-            };
-            // Below 32 it would be a speed.
-            (15, tempo.max(0x20))
-        }
-        // "Set pitch": the note changes without starting over, which a
-        // portamento at full speed comes closest to.
-        Fx::TonePortaDuration => (3, 0xFF),
+        Fx::Tempo => match below {
+            // More than a byte holds: the rest is in the row below.
+            Some(below) if below.fx == Fx::ExtraParam => (EFFECT_TEMPO, param),
+            // Below 32, `F` would read it as a speed.
+            _ if param < 0x20 => (EFFECT_TEMPO, param),
+            _ => (15, param),
+        },
+        // "Set pitch": the note changes without starting over.
+        Fx::TonePortaDuration => (EFFECT_RETUNE, 0),
         Fx::ExtraFinePorta if extended => (33, param),
         Fx::Midi if extended => (35, param),
-        Fx::ExtraFinePorta
-        | Fx::Midi
-        | Fx::ChannelVolume
-        | Fx::ExtraParam
-        | Fx::OffsetPercentage
-        | Fx::SynthJump => (0, 0),
+        Fx::ExtraParam => (EFFECT_PARAMETER_LOW, param),
+        Fx::ExtraFinePorta | Fx::Midi | Fx::ChannelVolume | Fx::OffsetPercentage | Fx::SynthJump => (0, 0),
     }
 }
 
@@ -1829,6 +1819,12 @@ pub fn load(data: &[u8]) -> Result<Module> {
     }
     .to_string();
     module.channels = channels;
+    // MED's own ways: its vibrato runs on every tick, its envelopes rest
+    // on a row's first, and periods stop at what the hardware (or the
+    // mixer) can play.
+    module.first_tick_vibrato = FirstTick::Run;
+    module.envelopes_skip_first_tick = true;
+    module.period_limits = Some((if hardware_mixing { 113 * 4 } else { 55 * 4 }, u32::MAX));
     module.warnings = std::mem::take(&mut songs.warnings);
     if song_count > 1 {
         module.warnings.push(format!("The file holds {song_count} songs: only the first is played"));
@@ -1847,6 +1843,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
             module.global_volume = settings.global_volume;
             module.mix_volume = settings.mix_volume.min(128) as u8;
             module.fast_volume_slides = settings.fast_slides;
+            module.fast_portamentos = settings.fast_slides;
             module.title = settings.title.take().unwrap_or_default();
             module.message = settings.message.take().unwrap_or_default().trim_end().to_string();
         }
@@ -1941,13 +1938,14 @@ pub fn load(data: &[u8]) -> Result<Module> {
             if uses_instruments {
                 instrument.global_volume = mapping.volume.min(64) * 2;
                 if mapping.hold != 0 {
-                    instrument.volume_envelope = hold_envelope(mapping.hold, mapping.decay, module.initial_speed);
+                    instrument.volume_envelope = hold_envelope(mapping.hold, mapping.decay);
                     instrument.fadeout = if mapping.decay != 0 { mapping.decay as u32 * 1024 } else { 65534 };
                 }
             }
             module.instruments.push(instrument);
         }
         module.use_instruments = !module.instruments.is_empty();
+        module.lone_instrument_restarts_envelopes = uses_instruments;
         if unmapped {
             module.warnings.push("Too many samples: some instruments will be silent".to_string());
         }
@@ -2395,11 +2393,11 @@ mod tests {
         // The break's row is in decimal in ProTracker's numbering.
         assert_eq!(cell(&module, 0, 2, 0), effect_cell(13, 0x33));
         assert_eq!(cell(&module, 0, 2, 1), effect_cell(9, 0x12));
-        assert_eq!(cell(&module, 0, 3, 0), Cell { note: 74, instrument: 1, effect: 3, param: 0xFF, ..Cell::default() });
+        assert_eq!(cell(&module, 0, 3, 0), Cell { note: 74, instrument: 1, effect: EFFECT_RETUNE, param: 0, ..Cell::default() });
         assert_eq!(cell(&module, 0, 3, 1), effect_cell(15, 160));
-        // More than a byte can say; the rest of it, in the row below, is dropped.
-        assert_eq!(cell(&module, 0, 4, 0), effect_cell(15, 255));
-        assert_eq!(cell(&module, 0, 5, 0), Cell::default());
+        // More than a byte can say: 480 is 1 * 256 + 224, the rest in the row below.
+        assert_eq!(cell(&module, 0, 4, 0), effect_cell(EFFECT_TEMPO, 1));
+        assert_eq!(cell(&module, 0, 5, 0), effect_cell(EFFECT_PARAMETER_LOW, 224));
         assert_eq!(cell(&module, 0, 6, 0), effect_cell(14, 0x63));
         assert_eq!(cell(&module, 0, 7, 0), effect_cell(14, 0xEF));
         assert_eq!(cell(&module, 0, 8, 0), effect_cell(8, 192));
@@ -2426,7 +2424,7 @@ mod tests {
         let envelope = &module.instruments[1].volume_envelope;
         assert!(envelope.enabled && envelope.sustain.is_none() && envelope.loop_.is_none());
         let points: Vec<(u16, u8)> = envelope.points.iter().map(|point| (point.tick, point.value)).collect();
-        assert_eq!(points, [(0, 64), (2, 64), (8, 0)]);
+        assert_eq!(points, [(0, 64), (1, 64), (6, 0)]);
     }
 
     #[test]
@@ -2618,35 +2616,14 @@ mod tests {
 
     #[test]
     fn hold_and_decay_envelopes() {
-        let points = |hold, decay, speed| -> Vec<(u16, u8)> {
-            hold_envelope(hold, decay, speed).points.iter().map(|point| (point.tick, point.value)).collect()
+        let points = |hold, decay| -> Vec<(u16, u8)> {
+            hold_envelope(hold, decay).points.iter().map(|point| (point.tick, point.value)).collect()
         };
-        // The tick on which libopenmpt first plays an envelope at
-        // position `steps`: it reads the position, then moves it on,
-        // except on the first tick of a row.
-        let reached = |steps: u32, speed: u32| {
-            let mut position = 0;
-            for tick in 0.. {
-                if position == steps {
-                    return tick as u16;
-                }
-                if tick % speed != 0 {
-                    position += 1;
-                }
-            }
-            unreachable!()
-        };
-        // At speed 6 the envelope rests on every sixth tick: six steps
-        // take until the eighth tick.
-        assert_eq!(points(6, 0, 6), [(0, 64), (7, 64), (8, 0)]);
-        assert_eq!(points(1, 64, 6), [(0, 64), (1, 64), (3, 0)]);
-        for (hold, decay, speed) in [(1, 0, 2), (2, 16, 6), (12, 2, 3), (40, 1, 7), (255, 1, 2), (127, 127, 31)] {
-            let fall = if decay == 0 { 0 } else { 64 / decay as u32 };
-            let expected = [(0, 64), (reached(hold as u32, speed) - 1, 64), (reached(hold as u32 + fall, speed), 0)];
-            assert_eq!(points(hold, decay, speed), expected, "{hold} {decay} {speed}");
-        }
-        // No speed stops it altogether, so speed 1 is taken as 2.
-        assert_eq!(points(4, 0, 1), points(4, 0, 2));
+        // Full for `hold` ticks, then down by `decay` a tick.
+        assert_eq!(points(6, 0), [(0, 64), (5, 64), (6, 0)]);
+        assert_eq!(points(2, 16), [(0, 64), (1, 64), (6, 0)]);
+        assert_eq!(points(1, 64), [(0, 64), (2, 0)]);
+        assert_eq!(points(255, 1), [(0, 64), (254, 64), (319, 0)]);
     }
 
     #[test]

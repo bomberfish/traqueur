@@ -8,6 +8,9 @@ use crate::player::Player;
 use crate::quirks::Quirk;
 use crate::wave::{Prepared, Turn};
 
+/// The longest pattern played; longer ones are cut. (OctaMED's reach 3200
+/// rows, and no format here goes beyond this.)
+const MAX_ROWS: usize = 4096;
 /// Tempo fractions count ten-thousandths of a beat per minute.
 pub(crate) const TEMPO_UNIT: u32 = 10_000;
 
@@ -90,7 +93,7 @@ fn sanitise(module: &mut Module) {
     module.channels = module.channels.clamp(1, 256);
     module.channel_settings.resize(module.channels, Default::default());
     for pattern in &mut module.patterns {
-        pattern.rows = pattern.rows.clamp(1, 1024);
+        pattern.rows = pattern.rows.clamp(1, MAX_ROWS);
         pattern.cells.resize(pattern.rows * module.channels, Default::default());
     }
     if module.orders.is_empty() {

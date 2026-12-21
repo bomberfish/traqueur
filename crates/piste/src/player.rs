@@ -995,6 +995,13 @@ impl Player {
         }
     }
 
+    /// The module's own ways with slides and limits are in force: always
+    /// for a format that borrows its rules and so has no quirks, and for
+    /// the others until the listener switches quirks off.
+    fn own_ways(&self, module: &Module) -> bool {
+        !self.quirks.is_empty() || module.quirks.is_empty()
+    }
+
     fn clamp_period(&self, module: &Module, period: i32) -> i32 {
         if self.linear(module) {
             return period.clamp(-32768, 32767);
@@ -1002,7 +1009,10 @@ impl Player {
         if self.hertz(module) {
             return period.clamp(-i32::MAX, -1);
         }
-        if !self.quirks.is_empty() && module.amiga_limits {
+        if let Some((lowest, highest)) = module.period_limits {
+            return period.clamp(lowest.clamp(1, 1 << 24) as i32, highest.clamp(lowest.max(1), 1 << 24) as i32);
+        }
+        if self.own_ways(module) && module.amiga_limits {
             // The Amiga's hardware range, in quarter periods.
             match module.format {
                 Format::Mod => period.clamp(113 * 4, 856 * 4),
@@ -1259,6 +1269,9 @@ impl Player {
                     state.surround = false;
                 }
             }
+            if module.lone_instrument_restarts_envelopes && module.use_instruments && !has_note {
+                self.lone_instrument(module, channel);
+            }
             // An instrument number beside a sounding note starts its
             // envelopes over (FastTracker's "ghost" instruments).
             if (!has_note || glide) && sounding && module.format == Format::Xm {
@@ -1319,6 +1332,20 @@ impl Player {
             VolCmd::VibratoSpeed => state.vibrato_speed = cell.vol,
             _ => {}
         }
+    }
+
+    /// An instrument number with no note, in a song where that starts the
+    /// sounding note's envelopes and fade over: the note keeps its sample,
+    /// whose default volume returns.
+    fn lone_instrument(&mut self, module: &Module, channel: usize) {
+        let state = &mut self.channels[channel];
+        if let Some(sample) = module.samples.get(state.sample) {
+            state.volume = sample.volume as i32;
+        }
+        let voice = &mut self.voices[channel];
+        voice.reset_envelopes();
+        voice.fading = false;
+        voice.fade = 65536;
     }
 
     /// Releases a channel's key.
@@ -1405,6 +1432,10 @@ impl Player {
             let mut envelope_pan = 0i32;
             let mut pitch_semitones = 0.0f64;
             let mut filter_scale = 1.0f32;
+            // Where envelopes stand still on a row's first tick, they are
+            // read all the same, and put back where they were.
+            let resting = (module.envelopes_skip_first_tick && self.tick == 0 && self.pass == 0)
+                .then(|| (voice.volume_envelope, voice.panning_envelope, voice.pitch_envelope));
             if let Some(instrument) = instrument {
                 let fasttracker = module.format == Format::Xm;
                 // Impulse Tracker's envelopes learn of a key-off a tick
@@ -1456,6 +1487,9 @@ impl Player {
                 if voice.fading {
                     voice.fade -= instrument.fadeout as i32;
                 }
+            }
+            if let Some((volume, panning, pitch)) = resting {
+                (voice.volume_envelope, voice.panning_envelope, voice.pitch_envelope) = (volume, panning, pitch);
             }
             voice.fade -= voice.audition_fade;
             // Impulse Tracker's fade level counts only while fading: a

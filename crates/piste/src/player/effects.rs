@@ -2,7 +2,7 @@
 //! and what they do on the first tick of a row and on the ticks after.
 
 use super::{Player, recall};
-use crate::module::{Format, NewNoteAction, VolCmd};
+use crate::module::{FirstTick, Format, NewNoteAction, VolCmd};
 use crate::quirks::Quirk;
 use crate::song::{Song, TEMPO_UNIT};
 use crate::tables::{IT_VOLUME_PORTA, hertz_linear_slide, hertz_slide, modplug_slide, retrigger_volume, waveform};
@@ -84,7 +84,12 @@ pub(super) enum Fx {
     /// The note beside it moves the sounding note to its pitch at once:
     /// see [`EFFECT_RETUNE`](crate::module::EFFECT_RETUNE).
     Retune(u8),
+    /// A tempo of any size: see [`EFFECT_TEMPO`](crate::module::EFFECT_TEMPO).
+    WideTempo(u8),
 }
+
+/// The fastest tempo an effect can ask for.
+const MAX_TEMPO: u32 = 1000;
 
 /// Scream Tracker and Impulse Tracker's `Sxy`.
 fn decode_special(parameter: u8) -> Fx {
@@ -165,6 +170,7 @@ pub(super) fn decode(format: Format, effect: u8, parameter: u8) -> Fx {
                 15 => Fx::Tempo(parameter),
                 crate::module::EFFECT_SYNTH_PORTA if !extended => Fx::SynthPorta(parameter),
                 crate::module::EFFECT_RETUNE if !extended => Fx::Retune(parameter),
+                crate::module::EFFECT_TEMPO if !extended => Fx::WideTempo(parameter),
                 16 if extended => Fx::GlobalVolume(parameter.min(64) * 2),
                 17 if extended => Fx::GlobalVolSlide(parameter),
                 20 if extended => Fx::KeyOff(parameter),
@@ -239,7 +245,7 @@ fn slide(parameter: u8, first_tick: bool, scream: bool, fast: bool) -> i32 {
         } else {
             0
         }
-    } else if first_tick {
+    } else if first_tick && !fast {
         0
     } else if up != 0 {
         up
@@ -382,7 +388,7 @@ impl Player {
         let module = &song.module;
         let format = module.format;
         let scream = matches!(format, Format::S3m | Format::It);
-        let fast = !self.quirks.is_empty() && module.fast_volume_slides && format == Format::S3m;
+        let fast = module.fast_volume_slides && self.own_ways(module);
         // Impulse Tracker's oscillators run on the first tick too; what
         // "old effects" changes about that is in their own code.
         let every_tick = format == Format::It;
@@ -418,6 +424,17 @@ impl Player {
                         self.tempo = p as u32;
                         self.tempo_fraction = 0;
                     }
+                }
+            }
+            Fx::WideTempo(p) => {
+                // The row below may hold the low byte of a larger tempo.
+                let low = module
+                    .cell(self.pattern, row + 1, channel)
+                    .filter(|below| below.effect == crate::module::EFFECT_PARAMETER_LOW);
+                let tempo = low.map_or(p as u32, |below| (p as u32) << 8 | below.param as u32);
+                if tempo != 0 {
+                    self.tempo = tempo.min(MAX_TEMPO);
+                    self.tempo_fraction = 0;
                 }
             }
             Fx::Jump(p) => {
@@ -631,9 +648,53 @@ impl Player {
         if format == Format::It {
             self.panbrello_offset(channel);
         }
+        if module.fast_portamentos {
+            self.first_tick_portamento(module, channel);
+        }
+        if module.first_tick_vibrato != FirstTick::Family && format != Format::It {
+            self.first_tick_vibrato(song, channel);
+        }
 
         let period = self.clamp_period(module, self.channels[channel].period);
         self.channels[channel].period = period;
+    }
+
+    /// The first tick of a row in a song whose portamentos run on it as
+    /// on any other: what the later ticks do, once more.
+    fn first_tick_portamento(&mut self, module: &crate::module::Module, channel: usize) {
+        let format = module.format;
+        let scream = matches!(format, Format::S3m | Format::It);
+        let rule = self.slides(module);
+        let glide = if format == Format::It { super::impulse::glide } else { tone_porta };
+        let state = &mut self.channels[channel];
+        match state.fx {
+            // (Scream Tracker's fine slides have had their turn.)
+            Fx::PortaUp(p) if !scream || p < 0xE0 => state.period = bend(state.period, p as i32 * 4, rule),
+            Fx::PortaDown(p) if !scream || p < 0xE0 => state.period = bend(state.period, -(p as i32 * 4), rule),
+            Fx::TonePorta(p) => glide(state, p, rule),
+            Fx::TonePortaVol(_) => glide(state, state.mem_tone_porta, rule),
+            _ => {}
+        }
+        if format == Format::It && state.cell.vol_cmd == VolCmd::TonePorta {
+            glide(state, state.mem_tone_porta, rule);
+        }
+    }
+
+    /// The first tick of a row in a song whose vibrato sounds on it: from
+    /// where it stood, and then moving on or not as the module says.
+    fn first_tick_vibrato(&mut self, song: &Song, channel: usize) {
+        let state = &self.channels[channel];
+        let fine = match state.fx {
+            Fx::Vibrato(_) | Fx::VibratoVol(_) => false,
+            Fx::FineVibrato(_) => true,
+            _ if state.cell.vol_cmd == VolCmd::VibratoDepth => false,
+            _ => return,
+        };
+        let position = state.vibrato_position;
+        self.vibrato(song, channel, fine);
+        if song.module.first_tick_vibrato == FirstTick::Hold {
+            self.channels[channel].vibrato_position = position;
+        }
     }
 
     /// A row delay playing the row again: the first tick's effects, but no
@@ -659,7 +720,7 @@ impl Player {
         let module = &song.module;
         let format = module.format;
         let scream = matches!(format, Format::S3m | Format::It);
-        let fast = !self.quirks.is_empty() && module.fast_volume_slides && format == Format::S3m;
+        let fast = module.fast_volume_slides && self.own_ways(module);
         let rule = self.slides(module);
         let tick = self.tick;
         let glide = if format == Format::It { super::impulse::glide } else { tone_porta };
