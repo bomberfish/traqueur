@@ -43,6 +43,11 @@ codegen-units = 4
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 
+# The system's media keys and now-playing display (MPRIS over pure-Rust
+# D-Bus on Linux, the transport controls on Windows, MediaPlayer on macOS).
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+souvlaki = { version = "0.9.3", default-features = false, features = ["use_zbus"] }
+
 # The browser build (see web/).
 [target.'cfg(target_family = "wasm")'.dependencies]
 cpal = { version = "0.18", features = ["wasm-bindgen"] }

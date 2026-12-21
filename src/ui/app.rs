@@ -284,6 +284,10 @@ pub struct Traqueur {
     playlist: Vec<Entry>,
     /// Modules opened lately, the latest first, for the welcome screen.
     recent: Vec<PathBuf>,
+    /// The system's media controls, where there are any.
+    media: Option<crate::media::Media>,
+    /// What they were last told: playing or not, at what song time, when.
+    media_told: Option<(bool, f64, Instant)>,
     current: Option<usize>,
     /// Indices played so far, for "previous" while shuffling.
     history: Vec<usize>,
@@ -367,6 +371,7 @@ pub(crate) fn format_time(seconds: f64) -> String {
 
 impl Traqueur {
     pub fn new(cfg: ConfigFile, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut media_slot = None;
         let (events, mut receiver) = futures::channel::mpsc::unbounded();
         let engine = Engine::new(events);
         let shared = engine.shared.clone();
@@ -379,6 +384,25 @@ impl Traqueur {
             }
         })
         .detach();
+
+        // Media keys and the system's now-playing controls.
+        let media_requests = match crate::media::Media::new(window) {
+            Some((media, requests)) => {
+                media_slot = Some(media);
+                Some(requests)
+            }
+            None => None,
+        };
+        if let Some(mut requests) = media_requests {
+            cx.spawn(async move |this, cx| {
+                while let Some(request) = requests.next().await {
+                    if this.update(cx, |this, cx| this.media_request(request, cx)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
 
         // In a browser, files arrive from the page: chosen or dropped.
         #[cfg(target_family = "wasm")]
@@ -415,6 +439,8 @@ impl Traqueur {
             started: now,
             playlist: Vec::new(),
             recent: crate::config::Session::load().recent.into_iter().filter(|path| path.exists()).collect(),
+            media: media_slot,
+            media_told: None,
             current: None,
             history: Vec::new(),
             playlist_scroll: UniformListScrollHandle::new(),
@@ -873,6 +899,58 @@ impl Traqueur {
     }
 
     // ---- transport ---------------------------------------------------------
+
+    /// Acts on the system's media controls.
+    fn media_request(&mut self, request: crate::media::Request, cx: &mut Context<Self>) {
+        use crate::media::Request;
+        match request {
+            Request::Toggle => self.toggle_play(cx),
+            Request::Play if !self.is_playing() => self.toggle_play(cx),
+            Request::Pause if self.is_playing() => self.toggle_play(cx),
+            Request::Play | Request::Pause => {}
+            Request::Stop => self.stop(cx),
+            Request::Next => self.step_track(true, cx),
+            Request::Previous => self.step_track(false, cx),
+            Request::SeekTo(seconds) => self.seek_to(seconds, cx),
+            Request::SeekBy(seconds) => self.seek_to(self.position() + seconds, cx),
+            Request::Raise => cx.activate(true),
+        }
+        // Answer at once rather than on the next frame.
+        self.media_told = None;
+        cx.notify();
+    }
+
+    /// Keeps the system's now-playing display in step: the song, and the
+    /// playing state and position whenever they change other than by the
+    /// clock running on.
+    fn tell_media(&mut self) {
+        let Some(media) = self.media.as_mut() else { return };
+        let song = self.track.as_ref().map(|track| crate::media::NowPlaying {
+            title: track.display_title().to_string(),
+            artist: track.tracker.clone(),
+            album: track.format_long.clone(),
+            duration: track.duration,
+        });
+        media.show(song.as_ref());
+        if song.is_none() {
+            self.media_told = None;
+            return;
+        }
+        let playing = self.shared.is_playing();
+        let seconds = self.snap.seconds;
+        let now = Instant::now();
+        let current = match self.media_told {
+            Some((was_playing, at, when)) => {
+                let expected = if was_playing { at + now.duration_since(when).as_secs_f64() } else { at };
+                was_playing == playing && (seconds - expected).abs() < 1.0
+            }
+            None => false,
+        };
+        if !current {
+            media.playback(playing, seconds);
+            self.media_told = Some((playing, seconds, now));
+        }
+    }
 
     pub(crate) fn is_playing(&self) -> bool {
         self.track.is_some() && self.shared.is_playing()
@@ -1587,6 +1665,7 @@ impl Render for Traqueur {
         }
 
         let playhead = self.sync();
+        self.tell_media();
         // The welcome screen's logo is drawn at the display's own rate.
         let animating =
             self.is_playing() || self.loading || self.track.is_none() || Instant::now() < self.wake_until;
