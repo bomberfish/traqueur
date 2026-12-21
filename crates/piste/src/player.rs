@@ -103,6 +103,9 @@ struct Channel {
     /// Where the channel's notes start (ProTracker's moved start, Scream
     /// Tracker's remembered offset), in frames.
     note_offset: u32,
+    /// ProTracker: an offset reached past the sample's end, which cuts it
+    /// to a word, silent until an instrument number comes.
+    offset_gone: bool,
     /// His Master's NoiseTracker: where the mega arpeggio is in its
     /// pattern (shared with the plain arpeggio's parameter).
     mega_position: u8,
@@ -267,6 +270,32 @@ fn swap_in(song: &Song, voice: &mut Voice, past: u64) {
             voice.active = true;
         }
         _ => voice.active = false,
+    }
+}
+
+/// How far ProTracker lets a sample offset reach: the loop's end when
+/// the loop starts past the top (the rest is never played), else the
+/// sample's end.
+fn protracker_length(sample: &Sample, frames: u32) -> u32 {
+    let loop_ = sample.loop_;
+    if loop_.kind != crate::module::LoopKind::None && loop_.start > 0 && loop_.end > loop_.start {
+        loop_.end.min(frames)
+    } else {
+        frames
+    }
+}
+
+/// ProTracker's sample offset: moves the channel's start along by
+/// `amount`, unless that reaches the end, which leaves the start and cuts
+/// the sample to a word.
+fn protracker_offset(state: &mut Channel, amount: u32, limit: u32) {
+    if state.offset_gone {
+        return;
+    }
+    if state.note_offset.saturating_add(amount) < limit {
+        state.note_offset += amount;
+    } else {
+        state.offset_gone = true;
     }
 }
 
@@ -1330,9 +1359,14 @@ impl Player {
                 // ProTracker adds the amount once as the note starts, and
                 // once more after.
                 let amount = wanted;
-                state.note_offset = state.note_offset.saturating_add(amount);
+                let limit = protracker_length(&module.samples[sample_index], frames);
+                protracker_offset(state, amount, limit);
+                if state.offset_gone {
+                    self.displace(module, channel);
+                    return;
+                }
                 wanted = state.note_offset;
-                state.note_offset = state.note_offset.saturating_add(amount);
+                protracker_offset(state, amount, limit);
             } else if remembered {
                 state.note_offset = wanted;
             }
@@ -1364,6 +1398,10 @@ impl Player {
                 }
             }
         } else if remembered && state.cell.instrument == 0 {
+            if stacked && state.offset_gone {
+                self.displace(module, channel);
+                return;
+            }
             offset = state.note_offset.min(frames.saturating_sub(1));
         } else {
             self.channels[channel].note_offset = 0;
@@ -1567,6 +1605,7 @@ impl Player {
             // An instrument number puts ProTracker's moved start back.
             if self.quirks.has(Quirk::StackedOffset) {
                 state.note_offset = 0;
+                state.offset_gone = false;
             }
             let note = if has_note { cell.note } else { state.pattern_note };
             let instrument = state.instrument;
@@ -1601,6 +1640,18 @@ impl Player {
                 voice.key_off = false;
                 voice.fading = false;
                 voice.fade = 65536;
+            }
+        }
+
+        // ProTracker moves the start along on a row with no note to start
+        // (or a glide's), as on any other.
+        if self.quirks.has(Quirk::StackedOffset) && matches!(fx, Fx::Offset(_)) && (!has_note || (glide && sounding)) {
+            let index = if cell.instrument != 0 { cell.instrument as usize - 1 } else { self.channels[channel].sample };
+            if let Some(sample) = module.samples.get(index) {
+                let limit = protracker_length(sample, song.sample_frames(index));
+                let state = &mut self.channels[channel];
+                let amount = state.high_offset + ((state.mem_offset as u32) << 8);
+                protracker_offset(state, amount, limit);
             }
         }
 
@@ -2821,6 +2872,39 @@ mod tests {
         assert_eq!((player.channels[0].tremolo_delta, player.channels[0].tremolo_position), ((33 * 4 / 16 + 2) / 4, 0));
         run(&mut player, 2);
         assert_eq!((player.channels[0].tremolo_delta, player.channels[0].tremolo_position), ((96 * 4 / 16 + 2) / 4, 16));
+    }
+
+    #[test]
+    fn protracker_offsets_move_on_without_notes_and_stop_at_the_end() {
+        // A 1024-frame sample. 901 beside a note moves the start 256 for
+        // the note and 256 more after; 901 alone, 256 more; 902 alone
+        // reaches the end, and the next bare note is silent until an
+        // instrument number comes.
+        let cells = vec![
+            Cell { effect: 9, param: 1, ..note(61) },
+            effect(9, 1),
+            Cell { note: 61, ..Cell::default() },
+            effect(9, 2),
+            Cell { note: 61, ..Cell::default() },
+            note(61),
+        ];
+        let mut module = module(Format::Mod, cells);
+        module.samples[0].data = vec![1000; 1024];
+        module.samples[0].loop_ = Loop::default();
+        let mut player = Player::new(Song::new(module), 48_000);
+        run(&mut player, 1);
+        assert_eq!(player.channels[0].note_offset, 512);
+        run(&mut player, 6);
+        assert_eq!(player.channels[0].note_offset, 768);
+        run(&mut player, 6);
+        assert!(player.voices[0].active);
+        run(&mut player, 6);
+        assert!(player.channels[0].offset_gone);
+        assert_eq!(player.channels[0].note_offset, 768);
+        run(&mut player, 6);
+        assert!(!player.voices[0].active || player.voices[0].dying);
+        run(&mut player, 6);
+        assert!(!player.channels[0].offset_gone && player.voices[0].active);
     }
 
     #[test]
