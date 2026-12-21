@@ -17,9 +17,11 @@
 use crate::load::amigakit::{Cursor, Event, Fx, PADDING, chunk, chunks, clip_loop, decode_sample, text, write_effect};
 use crate::load::reader::{LoadError, Pcm, Result};
 use crate::module::{
-    ChannelSetting, EFFECT_ECHO_SWITCH, Echo, Envelope, EnvelopePoint, Format, Instrument, Loop, LoopKind, Module, NOTE_OFF, ORDER_END, Pattern, Sample,
+    Cell, ChannelSetting, EFFECT_ECHO_SWITCH, Echo, Envelope, EnvelopePoint, Format, Instrument, Loop, LoopKind, Module, NOTE_OFF, ORDER_END, Pattern, Sample, VolCmd,
 };
 
+/// Impulse Tracker's `Oxx`.
+const IT_OFFSET: u8 = 15;
 const MAX_CHANNELS: usize = 192;
 const MAX_INSTRUMENTS: usize = 255;
 const MAX_SAMPLES: usize = 3999;
@@ -244,6 +246,16 @@ fn read_pattern(mut packed: Cursor, rows: usize, channels: usize) -> Vec<Event> 
     events
 }
 
+/// A cell for the player. An offset beside a portamento to a note does
+/// nothing, and is not remembered either.
+fn cell(event: Event) -> Cell {
+    let mut cell = event.to_it(false);
+    if cell.vol_cmd == VolCmd::TonePorta && cell.effect == IT_OFFSET {
+        (cell.effect, cell.param) = (0, 0);
+    }
+    cell
+}
+
 /// 32-bit samples, which libopenmpt scales to their peak on the way to 16
 /// bits.
 fn decode_32bit(bytes: &[u8], frames: usize) -> Vec<i16> {
@@ -390,7 +402,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
             }
             cell_budget -= rows * channels;
             let events = read_pattern(body, rows, channels);
-            patterns.push(Pattern { rows, cells: events.into_iter().map(|event| event.to_it(false)).collect() });
+            patterns.push(Pattern { rows, cells: events.into_iter().map(cell).collect() });
         }
     }
     while patterns.last().is_some_and(|pattern| pattern.rows == 0) {
@@ -478,6 +490,8 @@ pub fn load(data: &[u8]) -> Result<Module> {
     module.arpeggio = crate::module::Arpeggio::HeldFromSecond;
     // Vibrato by libopenmpt's own oscillators, silent on a row's first tick.
     module.vibrato = crate::module::Vibrato::Plain { shift: 7, rests: true };
+    // On DigiBooster's own wave, which tremolo reads too.
+    module.oscillator = crate::module::Oscillator::DigiBooster;
     module.format_name = "DigiBooster Pro".to_string();
     module.tracker = format!("DigiBooster Pro {version_high:x}.{version_low:x}");
     module.title = title;
@@ -489,6 +503,8 @@ pub fn load(data: &[u8]) -> Result<Module> {
     module.use_instruments = !instruments.is_empty();
     module.instruments = instruments;
     module.old_effects = true;
+    module.first_tick_glide = true;
+    module.slides_at_speed_one = true;
     module.compatible_gxx = true;
     module.echo = echo;
     module.warnings = warnings;
@@ -498,7 +514,6 @@ pub fn load(data: &[u8]) -> Result<Module> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::module::VolCmd;
 
     fn chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
         let mut out = id.to_vec();
@@ -565,11 +580,13 @@ mod tests {
         assert_eq!((module.format, module.type_name.as_str()), (Format::It, "dbm"));
         assert_eq!(module.arpeggio, crate::module::Arpeggio::HeldFromSecond);
         assert_eq!(module.vibrato, crate::module::Vibrato::Plain { shift: 7, rests: true });
+        assert_eq!(module.oscillator, crate::module::Oscillator::DigiBooster);
         assert_eq!(module.tracker, "DigiBooster Pro 2.21");
         assert_eq!(module.title, "tiny song");
         assert_eq!(module.channels, 3);
         assert_eq!(module.orders, [0, 0]);
         assert!(module.use_instruments && module.old_effects && module.compatible_gxx);
+        assert!(module.first_tick_glide && module.slides_at_speed_one);
 
         // The second instrument disagrees about the loop: it gets a copy.
         assert_eq!(module.samples.len(), 2);
@@ -621,6 +638,17 @@ mod tests {
         dspe.extend([1, 1, 1, 0, 90, 0, 100, 0, 110, 0, 120]);
         file.extend(chunk(b"DSPE", &dspe));
         assert_eq!(load(&file).unwrap().echo, None);
+    }
+
+    #[test]
+    fn an_offset_beside_a_glide_is_dropped() {
+        let mut event = Event::default();
+        let lost = event.fill_two(Fx::TonePorta, 0x01, Fx::Offset, 0x30, true);
+        assert_eq!(lost.0, Fx::None);
+        let plain = event.to_it(false);
+        assert_eq!((plain.vol_cmd, plain.effect), (VolCmd::TonePorta, IT_OFFSET));
+        let kept = cell(event);
+        assert_eq!((kept.vol_cmd, kept.effect, kept.param), (VolCmd::TonePorta, 0, 0));
     }
 
     #[test]

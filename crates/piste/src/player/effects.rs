@@ -450,7 +450,8 @@ impl Player {
         let module = &song.module;
         let format = module.format;
         let scream = matches!(format, Format::S3m | Format::It);
-        let fast = module.fast_volume_slides && self.own_ways(module);
+        let speed_one = module.slides_at_speed_one && self.speed == 1;
+        let fast = (module.fast_volume_slides && self.own_ways(module)) || speed_one;
         // Impulse Tracker's oscillators run on the first tick too; what
         // "old effects" changes about that is in their own code.
         let every_tick = format == Format::It;
@@ -773,8 +774,10 @@ impl Player {
         if module.glide_carry != GlideCarry::None {
             self.carry_glide(module, channel);
         }
-        if module.fast_portamentos {
+        if module.fast_portamentos || speed_one {
             self.first_tick_portamento(module, channel);
+        } else if module.first_tick_glide {
+            self.first_tick_glide(module, channel);
         }
         if module.first_tick_vibrato != FirstTick::Family && format != Format::It {
             self.first_tick_vibrato(song, channel);
@@ -802,6 +805,20 @@ impl Player {
         }
         if format == Format::It && state.cell.vol_cmd == VolCmd::TonePorta {
             glide(state, state.mem_tone_porta, rule);
+        }
+    }
+
+    /// The first tick of a row in a song whose portamentos to a note run
+    /// on it: the step a later tick would take.
+    fn first_tick_glide(&mut self, module: &crate::module::Module, channel: usize) {
+        let rule = self.slides(module);
+        let glide = if module.format == Format::It { super::impulse::glide } else { tone_porta };
+        let state = &mut self.channels[channel];
+        match state.fx {
+            Fx::TonePorta(p) => glide(state, p, rule),
+            Fx::TonePortaVol(_) => glide(state, state.mem_tone_porta, rule),
+            _ if module.format == Format::It && state.cell.vol_cmd == VolCmd::TonePorta => glide(state, state.mem_tone_porta, rule),
+            _ => {}
         }
     }
 

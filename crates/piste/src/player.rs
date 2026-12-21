@@ -2784,6 +2784,72 @@ mod tests {
     }
 
     #[test]
+    fn digibooster_oscillators_read_their_own_wave() {
+        use crate::module::{Oscillator, Vibrato};
+        // H8F, then a new note under H8F: the vibrato reads DigiBooster's
+        // wave and carries on through the note.
+        let cells = vec![Cell { effect: 8, param: 0x8F, ..note(61) }, Cell { effect: 8, param: 0x8F, ..note(61) }];
+        let mut vibrato = module(Format::It, cells);
+        vibrato.vibrato = Vibrato::Plain { shift: 7, rests: true };
+        vibrato.oscillator = Oscillator::DigiBooster;
+        vibrato.old_effects = true;
+        let mut player = Player::new(Song::new(vibrato), 48_000);
+        run(&mut player, 2);
+        let wave = crate::tables::digibooster_waveform;
+        assert_eq!((player.channels[0].vibrato_delta, player.channels[0].vibrato_position), (wave(0) * 60 / 128, 8));
+        run(&mut player, 6);
+        assert_eq!((player.channels[0].vibrato_delta, player.channels[0].vibrato_position), (wave(40) * 60 / 128, 48));
+        assert_eq!((wave(0), wave(18), wave(50), wave(64)), (33, 127, -128, 33));
+
+        // Tremolo (R84) reads it too, a 64th of the depth in Impulse
+        // Tracker's units, and moves by the speed after the first tick.
+        let cells = vec![Cell { effect: 18, param: 0x84, ..note(61) }];
+        let mut tremolo = module(Format::It, cells);
+        tremolo.oscillator = Oscillator::DigiBooster;
+        tremolo.old_effects = true;
+        let mut player = Player::new(Song::new(tremolo), 48_000);
+        run(&mut player, 1);
+        assert_eq!((player.channels[0].tremolo_delta, player.channels[0].tremolo_position), ((33 * 4 / 16 + 2) / 4, 0));
+        run(&mut player, 2);
+        assert_eq!((player.channels[0].tremolo_delta, player.channels[0].tremolo_position), ((96 * 4 / 16 + 2) / 4, 16));
+    }
+
+    #[test]
+    fn digibooster_glides_on_the_first_tick_and_slides_at_speed_one() {
+        // G20 to C-6: one step on the row's first tick with the setting.
+        let glide = |first_tick_glide: bool| {
+            let cells = vec![note(61), Cell { effect: 7, param: 0x20, ..note(73) }];
+            let mut module = module(Format::It, cells);
+            module.first_tick_glide = first_tick_glide;
+            let mut player = Player::new(Song::new(module), 48_000);
+            run(&mut player, 6);
+            let before = player.channels[0].period;
+            run(&mut player, 1);
+            before - player.channels[0].period
+        };
+        assert_eq!(glide(false), 0);
+        assert!(glide(true) > 0);
+
+        // A01, then F10 and D02: at speed 1, a slide up and a volume slide
+        // down on the only tick.
+        let slides = |slides_at_speed_one: bool| {
+            let cells = vec![Cell { effect: 1, param: 1, ..note(61) }, effect(6, 0x10), effect(4, 0x02)];
+            let mut module = module(Format::It, cells);
+            module.slides_at_speed_one = slides_at_speed_one;
+            let mut player = Player::new(Song::new(module), 48_000);
+            run(&mut player, 1);
+            let (period, volume) = (player.channels[0].period, player.channels[0].volume);
+            run(&mut player, 1);
+            let period = period - player.channels[0].period;
+            run(&mut player, 1);
+            (period, volume - player.channels[0].volume)
+        };
+        assert_eq!(slides(false), (0, 0));
+        let (period, volume) = slides(true);
+        assert!(period > 0 && volume == 2);
+    }
+
+    #[test]
     fn own_pitch_rules_under_impulse_tracker_effects_take_the_finetune() {
         use crate::module::Pitch;
         let period = |finetune: i8| {

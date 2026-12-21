@@ -434,6 +434,22 @@ pub enum Vibrato {
     Alternating { hertz: u16 },
 }
 
+/// The wave vibrato and tremolo read, for formats under Impulse
+/// Tracker's effects whose tracker has a wave of its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Oscillator {
+    /// Whatever the family and the waveform effects choose.
+    #[default]
+    Family,
+    /// DigiBooster's: one lopsided sine of 32 steps, two positions to a
+    /// step, whatever waveform is asked for. Tremolo reads it and moves
+    /// on as ModPlug's oscillators do (by the speed, not on a row's first
+    /// tick), at a 64th of the depth in Impulse Tracker's volume units.
+    /// A new note starts the tremolo over but leaves the vibrato where it
+    /// was.
+    DigiBooster,
+}
+
 /// How a pan position divides a voice between left and right.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PanLaw {
@@ -567,6 +583,12 @@ pub struct Module {
     /// a row (OctaMED unless it is told to slide as Soundtracker does,
     /// Oktalyzer, Digital Tracker, Composer 669).
     pub fast_portamentos: bool,
+    /// Portamento to a note also runs on the first tick of a row
+    /// (DigiBooster Pro).
+    pub first_tick_glide: bool,
+    /// At a speed of 1, portamentos and volume slides run on the row's
+    /// one tick (DigiBooster Pro).
+    pub slides_at_speed_one: bool,
     /// What a vibrato does on the first tick of a row.
     pub first_tick_vibrato: FirstTick,
     /// Envelopes stand still on the first tick of a row (OctaMED, whose
@@ -591,6 +613,8 @@ pub struct Module {
     pub arpeggio: Arpeggio,
     /// How a vibrato moves, for formats under Impulse Tracker's effects.
     pub vibrato: Vibrato,
+    /// The wave vibrato and tremolo read.
+    pub oscillator: Oscillator,
     /// Under Impulse Tracker's effects, pitch slides and vibrato move the
     /// frequency by a fixed number of hertz to a unit of slide (a quarter
     /// of a portamento's parameter step), numerator over denominator,
@@ -671,6 +695,8 @@ impl Module {
             compatible_gxx: false,
             fast_volume_slides: false,
             fast_portamentos: false,
+            first_tick_glide: false,
+            slides_at_speed_one: false,
             first_tick_vibrato: FirstTick::Family,
             envelopes_skip_first_tick: false,
             lone_instrument_restarts_envelopes: false,
@@ -679,6 +705,7 @@ impl Module {
             glide_carry: GlideCarry::None,
             arpeggio: Arpeggio::Family,
             vibrato: Vibrato::Family,
+            oscillator: Oscillator::Family,
             slide_hertz: None,
             one_loop_at_a_time: false,
             period_limits: None,
