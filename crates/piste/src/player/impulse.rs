@@ -18,7 +18,7 @@ use crate::module::{
 };
 use crate::quirks::Quirk;
 use crate::song::Song;
-use crate::tables::{digibooster_waveform, impulse_waveform, modplug_waveform};
+use crate::tables::{digibooster_waveform, impulse_random, impulse_waveform, modplug_waveform};
 
 fn is_note(note: u8) -> bool {
     (1..=NOTE_MAX).contains(&note)
@@ -623,8 +623,19 @@ impl Player {
                 if !definition.pitch_envelope.carry {
                     voice.pitch_envelope = EnvelopeCursor::default();
                 }
-                // Random variation of volume and panning.
-                if definition.volume_swing != 0 || definition.pan_swing != 0 {
+                // Random variation of volume and panning. Impulse Tracker
+                // draws both numbers for every note, varied or not, and
+                // rounds down.
+                if !self.quirks.has(Quirk::ModPlugOscillators) {
+                    let volume = impulse_random(&mut self.impulse_seed) as i8 as i32;
+                    let pan = impulse_random(&mut self.impulse_seed) as i8 as i32;
+                    if definition.volume_swing != 0 {
+                        voice.volume_swing = (((volume * definition.volume_swing as i32) >> 6) + 1) * 64 / 199;
+                    }
+                    if definition.pan_swing != 0 {
+                        voice.pan_offset = ((pan * definition.pan_swing as i32) >> 7) * 4;
+                    }
+                } else if definition.volume_swing != 0 || definition.pan_swing != 0 {
                     let mut next = || {
                         self.random ^= self.random << 13;
                         self.random ^= self.random >> 17;
@@ -975,10 +986,18 @@ impl Player {
             }
             return;
         }
-        if !first_tick || !module.old_effects {
+        let wave = if first_tick && module.old_effects {
+            // "Old effects" holds the vibrato on the first tick at the
+            // last value read, which a note starts again from nothing.
+            if is_note(state.cell.note) {
+                state.vibrato_last = 0;
+            }
+            state.vibrato_last
+        } else {
             state.vibrato_position = state.vibrato_position.wrapping_add(state.vibrato_speed.wrapping_mul(4));
-        }
-        let wave = impulse_waveform(state.vibrato_wave, state.vibrato_position, &mut self.random);
+            impulse_waveform(state.vibrato_wave, state.vibrato_position, &mut self.impulse_seed)
+        };
+        state.vibrato_last = wave;
         let depth = state.vibrato_depth as i32;
         // How far the pitch rises, in the units slides use, rounded to
         // the nearest (half up) as Impulse Tracker does: "old effects"
@@ -1002,7 +1021,7 @@ impl Player {
         } else if modplug {
             modplug_waveform(state.tremolo_wave, state.tremolo_position, &mut self.random) * state.tremolo_depth as i32 / 16
         } else {
-            impulse_waveform(state.tremolo_wave, state.tremolo_position, &mut self.random) * state.tremolo_depth as i32 / 8
+            impulse_waveform(state.tremolo_wave, state.tremolo_position, &mut self.impulse_seed) * state.tremolo_depth as i32 / 8
         };
         state.tremolo_delta = (fine + 2).div_euclid(4);
         if !first_tick || !song.module.old_effects {
@@ -1021,7 +1040,7 @@ impl Player {
             state.panbrello_position = state.panbrello_position.wrapping_add(state.panbrello_speed);
             return;
         }
-        let wave = impulse_waveform(state.panbrello_wave, state.panbrello_position, &mut self.random);
+        let wave = impulse_waveform(state.panbrello_wave, state.panbrello_position, &mut self.impulse_seed);
         if state.panbrello_wave & 3 == 3 {
             if state.panbrello_position == 0 || state.panbrello_position >= state.panbrello_speed {
                 state.panbrello_position = 0;

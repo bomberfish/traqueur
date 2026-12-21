@@ -134,6 +134,9 @@ struct Channel {
     /// The part of this tick's vibrato from a first one, when a second
     /// came after it: Impulse Tracker slides by each in turn.
     vibrato_split: i32,
+    /// The vibrato wave's last reading, held through "old effects" first
+    /// ticks.
+    vibrato_last: i32,
     tremolo_delta: i32,
     panbrello_delta: i32,
     arpeggio_semitones: i32,
@@ -283,6 +286,8 @@ pub struct Player {
     /// Song time in seconds: nominal, so unaffected by the tempo factor.
     seconds: f64,
     random: u32,
+    /// Impulse Tracker's own random numbers, for IT files.
+    impulse_seed: u32,
     audition: Option<usize>,
     /// The song's echo, if it has one.
     echo: Option<echo::Echo>,
@@ -447,6 +452,7 @@ impl Player {
             row_frames: 0,
             seconds: 0.0,
             random: 0x1234_5678,
+            impulse_seed: crate::tables::IMPULSE_SEED,
             audition: None,
             echo: None,
             adlib: None,

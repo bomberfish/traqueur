@@ -140,14 +140,29 @@ pub(crate) fn impulse_waveform(kind: u8, position: u8, random: &mut u32) -> i32 
                 0
             }
         }
-        _ => {
-            *random ^= *random << 13;
-            *random ^= *random >> 17;
-            *random ^= *random << 5;
-            (*random & 0x7F) as i32 - 64
-        }
+        _ => (impulse_random(random) & 127) as i32 - 64,
     }
 }
+
+/// Impulse Tracker's random number generator: two sixteen-bit seeds, kept
+/// in `seed` low and high, stirred together. They start at 0x1234 and
+/// 0x5678.
+pub(crate) fn impulse_random(seed: &mut u32) -> u8 {
+    let (mut r1, mut r2) = (*seed as u16, (*seed >> 16) as u16);
+    let mut r3 = r2;
+    let mut r4 = r2;
+    r1 = r1.wrapping_add(r2).rotate_left((r3 & 15) as u32);
+    r1 ^= r4;
+    r3 = r3.rotate_left(8);
+    r2 = r2.wrapping_add(r3);
+    r4 = r4.wrapping_add(r2);
+    r1 = r1.wrapping_sub(r4.wrapping_add(r2 & 1));
+    *seed = (r4 as u32) << 16 | r1 as u32;
+    r1 as u8
+}
+
+/// Where Impulse Tracker's random numbers start.
+pub(crate) const IMPULSE_SEED: u32 = 0x5678_1234;
 
 /// ModPlug Tracker's oscillator waveforms, from its MOD player: 64 steps
 /// to the cycle and an amplitude of 127, the ramp starting from the middle.
@@ -520,6 +535,13 @@ mod tests {
         // High up, a slide too fine to show still moves by one.
         assert_eq!(modplug_slide(214, 1), 213);
         assert_eq!(modplug_slide(214, -1), 215);
+    }
+
+    #[test]
+    fn impulse_tracker_random_numbers_come_in_its_order() {
+        let mut seed = IMPULSE_SEED;
+        let drawn: Vec<u8> = (0..6).map(|_| impulse_random(&mut seed)).collect();
+        assert_eq!(drawn, [202, 198, 107, 207, 204, 19]);
     }
 
     #[test]
