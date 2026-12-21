@@ -228,6 +228,13 @@ pub(super) fn decode(format: Format, effect: u8, parameter: u8) -> Fx {
     }
 }
 
+/// Scream Tracker reads a volume slide with both halves set as a slide
+/// down (Impulse Tracker ignores it, ProTracker slides up).
+fn st3_priority(format: Format, parameter: u8) -> u8 {
+    let (up, down) = (parameter >> 4, parameter & 15);
+    if format == Format::S3m && up != 0 && down != 0 && up != 15 && down != 15 { down } else { parameter }
+}
+
 /// How far a slide moves on this tick.
 ///
 /// The classic style (MOD, XM) slides on every tick but the first: up by
@@ -500,7 +507,11 @@ impl Player {
                     // tick, the first included.
                     (Format::It, 0x0F) => -15,
                     (Format::It, 0xF0) => 15,
-                    _ => slide(p, true, scream, fast),
+                    // Scream Tracker's do so too, unless slides are fast
+                    // anyway.
+                    (Format::S3m, 0x0F) if !fast => -15,
+                    (Format::S3m, 0xF0) if !fast => 15,
+                    _ => slide(st3_priority(format, p), true, scream, fast),
                 };
                 state.volume = (state.volume + step).clamp(0, 64);
             }
@@ -828,10 +839,10 @@ impl Player {
             Fx::TonePortaVol(p) => {
                 let amount = state.mem_tone_porta;
                 glide(state, amount, rule);
-                state.volume = (state.volume + slide(p, false, scream, fast)).clamp(0, 64);
+                state.volume = (state.volume + slide(st3_priority(format, p), false, scream, fast)).clamp(0, 64);
             }
             Fx::VolSlide(p) | Fx::VibratoVol(p) => {
-                state.volume = (state.volume + slide(p, false, scream, fast)).clamp(0, 64);
+                state.volume = (state.volume + slide(st3_priority(format, p), false, scream, fast)).clamp(0, 64);
             }
             Fx::GlobalVolSlide(p) => {
                 // FastTracker's global volume runs 0..=64.
