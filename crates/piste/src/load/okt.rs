@@ -304,6 +304,8 @@ pub fn load(data: &[u8]) -> Result<Module> {
     // limits for this family come to it).
     module.amiga_limits = true;
     module.pitch = crate::module::Pitch::ProTracker;
+    // Portamentos slide on every tick of a row, the first included.
+    module.fast_portamentos = true;
     Ok(module)
 }
 
@@ -351,6 +353,7 @@ mod tests {
     fn loads_a_tiny_file() {
         let module = load(&tiny()).unwrap();
         assert_eq!((module.format, module.type_name.as_str()), (Format::It, "okt"));
+        assert!(module.fast_portamentos);
         assert_eq!(module.channels, 5);
         assert_eq!(module.channel_settings.iter().map(|setting| setting.pan).collect::<Vec<_>>(), [64, 64, 192, 192, 64]);
         assert_eq!(module.orders, [0, 0]);
