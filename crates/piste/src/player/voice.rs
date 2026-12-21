@@ -269,7 +269,8 @@ impl Voice {
                     2 => (((position >> 1) + 64) & 127) - 64,
                     _ => ((64 - (position >> 1)) & 127) - 64,
                 };
-                (value * self.vibrato_depth as i32) as f64 / 16384.0
+                // A whole period, cut towards zero.
+                ((value * self.vibrato_depth as i32) / 256 / 64) as f64
             }
             Format::It => {
                 if vibrato.rate == 0 {

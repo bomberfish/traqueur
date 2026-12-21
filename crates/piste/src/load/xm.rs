@@ -42,14 +42,14 @@
 //! Sustain and loop points that are switched off or lie outside the points
 //! present are dropped, which is what FT2's replayer amounts to.
 //!
-//! Not supported: versions before 1.04 (different layout), ModPlug's 4-bit
-//! ADPCM samples and OggMod (`.oxm`) Vorbis samples; the last two load as
-//! empty samples with a warning.
+//! Not supported: versions before 1.04 (different layout) and OggMod
+//! (`.oxm`) Vorbis samples, which load as empty samples with a warning.
 
 use crate::load::reader::{LoadError, Pcm, Reader, Result, decode_text};
+use crate::quirks::Quirk;
 use crate::module::{
     AutoVibrato, Cell, ChannelSetting, Envelope, EnvelopePoint, Format, Instrument, Loop, LoopKind, Module, NOTE_NONE,
-    NOTE_OFF, NewNoteAction, ORDER_SKIP, Pattern, Sample, VolCmd,
+    NOTE_OFF, NewNoteAction, ORDER_SKIP, PanLaw, Pattern, Sample, VolCmd,
 };
 
 const SIGNATURE: &[u8] = b"Extended Module: ";
@@ -97,9 +97,11 @@ pub fn load(data: &[u8]) -> Result<Module> {
     }
 
     let mut module = Module::new(Format::Xm);
-    module.title = text(r.bytes(20)?);
+    let title = r.bytes(20)?;
+    module.title = text(title);
     r.skip(1)?; // 0x1A
-    module.tracker = text(r.bytes(20)?);
+    let tracker = r.bytes(20)?;
+    module.tracker = text(tracker);
     let version = r.u16le()?;
     let header_size = r.u32le()? as usize;
     let song_length = r.u16le()? as usize;
@@ -114,6 +116,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
     if version < 0x0102 {
         return Err(LoadError::Unsupported("XM version older than 1.02"));
     }
+    let mut origin = Origin::of_header(tracker, header_size, version, title, restart);
     if channels == 0 || channels > MAX_CHANNELS {
         return Err(LoadError::Invalid("XM channel count out of range"));
     }
@@ -149,9 +152,12 @@ pub fn load(data: &[u8]) -> Result<Module> {
     let old_layout = version < 0x0104;
     let mut deferred = Vec::new();
     if old_layout {
-        read_instruments(&mut r, instrument_count, &mut module, Some(&mut deferred))?;
+        read_instruments(&mut r, instrument_count, &mut module, Some(&mut deferred), &mut origin)?;
     }
-    read_patterns(&mut r, pattern_count, channels, version, &mut module);
+    read_patterns(&mut r, pattern_count, channels, version, &mut module, &mut origin);
+    if !old_layout {
+        origin.patterns_done(flags & 0x1000 != 0);
+    }
     if old_layout {
         read_deferred_samples(&mut r, deferred, &mut module);
     }
@@ -170,9 +176,13 @@ pub fn load(data: &[u8]) -> Result<Module> {
     module.restart = if restart < module.orders.len() { restart } else { 0 };
 
     if !old_layout {
-        read_instruments(&mut r, instrument_count, &mut module, None)?;
+        read_instruments(&mut r, instrument_count, &mut module, None, &mut origin)?;
     }
-    read_message(&mut r, &mut module);
+    let chunks = read_message(&mut r, &mut module) | skip_chunks(&mut r);
+    origin.instruments_done(title, chunks, tracker);
+    let rest = r.bytes_lenient(r.remaining());
+    origin.song_extensions(rest, rest.starts_with(b"XTPM") && instrument_count > 0);
+    origin.apply(&mut module);
 
     Ok(module)
 }
@@ -191,7 +201,14 @@ fn seek_lenient(r: &mut Reader, pos: usize) {
     let _ = r.seek(pos.min(r.len()));
 }
 
-fn read_patterns(r: &mut Reader, count: usize, channels: usize, version: u16, module: &mut Module) {
+fn read_patterns(
+    r: &mut Reader,
+    count: usize,
+    channels: usize,
+    version: u16,
+    module: &mut Module,
+    origin: &mut Origin,
+) {
     let mut long_rows = false;
     for index in 0..count {
         let start = r.pos();
@@ -225,7 +242,7 @@ fn read_patterns(r: &mut Reader, count: usize, channels: usize, version: u16, mo
             rows => rows,
         };
         let mut cells = vec![Cell::default(); rows * channels];
-        unpack_cells(packed, &mut cells);
+        unpack_cells(packed, &mut cells, origin);
         module.patterns.push(Pattern { rows, cells });
     }
     if count > MAX_PATTERNS {
@@ -237,7 +254,8 @@ fn read_patterns(r: &mut Reader, count: usize, channels: usize, version: u16, mo
 }
 
 /// Unpacks pattern data into `cells`, stopping when either runs out.
-fn unpack_cells(packed: &[u8], cells: &mut [Cell]) {
+/// Notes in `origin` the packing habits of two converters.
+fn unpack_cells(packed: &[u8], cells: &mut [Cell], origin: &mut Origin) {
     let mut r = Reader::new(packed);
     for cell in cells {
         let Ok(first) = r.u8() else { break };
@@ -248,6 +266,7 @@ fn unpack_cells(packed: &[u8], cells: &mut [Cell]) {
         let volume = field(mask & 0x04 != 0);
         let effect = field(mask & 0x08 != 0);
         let param = field(mask & 0x10 != 0);
+        origin.note_packing(first, mask, effect, param);
 
         cell.note = match note {
             1..=FILE_NOTE_MAX => note + NOTE_OFFSET,
@@ -296,11 +315,12 @@ struct SampleHeader {
     relative_note: i8,
     reserved: u8,
     name: String,
+    raw_name: [u8; 22],
 }
 
 impl SampleHeader {
     fn read(r: &mut Reader) -> Result<SampleHeader> {
-        Ok(SampleHeader {
+        let mut header = SampleHeader {
             length: r.u32le()?,
             loop_start: r.u32le()?,
             loop_length: r.u32le()?,
@@ -310,8 +330,12 @@ impl SampleHeader {
             panning: r.u8()?,
             relative_note: r.i8()?,
             reserved: r.u8()?,
-            name: text(r.bytes(22)?),
-        })
+            name: String::new(),
+            raw_name: [0; 22],
+        };
+        header.raw_name.copy_from_slice(r.bytes(22)?);
+        header.name = text(&header.raw_name);
+        Ok(header)
     }
 
     fn is_adpcm(&self) -> bool {
@@ -356,6 +380,7 @@ fn read_instruments(
     count: usize,
     module: &mut Module,
     mut deferred: Option<&mut Vec<Deferred>>,
+    origin: &mut Origin,
 ) -> Result<()> {
     if count > MAX_INSTRUMENTS {
         module.warnings.push(format!("{count} instruments; only the first {MAX_INSTRUMENTS} are kept."));
@@ -388,6 +413,7 @@ fn read_instruments(
         truncated |= r.remaining() < size.saturating_sub(4);
         seek_lenient(r, start.saturating_add(size));
 
+        origin.instrument(&header);
         let mut h = Reader::new(&header);
         h.skip(4)?;
         instrument.name = text(h.bytes(22)?);
@@ -431,6 +457,7 @@ fn read_instruments(
                 break;
             }
             let sample = SampleHeader::read(r)?;
+            origin.sample(&sample);
             data_lens.push(sample.data_len());
             if index < MAX_SAMPLES_PER_INSTRUMENT && first_sample + kept.len() < MAX_SAMPLES {
                 kept.push(sample);
@@ -538,8 +565,7 @@ fn convert_sample(
     let frames = (header.length >> shift) as usize;
 
     let (data, right) = if header.is_adpcm() {
-        warnings.push(format!("Sample {number} is ADPCM-packed, which is not supported; it is silent."));
-        (Vec::new(), Vec::new())
+        decode_pcm(&unpack_adpcm(stored, frames), frames, false, false, pad_budget)
     } else if is_ogg(stored) {
         warnings.push(format!("Sample {number} is Ogg Vorbis-packed, which is not supported; it is silent."));
         (Vec::new(), Vec::new())
@@ -585,6 +611,14 @@ fn is_ogg(stored: &[u8]) -> bool {
     stored.get(4..10).is_some_and(|page| page[..5] == *b"OggS\0" && page[5] & !0x07 == 0)
 }
 
+/// ModPlug's 4-bit ADPCM: a table of sixteen deltas, then two of them to a
+/// byte, low nibble first. Unpacked to the 8-bit deltas XM stores; as many
+/// as there are, up to `frames`.
+fn unpack_adpcm(stored: &[u8], frames: usize) -> Vec<u8> {
+    let Some((table, packed)) = stored.split_at_checked(16) else { return Vec::new() };
+    packed.iter().flat_map(|&byte| [table[(byte & 15) as usize], table[(byte >> 4) as usize]]).take(frames).collect()
+}
+
 /// Decodes delta-coded PCM of `frames` frames, of which `stored` may hold
 /// only the beginning, into the left (or only) channel and the right one
 /// (empty for mono). The missing tail is silence while `pad_budget` lasts;
@@ -622,24 +656,476 @@ fn decode_pcm(
     }
 }
 
+/// The program that wrote an XM file, worked out as libopenmpt does it
+/// from the traces each leaves, and how loud that program mixed.
+/// FastTracker writes its name in the header, and so do ModPlug Tracker
+/// and others that copied it; they give themselves away in the details.
+#[derive(Clone, Debug, Default)]
+struct Origin {
+    /// The `MAY_BE_*` and `SURE` flags below.
+    flags: u16,
+    /// ModPlug Tracker's or OpenMPT's version, as 0xMMmmppbb; 0 for none.
+    version: u32,
+    /// The header names OpenMPT.
+    openmpt: bool,
+    /// The header names MadTracker 2 or Skale Tracker, whose arpeggios
+    /// are not FastTracker's.
+    madtracker: bool,
+    skale: bool,
+    /// The levels the file mixes at, once settled.
+    levels: Levels,
+    /// The pre-amplification OpenMPT stored, and its starting global
+    /// volume (0..=256).
+    preamp: Option<u32>,
+    global_volume: Option<u32>,
+    /// The FastTracker behaviours OpenMPT was told to follow, a bit each:
+    /// none unless its settings say, once there are settings at all.
+    behaviours: Option<Vec<u8>>,
+    /// What the instruments and samples have shown so far.
+    instrument_kind: Option<u8>,
+    sample_reserved: Option<u8>,
+    any_reserved: u8,
+    sample_header_size: Option<u32>,
+    samples_seen: bool,
+    /// What the patterns' packing gives away.
+    packing: u16,
+}
+
+/// How loud a tracker mixes, and how it pans.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Levels {
+    /// ModPlug Tracker's own: louder for fewer channels, panned linearly.
+    ModPlug,
+    /// OpenMPT 1.17: a voice stays whole on the side it is panned to.
+    Balance,
+    /// Linear panning at the plain level.
+    #[default]
+    Plain,
+    /// FastTracker's: the square-root pan law.
+    FastTracker,
+}
+
+const MAY_BE_OLD_MODPLUG: u16 = 0x01;
+const MAY_BE_MODPLUG: u16 = 0x02;
+const MODPLUG_PING_PONG: u16 = 0x04;
+const SURE: u16 = 0x10;
+const MAY_BE_FASTTRACKER: u16 = 0x20;
+const CLONE: u16 = 0x80;
+const MAY_BE_PLAYERPRO: u16 = 0x100;
+const MAY_BE_DIGITRAKKER: u16 = 0x200;
+const UNMO3: u16 = 0x400;
+const IT2XM: u16 = 0x800;
+
+/// OpenMPT's versions as it writes them: a hex digit per decimal digit.
+const fn mpt_version(major: u32, minor: u32, patch: u32, build: u32) -> u32 {
+    major << 24 | minor << 16 | patch << 8 | build
+}
+
+impl Origin {
+    /// What the song header says.
+    fn of_header(tracker: &[u8], header_size: usize, version: u16, title: &[u8], restart: usize) -> Origin {
+        let mut origin = Origin::default();
+        origin.flags = if tracker == b"FastTracker v2.00   " && header_size == 276 {
+            if version < 0x0104 {
+                MAY_BE_FASTTRACKER | SURE
+            } else if let Some(first) = title.iter().position(|&byte| byte == 0) {
+                // FastTracker pads its title with spaces; ModPlug and
+                // PlayerPRO end it with a NUL.
+                if restart != 0 {
+                    CLONE | MAY_BE_MODPLUG
+                } else if first == title.len() - 1 {
+                    CLONE | MAY_BE_MODPLUG | MAY_BE_PLAYERPRO
+                } else if title[first + 1..].iter().all(|&byte| byte == b' ') {
+                    MAY_BE_PLAYERPRO | SURE
+                } else {
+                    CLONE | MAY_BE_MODPLUG
+                }
+            } else if restart != 0 {
+                MAY_BE_FASTTRACKER | MAY_BE_MODPLUG
+            } else {
+                MAY_BE_FASTTRACKER | MAY_BE_MODPLUG | MAY_BE_PLAYERPRO
+            }
+        } else if tracker == b"FastTracker v 2.00  " {
+            MAY_BE_OLD_MODPLUG
+        } else if tracker.starts_with(b"OpenMPT ") {
+            origin.openmpt = true;
+            SURE
+        } else if tracker == b"Fasttracker II clone" {
+            MAY_BE_FASTTRACKER | SURE
+        } else if tracker.starts_with(b"*Converted ") && tracker.get(14..) == Some(b"-File*".as_slice()) {
+            MAY_BE_DIGITRAKKER | SURE
+        } else {
+            SURE
+        };
+        origin.madtracker = tracker.starts_with(b"MadTracker 2.0\0");
+        origin.skale = tracker.starts_with(b"Skale Tracker\0") || tracker.starts_with(b"Sk@le Tracker\0");
+        // MilkyTracker has panned as FastTracker does since it began
+        // writing its version.
+        if tracker.starts_with(b"MilkyTracker ") && tracker.get(12..) != Some(b"        ".as_slice()) {
+            origin.levels = Levels::FastTracker;
+        }
+        origin
+    }
+
+    fn has(&self, flags: u16) -> bool {
+        self.flags & flags != 0
+    }
+
+    /// One pattern cell's packing: an unused pack byte where every field
+    /// is present is old UNMO3's or IT2XM's habit, and a parameter of zero
+    /// written out IT2XM's.
+    fn note_packing(&mut self, first: u8, mask: u8, effect: u8, param: u8) {
+        if first == 0x9F && self.packing == 0 {
+            self.packing = UNMO3 | IT2XM;
+        }
+        if (effect | param) != 0 && param == 0 && mask != 0xFF {
+            if mask & 0x10 != 0 {
+                self.packing = IT2XM;
+            } else {
+                self.packing &= !IT2XM;
+            }
+        }
+    }
+
+    /// The patterns are read.
+    fn patterns_done(&mut self, extended_filter_range: bool) {
+        if extended_filter_range && self.has(MAY_BE_MODPLUG) {
+            self.flags = CLONE | MAY_BE_MODPLUG | SURE;
+        }
+        if self.packing != 0 && self.has(MAY_BE_MODPLUG) {
+            self.flags = self.packing | SURE;
+        }
+    }
+
+    /// An instrument header, as stored (at most its first 263 bytes).
+    fn instrument(&mut self, header: &[u8; INSTRUMENT_HEADER_SIZE]) {
+        let word = |at: usize| u32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]]);
+        let size = word(0);
+        let kind = header[26];
+        let samples = u16::from_le_bytes([header[27], header[28]]);
+        let sample_header_size = word(29);
+        if self.flags == MAY_BE_OLD_MODPLUG {
+            // ModPlug Tracker's alpha and beta wrote headers of their own sizes.
+            self.flags |= SURE;
+            match size {
+                245 => self.version = mpt_version(1, 0, 0, 0xA5),
+                263 => self.version = mpt_version(1, 0, 0, 0xB2),
+                _ => self.flags = SURE,
+            }
+        } else if samples == 0 {
+            // Empty instruments are telling.
+            if size == 263 && sample_header_size == 0 && self.has(MAY_BE_MODPLUG) {
+                self.flags |= SURE;
+            } else if size != 29 && self.has(MAY_BE_DIGITRAKKER) {
+                self.flags &= !MAY_BE_DIGITRAKKER;
+            } else if self.has(CLONE | MAY_BE_FASTTRACKER) && size != 33 {
+                self.flags = 0;
+            }
+            if size != 33 {
+                self.flags &= !MAY_BE_PLAYERPRO;
+            } else if sample_header_size > SAMPLE_HEADER_SIZE as u32 && self.has(MAY_BE_PLAYERPRO) {
+                // PlayerPRO writes a different nonsense size each time.
+                if self.samples_seen || self.sample_header_size.is_some_and(|last| last != sample_header_size) {
+                    self.flags = MAY_BE_PLAYERPRO | SURE;
+                }
+                self.sample_header_size = Some(sample_header_size);
+            }
+        }
+        // FastTracker writes the same junk as every instrument's type.
+        match self.instrument_kind {
+            None => self.instrument_kind = Some(kind),
+            Some(last) if last != kind && self.has(MAY_BE_FASTTRACKER) => {
+                self.flags = (self.flags & !MAY_BE_FASTTRACKER) | CLONE;
+            }
+            _ => {}
+        }
+        if samples > 0 {
+            self.samples_seen = true;
+            // MIDI settings: no ModPlug Tracker, no PlayerPRO.
+            if (header[241] | header[242] | header[243] | header[244] | header[247]) != 0 {
+                self.flags &= !(MAY_BE_OLD_MODPLUG | MAY_BE_MODPLUG | MAY_BE_PLAYERPRO);
+            }
+            if size != 263 || kind != 0 {
+                self.flags &= !MAY_BE_PLAYERPRO;
+            }
+            if !self.has(SURE) && self.has(MAY_BE_PLAYERPRO) {
+                // PlayerPRO marks a loop that is off with points of 255.
+                let unlooped =
+                    |flags: u8, start: u8, end: u8| flags & ENVELOPE_LOOP == 0 && start == 0xFF && end == 0xFF;
+                if unlooped(header[233], header[228], header[229]) || unlooped(header[234], header[231], header[232]) {
+                    self.flags = (self.flags | SURE) & !MAY_BE_MODPLUG;
+                }
+            }
+        }
+    }
+
+    /// A sample header.
+    fn sample(&mut self, sample: &SampleHeader) {
+        let reserved = sample.reserved;
+        self.any_reserved |= reserved;
+        if reserved != 0 && reserved != SAMPLE_ADPCM {
+            self.flags &= !(MAY_BE_OLD_MODPLUG | MAY_BE_MODPLUG);
+        }
+        match self.sample_reserved {
+            None => self.sample_reserved = Some(reserved),
+            Some(last) if last != reserved => self.flags &= !MAY_BE_PLAYERPRO,
+            _ => {}
+        }
+        if sample.panning != 128 || (sample.finetune & 0x0F != 0 && sample.finetune != 127) {
+            self.flags &= !MAY_BE_PLAYERPRO;
+        }
+        // FastTracker keeps the length of the sample's name in that byte.
+        if self.has(MAY_BE_FASTTRACKER | CLONE)
+            && self.has(MAY_BE_MODPLUG | MAY_BE_PLAYERPRO)
+            && !self.has(SURE)
+            && (reserved > 22 || sample.raw_name[reserved as usize..].iter().any(|&byte| byte != b' '))
+        {
+            self.flags = (self.flags & !MAY_BE_FASTTRACKER) | CLONE | SURE;
+        }
+        if sample.flags & 3 == 3 && self.has(MAY_BE_MODPLUG) {
+            self.flags |= MODPLUG_PING_PONG;
+        }
+    }
+
+    /// Everything up to the samples' end is read; `title` is the song's,
+    /// `chunks` whether ModPlug's chunks (a message, MIDI macros, names,
+    /// plugins) follow, and `tracker` the header's name for the program.
+    fn instruments_done(&mut self, title: &[u8], chunks: bool, tracker: &[u8]) {
+        if self.any_reserved == 0 && self.has(MAY_BE_MODPLUG) && title.contains(&0) {
+            self.flags |= SURE;
+        }
+        if chunks {
+            self.flags = (self.flags | SURE) & !MAY_BE_PLAYERPRO;
+        }
+        if self.has(SURE) && !self.has(UNMO3 | IT2XM) {
+            if self.has(MODPLUG_PING_PONG) {
+                self.version = mpt_version(1, 0x11, 0, 0);
+            } else if self.has(MAY_BE_MODPLUG) {
+                self.version = mpt_version(1, 0x16, 0, 0);
+            }
+        }
+        if self.openmpt {
+            self.version = parse_mpt_version(tracker.get(8..).unwrap_or(&[]));
+            self.levels =
+                if self.version < mpt_version(1, 0x22, 7, 0x19) { Levels::Plain } else { Levels::FastTracker };
+        }
+        if self.version != 0 && !self.openmpt {
+            self.levels = Levels::ModPlug;
+        }
+        if self.has(MAY_BE_FASTTRACKER) {
+            self.levels = Levels::FastTracker;
+        }
+    }
+
+    /// ModPlug Tracker made the file, and it plays by its rules.
+    fn modplug(&self) -> bool {
+        self.version != 0 && !self.openmpt
+    }
+
+    /// OpenMPT's own settings for the song, stored as `code size value`
+    /// fields after the marker `STPM`: its mixing levels, pre-amp and
+    /// starting global volume, and the version that last saved it.
+    fn song_extensions(&mut self, rest: &[u8], openmpt_made: bool) {
+        let mut openmpt_made = openmpt_made;
+        if let Some(start) = rest.windows(4).position(|window| window == b"STPM") {
+            openmpt_made = true;
+            self.behaviours = Some(Vec::new());
+            let mut r = Reader::new(&rest[start + 4..]);
+            while let (Ok(code), Ok(size)) = (r.u32le(), r.u16le()) {
+                if code & 0x8080_8080 != 0 || code & 0x6060_6060 == 0 {
+                    break;
+                }
+                let Ok(field) = r.bytes(size as usize) else { break };
+                let mut value = [0u8; 4];
+                value[..field.len().min(4)].copy_from_slice(&field[..field.len().min(4)]);
+                let value = u32::from_le_bytes(value);
+                match &code.to_be_bytes() {
+                    b"PMM." => {
+                        self.levels = match value {
+                            3 => Levels::Balance,
+                            4 => Levels::Plain,
+                            5 => Levels::FastTracker,
+                            _ => Levels::ModPlug,
+                        }
+                    }
+                    b"SPA." => self.preamp = Some(value),
+                    b"DGV." => self.global_volume = Some(value),
+                    b"LSWV" if value != 0 => self.version = value,
+                    b"MSF." => self.behaviours = Some(field.to_vec()),
+                    _ => {}
+                }
+            }
+        }
+        if openmpt_made && self.version < mpt_version(1, 0x17, 0, 0) {
+            self.version = mpt_version(1, 0x17, 0, 0);
+        }
+        // OpenMPT panned as FastTracker in its compatible levels for a
+        // while before they became levels of their own.
+        let interim = mpt_version(1, 0x22, 7, 0x19)..mpt_version(1, 0x23, 1, 4);
+        if interim.contains(&self.version) && self.levels == Levels::Plain {
+            self.levels = Levels::FastTracker;
+        }
+    }
+
+    /// Whether OpenMPT plays the file with one of FastTracker's ways: bit
+    /// `bit` of its list of behaviours, which versions before 1.26 did not
+    /// store and which `learned` says when OpenMPT took up (before 1.26,
+    /// counted only in its compatible mode, or after, counted always).
+    fn openmpt_follows(&self, bit: usize, learned: (Option<u32>, Option<u32>)) -> bool {
+        let stored = |bit: usize| match &self.behaviours {
+            Some(bytes) => bytes.get(bit / 8).is_some_and(|byte| byte >> (bit % 8) & 1 != 0),
+            None => true,
+        };
+        let version = self.version;
+        // (Its compatible mode came in with 1.17.02.46.)
+        let compatible =
+            stored(0) && (version >= mpt_version(1, 0x17, 2, 0x46) || version == mpt_version(1, 0x17, 0, 0));
+        let mut follows = stored(bit);
+        if let (true, Some(since)) = (compatible && version < mpt_version(1, 0x26, 0, 0), learned.0) {
+            follows = version >= since;
+        }
+        if learned.1.is_some_and(|since| version < since) {
+            follows = false;
+        }
+        follows
+    }
+
+    /// Sets the module's levels, quirks and the name of its tracker.
+    fn apply(&self, module: &mut Module) {
+        if self.madtracker || self.skale {
+            module.quirks.unset(Quirk::ArpeggioCountsDown);
+        }
+        if self.version != 0 && !self.modplug() {
+            // OpenMPT plays its own files as the version that saved them
+            // did, without the FastTracker quirks it had yet to learn.
+            let before = |version| (Some(version), None);
+            let after = |version| (None, Some(version));
+            let learned = [
+                (Quirk::ArpeggioCountsDown, 51, before(mpt_version(1, 0x17, 3, 2))),
+                (Quirk::ArpeggioTableOverrun, 51, before(mpt_version(1, 0x17, 3, 2))),
+                (Quirk::RetriggerFirstTick, 52, before(mpt_version(1, 0x17, 3, 2))),
+                (Quirk::DelayedNoteRetriggers, 59, before(mpt_version(1, 0x18, 0, 0))),
+                (Quirk::EnvelopePositionNeedsSustain, 60, before(mpt_version(1, 0x18, 0, 0))),
+                (Quirk::PanSlideZero, 62, before(mpt_version(1, 0x18, 1, 0))),
+                (Quirk::LoopRestartsNextPattern, 63, before(mpt_version(1, 0x18, 2, 1))),
+                (Quirk::FrequencyWraps, 73, before(mpt_version(1, 0x22, 3, 1))),
+                (Quirk::FinetuneEighths, 76, before(mpt_version(1, 0x22, 7, 0x19))),
+                (Quirk::KeyOffFades, 85, after(mpt_version(1, 0x27, 0, 0x27))),
+                (Quirk::TremoloRampFollowsVibrato, 88, after(mpt_version(1, 0x27, 0, 0x37))),
+                (Quirk::PanEnvelopeSticks, 92, after(mpt_version(1, 0x28, 0, 9))),
+                (Quirk::GlideArrivesFromBelow, 111, after(mpt_version(1, 0x30, 0, 0x40))),
+            ];
+            for (quirk, bit, since) in learned {
+                if !self.openmpt_follows(bit, since) {
+                    module.quirks.unset(quirk);
+                }
+            }
+        }
+        if self.modplug() {
+            module.quirks = super::modplug_quirks(Format::Xm);
+            module.quirks.unset(Quirk::ModPlugLevels);
+        }
+        if self.levels == Levels::ModPlug {
+            module.quirks.set(Quirk::ModPlugLevels);
+        }
+        module.pan_law = match self.levels {
+            Levels::Balance => PanLaw::Balance,
+            Levels::FastTracker => PanLaw::EqualPower,
+            Levels::ModPlug | Levels::Plain => PanLaw::Linear,
+        };
+        if let Some(preamp) = self.preamp {
+            module.mix_volume = preamp.min(128) as u8;
+        }
+        if let Some(volume) = self.global_volume {
+            module.global_volume = (volume.min(256) / 2) as u8;
+        }
+        if self.version >= mpt_version(1, 0x17, 0, 0) {
+            module.tracker = format!(
+                "OpenMPT {:x}.{:02x}.{:02x}.{:02x}",
+                self.version >> 24,
+                self.version >> 16 & 0xFF,
+                self.version >> 8 & 0xFF,
+                self.version & 0xFF
+            );
+        } else if self.modplug() && self.levels == Levels::ModPlug {
+            // (The name brings ModPlug's quirks, its levels among them.)
+            module.tracker = match self.version {
+                0x0100_00A5 => "ModPlug Tracker 1.0 alpha",
+                0x0100_00B2 => "ModPlug Tracker 1.0 beta",
+                0x0111_0000 => "ModPlug Tracker 1.0 - 1.11",
+                _ => "ModPlug Tracker 1.0 - 1.16",
+            }
+            .to_string();
+        }
+    }
+}
+
+/// An OpenMPT version as text, "1.22.07.19", to 0xMMmmppbb.
+fn parse_mpt_version(text: &[u8]) -> u32 {
+    let mut version = 0u32;
+    let mut parts = 0;
+    for part in text.split(|&byte| byte == b'.').take(4) {
+        let digits = part.iter().take_while(|byte| byte.is_ascii_hexdigit()).count();
+        let value = part[..digits].iter().fold(0, |sum, &digit| sum << 4 | (digit as char).to_digit(16).unwrap_or(0));
+        version = version << 8 | (value & 0xFF);
+        parts += 1;
+        if digits != part.len() {
+            break;
+        }
+    }
+    version << (8 * (4 - parts))
+}
+
 /// ModPlug Tracker and OpenMPT append the song message after the last
-/// sample as a `text` chunk with CR line ends.
-fn read_message(r: &mut Reader, module: &mut Module) {
+/// sample as a `text` chunk with CR line ends. Returns whether there is one.
+fn read_message(r: &mut Reader, module: &mut Module) -> bool {
     let mut chunk = *r;
     if chunk.bytes(4) != Ok(b"text".as_slice()) {
-        return;
+        return false;
     }
-    let Ok(len) = chunk.u32le() else { return };
+    let Ok(len) = chunk.u32le() else { return false };
     let message = chunk.bytes_lenient(len as usize);
     let lines: Vec<String> = message.split(|&byte| byte == b'\r').map(text).collect();
     module.message = lines.join("\n").trim_end().to_string();
     *r = chunk;
+    true
+}
+
+/// Steps over the chunks ModPlug Tracker writes after the message: MIDI
+/// macros, pattern and channel names, then its plugins. Returns whether
+/// there were any.
+fn skip_chunks(r: &mut Reader) -> bool {
+    let mut found = false;
+    for tag in [b"MIDI", b"PNAM", b"CNAM"] {
+        let mut chunk = *r;
+        if chunk.bytes(4) == Ok(tag.as_slice()) {
+            if let Ok(len) = chunk.u32le() {
+                chunk.bytes_lenient(len as usize);
+                *r = chunk;
+                found = true;
+            }
+        }
+    }
+    // Then plugins and their routing (`FXnn`, `CHFX`), or whatever else,
+    // up to OpenMPT's extensions.
+    while r.remaining() >= 9 {
+        let mut chunk = *r;
+        let (Ok(tag), Ok(len)) = (chunk.bytes(4), chunk.u32le()) else { break };
+        let ours = [b"IMPI", b"IMPS", b"XTPM", b"STPM"].iter().any(|stop| tag == stop.as_slice());
+        if ours || chunk.bytes(len as usize).is_err() {
+            break;
+        }
+        *r = chunk;
+        found = true;
+    }
+    found
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::module::ORDER_END;
+    use crate::quirks::Quirks;
 
     /// A sample to put in a test file: header fields and raw data bytes.
     struct TestSample {
@@ -848,7 +1334,11 @@ mod tests {
         // Stereo: left 10, 10; right 20, 18. Both loop bits mean ping-pong.
         let stereo =
             TestSample::new("stereo", SAMPLE_STEREO | SAMPLE_LOOP | SAMPLE_PING_PONG, &[10, 0, 20, 0xFE]).looped(0, 4);
-        let mut adpcm = TestSample::new("adpcm", 0, &[0; 18]);
+        // ADPCM: deltas 0, 1, -2, 3 by the table, then the nibbles 1, 1, 2, 3.
+        let mut table = [0u8; 18];
+        table[..4].copy_from_slice(&[0, 1, 0xFE, 3]);
+        table[16..].copy_from_slice(&[0x11, 0x32]);
+        let mut adpcm = TestSample::new("adpcm", 0, &table);
         adpcm.length = Some(4);
         adpcm.reserved = SAMPLE_ADPCM;
         let mut loud = TestSample::new("after", SAMPLE_LOOP, &[5, 1, 1]).looped(1, 100);
@@ -920,7 +1410,7 @@ mod tests {
         assert!(!module.orders.contains(&ORDER_END));
         assert_eq!(module.restart, 1);
         assert_eq!(module.channel_settings, vec![ChannelSetting::default(); 2]);
-        assert_eq!(module.warnings.len(), 2, "{:?}", module.warnings); // the order and the ADPCM sample
+        assert_eq!(module.warnings.len(), 1, "{:?}", module.warnings); // the order
     }
 
     #[test]
@@ -1044,8 +1534,8 @@ mod tests {
         assert_eq!(stereo.vibrato, eight.vibrato); // the test instruments all share one
 
         let adpcm = &module.samples[3];
-        assert!(adpcm.data.is_empty() && !adpcm.loop_.is_active());
-        assert!(module.warnings.iter().any(|warning| warning.contains("ADPCM")));
+        assert_eq!(adpcm.data, vec![1 << 8, 2 << 8, 0, 3 << 8]);
+        assert!(!adpcm.loop_.is_active());
 
         // Found after the packed sample's 18 bytes; the loop is cut to
         // the data and the volume to 64.
@@ -1269,6 +1759,125 @@ mod tests {
                 check(&module);
             }
         }
+    }
+
+    /// A one-instrument song with the given title and tracker name, its
+    /// sample's reserved byte as given, and `tail` after the samples.
+    fn signed(title: &[u8; 20], tracker: &[u8; 20], restart: u16, reserved: u8, tail: &[u8]) -> Vec<u8> {
+        // (FastTracker pads names with spaces.)
+        let mut sample = TestSample::new("named                 ", 0, &[1, 2]);
+        sample.reserved = reserved;
+        let instruments = [instrument("one", &[0; 96], TestEnvelope::default(), TestEnvelope::default(), &[sample])];
+        let mut file = song(0x0104, 2, &[0], restart, &[pattern(1, &[0x80, 0x80])], &instruments);
+        file[17..37].copy_from_slice(title);
+        file[38..58].copy_from_slice(tracker);
+        file.extend(tail);
+        file
+    }
+
+    #[test]
+    fn the_tracker_decides_the_levels() {
+        let fasttracker = b"FastTracker v2.00   ";
+        // FastTracker: a title padded with spaces, the name's length kept
+        // in the sample's reserved byte. Its own pan law and quirks.
+        let module = load(&signed(b"plain title         ", fasttracker, 0, 5, &[])).unwrap();
+        assert_eq!(module.pan_law, PanLaw::EqualPower);
+        assert_eq!(module.tracker, "FastTracker v2.00");
+        assert_eq!(module.quirks, Quirks::of(Format::Xm));
+
+        // ModPlug Tracker: the same header, but a title ended with a NUL
+        // and a message after the samples. ModPlug's levels and quirks.
+        let mut message = b"text".to_vec();
+        message.extend(2u32.to_le_bytes());
+        message.extend(b"hi");
+        let module = load(&signed(b"plain\0title         ", fasttracker, 1, 0, &message)).unwrap();
+        assert_eq!(module.tracker, "ModPlug Tracker 1.0 - 1.16");
+        assert_eq!(module.pan_law, PanLaw::Linear);
+        assert!(module.quirks.has(Quirk::ModPlugLevels));
+        assert!(!module.quirks.has(Quirk::DelayedNoteRetriggers));
+        assert_eq!(module.message, "hi");
+
+        // Anything else mixes at the plain level, panned linearly.
+        let module = load(&signed(b"plain title         ", b"MadTracker 2.0\0\0\0\0\0\0", 0, 5, &[])).unwrap();
+        assert_eq!(module.pan_law, PanLaw::Linear);
+        assert!(!module.quirks.has(Quirk::ModPlugLevels));
+        // ...and MadTracker's arpeggio is not FastTracker's.
+        assert!(!module.quirks.has(Quirk::ArpeggioCountsDown));
+        // MilkyTracker pans as FastTracker once it gives its version.
+        let module = load(&signed(b"plain title         ", b"MilkyTracker 1.04.00", 0, 5, &[])).unwrap();
+        assert_eq!(module.pan_law, PanLaw::EqualPower);
+    }
+
+    #[test]
+    fn openmpt_settings_after_the_song() {
+        // OpenMPT 1.17's levels, a pre-amp of 128 and half the global
+        // volume, as `STPM` fields; the codes are stored back to front.
+        let mut tail = b"STPM".to_vec();
+        for (code, value) in [(b".MMP", &[3u8][..]), (b".APS", &[128, 0, 0, 0]), (b".VGD", &[128, 0, 0, 0])] {
+            tail.extend(code);
+            tail.extend((value.len() as u16).to_le_bytes());
+            tail.extend(value);
+        }
+        let module = load(&signed(b"plain title         ", b"FastTracker v2.00   ", 0, 5, &tail)).unwrap();
+        assert_eq!(module.pan_law, PanLaw::Balance);
+        assert_eq!((module.mix_volume, module.global_volume), (128, 64));
+        assert_eq!(module.tracker, "OpenMPT 1.17.00.00");
+        // A version in the header: compatible levels until 1.22.07.19,
+        // FastTracker's after.
+        let module = load(&signed(b"plain title         ", b"OpenMPT 1.20.00.39  ", 0, 0, &[])).unwrap();
+        assert_eq!((module.pan_law, module.tracker.as_str()), (PanLaw::Linear, "OpenMPT 1.20.00.39"));
+        let module = load(&signed(b"plain title         ", b"OpenMPT 1.24.00.16  ", 0, 0, &[])).unwrap();
+        assert_eq!(module.pan_law, PanLaw::EqualPower);
+    }
+
+    #[test]
+    fn openmpt_files_play_as_their_version_did() {
+        // OpenMPT 1.20 had FastTracker's arpeggio and retriggering, but not
+        // yet its coarse finetune, its wrapping pitch, or what it learned
+        // after 1.26.
+        let module = load(&signed(b"plain title         ", b"OpenMPT 1.20.00.39  ", 0, 0, &[])).unwrap();
+        for quirk in [Quirk::ArpeggioCountsDown, Quirk::DelayedNoteRetriggers, Quirk::LoopRestartsNextPattern] {
+            assert!(module.quirks.has(quirk), "{quirk:?}");
+        }
+        let unlearned = [Quirk::FinetuneEighths, Quirk::FrequencyWraps, Quirk::PanEnvelopeSticks, Quirk::GlideArrivesFromBelow];
+        for quirk in unlearned {
+            assert!(!module.quirks.has(quirk), "{quirk:?}");
+        }
+        // Later versions store the list, a bit for each: here only the
+        // compatible mode and FastTracker's finetune (bit 76).
+        let mut tail = b"STPM".to_vec();
+        let mut bits = [0u8; 17];
+        bits[0] = 1;
+        bits[76 / 8] |= 1 << (76 % 8);
+        for (code, value) in [(b"VWSL", &0x0131_0600u32.to_le_bytes()[..]), (b".FSM", &bits[..])] {
+            tail.extend(code);
+            tail.extend((value.len() as u16).to_le_bytes());
+            tail.extend(value);
+        }
+        let module = load(&signed(b"plain title         ", b"OpenMPT 1.31.06.00  ", 0, 0, &tail)).unwrap();
+        assert!(module.quirks.has(Quirk::FinetuneEighths));
+        assert!(!module.quirks.has(Quirk::ArpeggioCountsDown) && !module.quirks.has(Quirk::PanEnvelopeSticks));
+        // Settings without the list: none of FastTracker's ways.
+        let mut tail = b"STPM".to_vec();
+        tail.extend(b"VWSL\x04\x00");
+        tail.extend(0x0120_0079u32.to_le_bytes());
+        let module = load(&signed(b"plain title         ", b"OpenMPT 1.20.00.79  ", 0, 0, &tail)).unwrap();
+        assert!(!module.quirks.has(Quirk::ArpeggioCountsDown) && !module.quirks.has(Quirk::DelayedNoteRetriggers));
+        // FastTracker's own files keep every quirk.
+        let module = load(&signed(b"plain title         ", b"FastTracker v2.00   ", 0, 5, &[])).unwrap();
+        assert_eq!(module.quirks, Quirks::of(Format::Xm));
+    }
+
+    #[test]
+    fn modplug_adpcm_samples() {
+        // Sixteen deltas, then two nibbles to the byte, low first; an odd
+        // length leaves the last nibble out.
+        let mut packed = vec![0u8; 16];
+        packed[1] = 10;
+        packed[15] = (-4i8) as u8;
+        packed.extend([0x1F, 0x01]);
+        assert_eq!(unpack_adpcm(&packed, 3), vec![0xFC, 10, 10]);
+        assert!(unpack_adpcm(&packed[..10], 3).is_empty());
     }
 
     #[test]

@@ -328,6 +328,9 @@ pub enum PanLaw {
     /// FastTracker's: the square root of that, so a voice is as loud
     /// wherever it sits.
     EqualPower,
+    /// OpenMPT 1.17's: twice the linear share, at most whole, so a voice
+    /// is whole on the side it leans to and in the centre.
+    Balance,
 }
 
 /// What a vibrato does on the first tick of a row, where a song's format

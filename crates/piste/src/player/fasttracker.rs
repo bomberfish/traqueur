@@ -66,11 +66,15 @@ fn keyed(module: &Module, instrument: &Instrument, note: u8) -> Option<usize> {
 }
 
 /// The period of a note: `real` counts semitones from FastTracker's C-0,
-/// and finetune counts in sixteenths of a semitone, its low bits unused.
+/// and finetune in 128ths of a semitone.
 fn period_of(linear: bool, real: i32, finetune: i32) -> i32 {
     let real = real.max(0);
-    let fine = finetune >> 3;
-    if linear { (7680 - real * 64 - fine * 4).max(1) } else { fasttracker_period(real, fine * 8).max(1) }
+    if linear { (7680 - real * 64 - finetune / 2).max(1) } else { fasttracker_period(real, finetune).max(1) }
+}
+
+/// A sample's finetune as the channel takes it up.
+fn finetune_of(sample: &crate::module::Sample, quirks: Quirks) -> i8 {
+    if quirks.has(Quirk::FinetuneEighths) { sample.finetune & !7 } else { sample.finetune }
 }
 
 /// The pattern note nearest a period: the note an arpeggio or a glissando
@@ -89,6 +93,36 @@ fn note_of(linear: bool, period: i32, finetune: i32) -> i32 {
         }
     }
     low
+}
+
+/// The frequency of a period as FastTracker works it out: the linear
+/// table gives a frequency in its top octave in steps of a sixteenth of a
+/// hertz, which is halved for each octave down; Amiga periods divide a
+/// clock, the remainder dropped. Only FastTracker's own files (and MO3's
+/// copies of them) count this way.
+pub(super) fn frequency(module: &Module, period: f64, quirks: Quirks) -> Option<f64> {
+    if module.format != Format::Xm || !matches!(module.type_name.as_str(), "xm" | "mo3") {
+        return None;
+    }
+    // FastTracker's periods are whole and sixteen bits wide.
+    let period = (period.max(0.0) as u32) & 0xFFFF;
+    let sixteenths = if module.linear_slides {
+        let octave = if quirks.has(Quirk::FrequencyWraps) {
+            // Past the lowest octave the shift wraps round, and the pitch
+            // jumps about.
+            14u32.wrapping_sub((9216 + 767u32).wrapping_sub(period) / 768) & 0x1F
+        } else if period > 29 * 768 {
+            return Some(0.0);
+        } else {
+            period / 768 + 2
+        };
+        // The table: 8363 Hz times 64, down an octave over 768 steps.
+        let step = (535_232.0 * (-((period % 768) as f64) / 768.0).exp2()) as u64;
+        (step << 6) >> octave
+    } else {
+        (8363 * 1712 * 16) / period.max(1) as u64
+    };
+    Some(sixteenths as f64 / 16.0)
 }
 
 /// An envelope's value at a tick. Where points share a tick, the first of
@@ -530,7 +564,17 @@ impl Player {
         if state.ft.glissando && state.ft.glided {
             period = period_of(linear, note_of(linear, period, finetune) - 13, finetune);
         }
-        if state.ft.arpeggio != 0 && !first {
+        if state.ft.arpeggio != 0 && !quirks.has(Quirk::ArpeggioCountsDown) {
+            // Base note, `x`, `y`, from the channel's note.
+            let offset = match ticks % 3 {
+                1 => (state.ft.arpeggio >> 4) as i32,
+                2 => (state.ft.arpeggio & 15) as i32,
+                _ => 0,
+            };
+            if offset != 0 {
+                period = period_of(linear, state.note as i32 + offset - 13, finetune);
+            }
+        } else if state.ft.arpeggio != 0 && !first {
             // FastTracker counts the row's ticks down, and looks the count
             // up in a table of sixteen: beyond it the answers are wrong.
             let countdown = speed - ticks % speed;
@@ -633,7 +677,7 @@ impl Player {
             self.channels[channel].volume = 0;
             note = 0;
             restart = false;
-            if first {
+            if first && quirks.has(Quirk::KeyOffFades) {
                 self.voices[channel].fading = true;
             }
         } else if !first && quirks.has(Quirk::DelayedNoteRetriggers) {
@@ -672,7 +716,9 @@ impl Player {
             voice.restart_auto_vibrato();
             voice.fading = false;
             voice.fade = 65536;
-            voice.key_off = false;
+            if quirks.has(Quirk::KeyOffFades) {
+                voice.key_off = false;
+            }
             // The number waits for a note to take it up.
             if !keep {
                 number = 0;
@@ -720,6 +766,7 @@ impl Player {
     /// `envelopes` they start over.
     fn fasttracker_instrument(&mut self, song: &Song, channel: usize, number: usize, glide: bool, volume: bool, envelopes: bool) {
         let module = &song.module;
+        let quirks = self.quirks;
         let state = &self.channels[channel];
         let from_cell = state.cell.instrument != 0;
         let named = definition(module, number);
@@ -784,7 +831,7 @@ impl Player {
         state.sample = sample;
         // (A finetune set by `E5x` outlasts a glide.)
         if !glide || sample_changed {
-            state.finetune = module.samples[sample].finetune;
+            state.finetune = finetune_of(&module.samples[sample], quirks);
         }
         state.ft.transpose = module.samples[sample].relative_note;
     }
@@ -803,7 +850,11 @@ impl Player {
         let state = &self.channels[channel];
         let from_cell = state.cell.instrument != 0;
         let named = definition(module, state.instrument);
-        let sample = named.and_then(|named| keyed(module, named, note)).or(state.sample_number.checked_sub(1));
+        // A key the instrument leaves empty has no sample.
+        let sample = match named {
+            Some(named) => keyed(module, named, note),
+            None => state.sample_number.checked_sub(1),
+        };
         let voice = &self.voices[channel];
         let sounding = voice.active && !voice.dying && state.period != 0;
 
@@ -811,7 +862,7 @@ impl Player {
         if !glide {
             if let Some(sample) = sample {
                 state.ft.transpose = module.samples[sample].relative_note;
-                state.finetune = module.samples[sample].finetune;
+                state.finetune = finetune_of(&module.samples[sample], self.quirks);
             }
         }
         if glide && !sounding {
@@ -829,7 +880,13 @@ impl Player {
         if renew && !glide && named.is_some() {
             self.voices[channel].restart_envelopes();
         }
-        let Some(sample) = sample else { return };
+        let Some(sample) = sample else {
+            // No sample to play: the note is silence.
+            if !glide {
+                self.voices[channel].active = false;
+            }
+            return;
+        };
         if !glide || state.period == 0 {
             state.period = period;
         }
@@ -1068,5 +1125,201 @@ fn slide_volume(state: &mut super::Channel, parameter: u8, first: bool) {
     if !first {
         let step = if parameter >> 4 != 0 { (parameter >> 4) as i32 } else { -((parameter & 15) as i32) };
         state.volume = (state.volume + step).clamp(0, 64);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::module::{Loop, LoopKind, PanLaw, Pattern, Sample};
+    use crate::player::Amiga;
+
+    /// A one-channel XM song: instrument 1 plays a looped sine (sample 1)
+    /// on every key, down a single pattern of `cells`.
+    fn song(cells: Vec<Cell>) -> Module {
+        let mut module = Module::new(Format::Xm);
+        module.channels = 1;
+        module.channel_settings = vec![Default::default()];
+        module.use_instruments = true;
+        module.linear_slides = true;
+        let sine: Vec<i16> =
+            (0..64).map(|i| ((i as f64 / 64.0 * std::f64::consts::TAU).sin() * 20000.0) as i16).collect();
+        module.samples.push(Sample {
+            data: sine,
+            loop_: Loop { kind: LoopKind::Forward, start: 0, end: 64 },
+            c5_speed: 8363,
+            volume: 64,
+            global_volume: 64,
+            panning: Some(128),
+            ..Sample::default()
+        });
+        let mut instrument = Instrument::default();
+        for (index, entry) in instrument.keymap.iter_mut().enumerate() {
+            *entry = (index as u8 + 1, 1);
+        }
+        module.instruments.push(instrument);
+        module.patterns.push(Pattern { rows: cells.len(), cells });
+        module.orders = vec![0];
+        module
+    }
+
+    fn player(module: Module) -> Player {
+        let mut player = Player::new(Song::new(module), 48_000);
+        player.set_amiga(Amiga::Off);
+        player
+    }
+
+    /// The loudest sample on each side over `frames`.
+    fn peaks(player: &mut Player, frames: usize) -> (f32, f32) {
+        let (mut left, mut right) = (vec![0.0; frames], vec![0.0; frames]);
+        player.render(&mut left, &mut right, None);
+        let peak = |side: &[f32]| side.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        (peak(&left), peak(&right))
+    }
+
+    fn cell(note: u8, instrument: u8) -> Cell {
+        Cell { note, instrument, ..Cell::default() }
+    }
+
+    /// The channel's sounding period on each of the first `count` ticks
+    /// (a tick is 960 frames at 125 beats a minute and 48 kHz).
+    fn periods(player: &mut Player, count: usize) -> Vec<i32> {
+        let (mut left, mut right) = (vec![0.0; 960], vec![0.0; 960]);
+        (0..count)
+            .map(|_| {
+                player.render(&mut left, &mut right, None);
+                let state = &player.channels[0];
+                state.period + state.vibrato_delta
+            })
+            .collect()
+    }
+
+    #[test]
+    fn arpeggio_order() {
+        let mut cells = vec![Cell { effect: 0, param: 0x37, ..cell(61, 1) }];
+        cells.resize(8, Cell::default());
+        let base = period_of(true, 61 - 13, 0);
+        let (x, y) = (period_of(true, 61 + 3 - 13, 0), period_of(true, 61 + 7 - 13, 0));
+        // FastTracker counts down from the row's six ticks: y before x.
+        let mut ft2 = player(song(cells.clone()));
+        assert_eq!(periods(&mut ft2, 6), vec![base, y, x, base, y, x]);
+        // Other trackers count up.
+        let mut module = song(cells);
+        module.quirks.unset(Quirk::ArpeggioCountsDown);
+        let mut other = player(module);
+        assert_eq!(periods(&mut other, 6), vec![base, x, y, base, x, y]);
+    }
+
+    #[test]
+    fn pitch_by_fasttrackers_tables() {
+        let mut module = song(vec![Cell::default()]);
+        let xm = Quirks::of(Format::Xm);
+        // C-4 is 8363 Hz; a period up is a 768th of an octave down, from
+        // a table of whole numbers, in sixteenths of a hertz.
+        assert_eq!(frequency(&module, 4608.0, xm), Some(8363.0));
+        assert_eq!(frequency(&module, 4609.0, xm), Some(((534_749u64 << 6) >> 8) as f64 / 16.0));
+        // Parts of a period do not count.
+        assert_eq!(frequency(&module, 4608.9, xm), frequency(&module, 4608.0, xm));
+        // Below the lowest octave FastTracker's octave shift wraps round;
+        // without the quirk the pitch goes on down, and then stops.
+        assert_eq!(frequency(&module, 9983.0, xm), frequency(&module, 9983.0, Quirks::none()));
+        assert_ne!(frequency(&module, 10_000.0, xm), frequency(&module, 10_000.0, Quirks::none()));
+        assert!(frequency(&module, 10_000.0, Quirks::none()).unwrap() < 100.0);
+        assert_eq!(frequency(&module, 29.0 * 768.0 + 1.0, Quirks::none()), Some(0.0));
+        // Amiga periods divide the clock, the remainder dropped.
+        module.linear_slides = false;
+        assert_eq!(frequency(&module, 1712.0, xm), Some(8363.0));
+        assert_eq!(frequency(&module, 1000.0, xm), Some(((8363 * 1712 * 16) / 1000) as f64 / 16.0));
+        // Other formats keep their own reckoning.
+        module.type_name = "dbm".into();
+        assert_eq!(frequency(&module, 1712.0, xm), None);
+    }
+
+    #[test]
+    fn auto_vibrato_moves_whole_periods() {
+        // A shallow automatic vibrato bends by less than a period, which
+        // FastTracker's sums cut towards zero: the pitch never moves.
+        let mut module = song(vec![cell(61, 1)]);
+        module.samples[0].vibrato = crate::module::AutoVibrato { waveform: 0, sweep: 0, depth: 1, rate: 16 };
+        let mut voice = Voice::default();
+        for _ in 0..64 {
+            assert_eq!(voice.auto_vibrato(Format::Xm, &module.samples[0]), 0.0);
+        }
+        module.samples[0].vibrato.depth = 15;
+        let bends: Vec<f64> = (0..16).map(|_| voice.auto_vibrato(Format::Xm, &module.samples[0])).collect();
+        assert!(bends.iter().all(|bend| bend.fract() == 0.0) && bends.iter().any(|&bend| bend != 0.0), "{bends:?}");
+    }
+
+    #[test]
+    fn a_note_on_an_instrument_that_is_not_there_is_silence() {
+        let mut cells = vec![cell(61, 1), Cell::default(), cell(61, 5), Cell::default()];
+        cells.resize(8, Cell::default());
+        let mut missing = player(song(cells));
+        let (left, _) = peaks(&mut missing, 960 * 6);
+        assert!(left > 0.05);
+        peaks(&mut missing, 960 * 6);
+        let (left, right) = peaks(&mut missing, 960 * 6 * 2);
+        assert!(left < 1e-4 && right < 1e-4, "{left} {right}");
+        // So is one on a key its instrument leaves empty.
+        let mut cells = vec![cell(61, 1), Cell::default(), cell(73, 1), Cell::default()];
+        cells.resize(8, Cell::default());
+        let mut module = song(cells);
+        module.instruments[0].keymap[72].1 = 0;
+        let mut empty = player(module);
+        peaks(&mut empty, 960 * 12);
+        let (left, right) = peaks(&mut empty, 960 * 6 * 2);
+        assert!(left < 1e-4 && right < 1e-4, "{left} {right}");
+    }
+
+    #[test]
+    fn finetune_in_eighths() {
+        // A finetune of 13 128ths of a semitone: FastTracker hears 8 of
+        // them; without the quirk all 13 count.
+        let mut module = song(vec![cell(61, 1)]);
+        module.samples[0].finetune = 13;
+        let mut ft2 = player(module.clone());
+        assert_eq!(periods(&mut ft2, 1), vec![4608 - 4]);
+        module.quirks.unset(Quirk::FinetuneEighths);
+        let mut fine = player(module);
+        assert_eq!(periods(&mut fine, 1), vec![4608 - 6]);
+    }
+
+    #[test]
+    fn a_key_off_without_envelope_fades() {
+        // A key-off cuts a note with no volume envelope; FastTracker also
+        // starts its fade, so the slide up after it brings nothing back.
+        let slide = Cell { effect: 0xA, param: 0xF0, ..Cell::default() };
+        let mut cells = vec![cell(61, 1), Cell { note: NOTE_OFF, ..Cell::default() }, slide, slide];
+        cells.resize(8, Cell::default());
+        let mut module = song(cells);
+        module.instruments[0].fadeout = 65536;
+        let mut ft2 = player(module.clone());
+        peaks(&mut ft2, 960 * 12);
+        assert!(peaks(&mut ft2, 960 * 12).0 < 1e-4);
+        module.quirks.unset(Quirk::KeyOffFades);
+        let mut other = player(module);
+        peaks(&mut other, 960 * 12);
+        assert!(peaks(&mut other, 960 * 12).0 > 0.05);
+    }
+
+    #[test]
+    fn balance_keeps_the_near_side_whole() {
+        // OpenMPT 1.17's levels: in the centre both sides are whole; panned
+        // a quarter of the way left, the left stays whole and the right
+        // drops to half.
+        let level = |pan: u8, law: PanLaw| {
+            let mut cells = vec![Cell { vol_cmd: VolCmd::Panning, vol: pan, ..cell(61, 1) }];
+            cells.resize(8, Cell::default());
+            let mut module = song(cells);
+            module.pan_law = law;
+            let mut player = player(module);
+            peaks(&mut player, 4_000)
+        };
+        let (left, right) = level(32, PanLaw::Balance);
+        let (linear, _) = level(32, PanLaw::Linear);
+        assert!((left - right).abs() < 0.01 * left, "{left} {right}");
+        assert!((left - 2.0 * linear).abs() < 0.02 * left, "{left} {linear}");
+        let (left, right) = level(16, PanLaw::Balance);
+        assert!((right / left - 0.5).abs() < 0.03, "{left} {right}");
     }
 }
