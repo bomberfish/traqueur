@@ -58,8 +58,8 @@ more.
 | Core corpus, all formats | 197 / 246 |
 | DigiBooster Pro | 81 / 88 (every real song) |
 | Digitrakker | 17 / 35 (every real song) |
-| OctaMED | 66 / 101 |
-| DigiBooster 1 | 58 / 73 |
+| OctaMED | 73 / 101 |
+| DigiBooster 1 | 73 / 73 |
 
 What the core corpus misses are:
 
@@ -72,14 +72,14 @@ loader tests.
 
 ### OctaMED, with libxmp deciding
 
-For the real OctaMED songs where piste and libopenmpt part ways, libxmp
+For the three OctaMED files where piste and libopenmpt part ways, libxmp
 was asked for a third opinion. libxmp is another independent player, not
 the original. Both players were scored against libxmp on sixth-octave
 spectra:
 
 - **Agrees with piste:** mmd3-4ch_theme, by a wide margin (0.965 against
   0.835).
-- **Neither:** the other eight songs score alike (within 0.02) for both
+- **Neither:** the other two score alike (within 0.02) for both
   players.
 - **Agrees with libopenmpt:** none.
 
@@ -98,8 +98,9 @@ libopenmpt differ (below 0.95):
     both players.
 
 One DigiBooster 1 song, where libxmp and libopenmpt agreed against
-piste, led to a fix: DigiBooster's own vibrato wave. That fix lifted
-eight DigiBooster 1 files.
+piste, led to two fixes. DigiBooster 1 now plays vibrato on its own wave,
+and only ProTracker's own MODs take ProTracker's period table. Every
+DigiBooster 1 file now matches.
 
 ## Speed
 
