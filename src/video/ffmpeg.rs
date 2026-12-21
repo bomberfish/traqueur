@@ -292,7 +292,7 @@ mod tests {
         let prores = VideoConfig { codec: VideoCodec::Prores, ..options };
         let args = encoder_args("prores_videotoolbox", &prores);
         assert!(args.windows(2).any(|pair| pair == ["-profile:v", "2"]));
-        assert!(!args.contains(&"-g".to_string()));
+        assert!(!args.iter().any(|arg| arg == "-g"));
         assert!(filter("prores_videotoolbox").contains("p210le"));
     }
 }

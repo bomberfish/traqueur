@@ -363,11 +363,11 @@ pub fn to_yuv(pixmap: &Pixmap, chroma: Chroma, out: &mut Vec<u8>) {
         (data[index] as f32, data[index + 1] as f32, data[index + 2] as f32)
     };
     out.clear();
-    out.extend(data.chunks_exact(4).map(|pixel| y_of(pixel[0] as f32, pixel[1] as f32, pixel[2] as f32)));
+    out.extend(data.as_chunks::<4>().0.iter().map(|[r, g, b, _]| y_of(*r as f32, *g as f32, *b as f32)));
     match chroma {
         Chroma::Full => {
-            out.extend(data.chunks_exact(4).map(|pixel| cb_of(pixel[0] as f32, pixel[1] as f32, pixel[2] as f32)));
-            out.extend(data.chunks_exact(4).map(|pixel| cr_of(pixel[0] as f32, pixel[1] as f32, pixel[2] as f32)));
+            out.extend(data.as_chunks::<4>().0.iter().map(|[r, g, b, _]| cb_of(*r as f32, *g as f32, *b as f32)));
+            out.extend(data.as_chunks::<4>().0.iter().map(|[r, g, b, _]| cr_of(*r as f32, *g as f32, *b as f32)));
         }
         Chroma::Quarter => {
             // The average of each 2 x 2 block, at its centre (as MPEG-1
