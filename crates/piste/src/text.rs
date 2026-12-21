@@ -36,10 +36,13 @@ pub fn effect_letter(format: Format, cell: &Cell) -> Option<u8> {
             // show as a question mark.)
             (cell.effect != 0 || cell.param != 0).then(|| LETTERS.get(cell.effect as usize).copied().unwrap_or(b'?'))
         }
-        // 28 is `\`, OpenMPT's sliding `Zxx`.
-        Format::S3m | Format::It => {
-            ((1..=26).contains(&cell.effect) || cell.effect == 28).then(|| b'@' + cell.effect)
-        }
+        // 28 is `\`, OpenMPT's sliding `Zxx`; effects beyond the letters
+        // that converted formats use show as a question mark.
+        Format::S3m | Format::It => match cell.effect {
+            1..=26 | 28 => Some(b'@' + cell.effect),
+            crate::module::EFFECT_NOTE_SLIDE_UP.. => Some(b'?'),
+            _ => None,
+        },
     }
 }
 
@@ -96,6 +99,8 @@ pub fn format_cell(format: Format, cell: &Cell) -> ([u8; CELL_WIDTH], [Class; CE
         VolCmd::TonePorta => Some(b'g'),
         VolCmd::PortaUp => Some(b'f'),
         VolCmd::PortaDown => Some(b'e'),
+        // OpenMPT's letter for it.
+        VolCmd::Offset => Some(b'o'),
     };
     if let Some(letter) = letter {
         text[6] = letter;

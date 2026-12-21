@@ -45,6 +45,8 @@ fn load_asylum(data: &[u8]) -> Result<Module> {
     let rules = Rules { pan7: true, ..Rules::new(Format::Mod) };
     let mut module = Module::new(rules.family);
     module.type_name = "amf".to_string();
+    // A pattern loop waits for any other channel's to finish.
+    module.one_loop_at_a_time = true;
     module.format_name = "ASYLUM Music Format".to_string();
     module.channels = ASYLUM_CHANNELS;
     module.channel_settings = (0..ASYLUM_CHANNELS)
@@ -286,6 +288,8 @@ fn load_dsmi(data: &[u8]) -> Result<Module> {
         module.format_name = format!("DSMI Advanced Music Format v{version}");
         module.title = decode_text(title);
     }
+    // A pattern loop waits for any other channel's to finish.
+    module.one_loop_at_a_time = true;
     module.channels = channels;
     module.channel_settings = (0..channels)
         .map(|channel| ChannelSetting { pan: if channel & 1 != 0 { 0xC0 } else { 0x40 }, ..ChannelSetting::default() })

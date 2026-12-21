@@ -88,9 +88,8 @@ fn read_event(event: &mut Event, source: &mut Reader, version: u8) -> (usize, (C
     let wide_offset = |event: &mut Event, offset: u32| {
         (event.cmd, event.param) = (Cmd::Offset, offset as u8);
         if offset > 0xFF {
-            // The high part would go in the volume column, which has no
-            // such command here.
-            (event.vol_cmd, event.vol) = (VolCmd::None, 0);
+            // The high part goes in the volume column.
+            (event.vol_cmd, event.vol) = (VolCmd::Offset, (offset >> 8) as u8);
         }
     };
     if first.0 == Cmd::Offset && second.0 == Cmd::Offset {
@@ -166,6 +165,8 @@ pub fn load(data: &[u8]) -> Result<Module> {
     module.title = padded_text(title);
     module.old_effects = true;
     module.compatible_gxx = true;
+    // A tone portamento goes on until the next note.
+    module.glide_carry = crate::module::GlideCarry::UntilNote;
     let lines: Vec<String> = reader.bytes(message_lines * 32)?.chunks(32).map(padded_text).collect();
     module.message = lines.join("\n").trim_end().to_string();
 
@@ -295,7 +296,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::module::{NOTE_OFF, ORDER_SKIP};
+    use crate::module::ORDER_SKIP;
 
     /// One channel, one pattern, one looped 8-bit sample, version 1.6.
     fn demo() -> Vec<u8> {
@@ -340,6 +341,7 @@ mod tests {
     fn loads_a_small_file() {
         let module = load(&demo()).unwrap();
         assert_eq!(module.type_name, "ult");
+        assert_eq!(module.glide_carry, crate::module::GlideCarry::UntilNote);
         assert_eq!(module.tracker, "UltraTracker 1.6");
         assert_eq!(module.title, "demo");
         assert_eq!(module.message, "a line");
@@ -352,8 +354,9 @@ mod tests {
         let cell = cells[0];
         assert_eq!((cell.note, cell.instrument, cell.vol_cmd, cell.vol), (61, 1, VolCmd::Volume, 32));
         assert_eq!((cell.effect, cell.param), (6, 0x10));
-        // "Release the loop" is a note off.
-        assert_eq!((cells[1].note, cells[2].note), (NOTE_OFF, NOTE_OFF));
+        // "Release the loop" is a key-off on the first tick.
+        let key_off = (crate::module::NOTE_NONE, crate::module::EFFECT_KEY_OFF);
+        assert_eq!([(cells[1].note, cells[1].effect), (cells[2].note, cells[2].effect)], [key_off, key_off]);
         // A break to row 40 and a speed: the break is the weightier, and
         // the speed finds no other channel to go to.
         assert_eq!((cells[3].effect, cells[3].param), (3, 40));
@@ -377,6 +380,10 @@ mod tests {
         // Two offsets make one fine offset.
         let (cell, _) = event([0, 0, 0x99, 0x80, 0x10]);
         assert_eq!((cell.cmd, cell.param), (Cmd::Offset, 0x42));
+        // An offset past 0xFF00 frames keeps its high part in the volume
+        // column.
+        let (cell, _) = event([0, 0, 0x09, 0x80, 0x00]);
+        assert_eq!((cell.cmd, cell.param, cell.vol_cmd, cell.vol), (Cmd::Offset, 0x00, VolCmd::Offset, 2));
         // Vibrato continuing with a volume slide: one effect.
         let (cell, _) = event([0, 0, 0xA4, 0x00, 0x20]);
         assert_eq!((cell.cmd, cell.param, cell.vol_cmd), (Cmd::VibratoVol, 0x20, VolCmd::None));

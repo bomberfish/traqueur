@@ -485,6 +485,7 @@ impl Cmd {
             11 => (VolCmd::TonePorta, self.vol),
             12 => (VolCmd::PortaUp, self.vol),
             13 => (VolCmd::PortaDown, self.vol),
+            VOL_OFFSET if format != Format::Xm => (VolCmd::Offset, self.vol),
             _ => (VolCmd::None, 0),
         };
         // In files of the three older trackers a pattern break's row is
@@ -502,6 +503,17 @@ impl Cmd {
                 letter => Some((letter, param)),
             },
             Format::Mod | Format::Xm => self.fx.number().map(|number| (number, param)),
+        };
+        // Key-off is only FastTracker's letter; elsewhere it is an effect
+        // of its own, on the first tick whatever its parameter. Playing
+        // backwards has effects of its own too.
+        let stored = match (format, self.fx) {
+            (Format::Mod | Format::S3m | Format::It, Fx::KeyOff) => Some((crate::module::EFFECT_KEY_OFF, 0)),
+            (Format::Mod | Format::S3m | Format::It, Fx::S3mCmdEx) if matches!(param, 0x9E | 0x9F) => {
+                Some((crate::module::EFFECT_PLAY_BACKWARDS, param & 1))
+            }
+            (Format::Mod | Format::S3m | Format::It, Fx::ReverseOffset) => Some((crate::module::EFFECT_REVERSE_OFFSET, param)),
+            _ => stored,
         };
         let (effect, param) = match stored {
             Some(pair) => pair,
@@ -620,7 +632,10 @@ mod tests {
         let it = cmd.to_cell(Format::It);
         assert_eq!((it.vol_cmd, it.vol, it.effect, it.param), (VolCmd::Volume, 64, 0, 0));
         let cmd = Cmd { vol_cmd: VOL_OFFSET, vol: 3, fx: Fx::Finetune, param: 0x90, ..Cmd::default() };
-        assert!(cmd.to_cell(Format::It).is_empty());
+        assert!(cmd.to_cell(Format::Xm).is_empty());
+        // The volume column's offset, outside FastTracker's family.
+        let it = cmd.to_cell(Format::It);
+        assert_eq!((it.vol_cmd, it.vol, it.effect, it.param), (VolCmd::Offset, 3, 0, 0));
         // A pattern break to row 32, as each family writes it.
         let cmd = Cmd { fx: Fx::PatternBreak, param: 32, ..Cmd::default() };
         assert_eq!((cmd.to_cell(Format::It).effect, cmd.to_cell(Format::It).param), (3, 32));

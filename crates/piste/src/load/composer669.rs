@@ -2,8 +2,7 @@
 //!
 //! Eight channels, 64-row patterns, and a handful of effects that work in
 //! hertz rather than in periods or semitones. Notes play at their exact
-//! pitch; the slides are written as the nearest Impulse Tracker slides,
-//! which is an approximation (see [`slide`]).
+//! pitch, and slides add hertz.
 
 use crate::load::common::{Cmd, Grid, MAX_PADDING, Retry, Rules, orders, padded_text, read_sample};
 use crate::load::reader::{LoadError, Pcm, Reader, Result, decode_text};
@@ -15,14 +14,6 @@ const CHANNELS: usize = 8;
 const ROWS: usize = 64;
 const PATTERN_LENGTH: usize = ROWS * CHANNELS * 3;
 
-/// A slide of `hertz` per tick as a linear slide's parameter (sixteenths
-/// of a semitone per tick). The two only agree at one pitch, taken here
-/// to be that of C-5; and Composer 669 slides on all of a row's ticks,
-/// its usual speed being 4, where the linear slide leaves out the first.
-fn slide(hertz: f64) -> u8 {
-    let sixteenths = 12.0 * 16.0 * (1.0 + hertz / 8363.0).log2();
-    (sixteenths * 4.0 / 3.0).round().clamp(1.0, 223.0) as u8
-}
 
 pub fn load(data: &[u8]) -> Result<Module> {
     let mut reader = Reader::new(data);
@@ -56,6 +47,8 @@ pub fn load(data: &[u8]) -> Result<Module> {
     let rules = Rules::new(Format::It);
     let mut module = Module::new(rules.family);
     module.type_name = "669".to_string();
+    // A pattern loop waits for any other channel's to finish.
+    module.one_loop_at_a_time = true;
     module.format_name = "Composer 669".to_string();
     module.tracker = if extended { "UNIS 669" } else { "Composer 669" }.to_string();
     // The message's first line serves as the title.
@@ -71,6 +64,13 @@ pub fn load(data: &[u8]) -> Result<Module> {
     module.linear_slides = true;
     module.old_effects = true;
     module.compatible_gxx = true;
+    // A slide goes on until the next note or effect.
+    module.glide_carry = crate::module::GlideCarry::UntilNoteOrEffect;
+    // Slides add hertz, the same number whatever the pitch, on every tick
+    // of a row; the vibrato is a jump up and back every other tick.
+    module.slide_hertz = Some((5, 1));
+    module.fast_portamentos = true;
+    module.vibrato = crate::module::Vibrato::Alternating { hertz: 167 };
     // Markers are kept inside the list, which is always this long.
     module.orders = orders(order_bytes, Some(0xFF), Some(0xFE));
     if order_bytes[restart] < pattern_count as u8 {
@@ -123,10 +123,11 @@ pub fn load(data: &[u8]) -> Result<Module> {
                 effect[channel] = 0xFF;
             }
             (event.cmd, event.param) = match command {
-                // Slides of 80 Hz a tick; towards a note, of 40 Hz.
-                0 => (Cmd::PortaUp, slide(80.0 * param as f64)),
-                1 => (Cmd::PortaDown, slide(80.0 * param as f64)),
-                2 => (Cmd::TonePorta, slide(40.0 * param as f64)),
+                // Slides of 80 Hz a tick; towards a note, of 40 Hz (a
+                // unit of slide being 5 Hz here).
+                0 => (Cmd::PortaUp, param * 4),
+                1 => (Cmd::PortaDown, param * 4),
+                2 => (Cmd::TonePorta, param * 2),
                 // Raises the sample's rate by 80 Hz a step: not reproduced.
                 3 => (Cmd::S3mEx, 0x20 | param),
                 4 => (Cmd::Vibrato, param | param << 4),
@@ -208,14 +209,19 @@ mod tests {
         assert_eq!(module.title, "a title");
         assert_eq!(module.message, "a title\nsecond line");
         assert_eq!((module.channels, module.initial_speed, module.initial_tempo), (8, 4, 78));
+        assert_eq!(module.glide_carry, crate::module::GlideCarry::UntilNoteOrEffect);
         assert_eq!(module.orders, vec![0]);
         assert_eq!((module.channel_settings[0].pan, module.channel_settings[1].pan), (0x30, 0xD0));
         let cells = &module.patterns[0].cells;
         let cell = cells[0];
         assert_eq!((cell.note, cell.instrument, cell.vol_cmd, cell.vol), (49, 2, VolCmd::Volume, 64));
         assert_eq!((cell.effect, cell.param), (17, 3));
-        // 160 Hz a tick, near enough.
-        assert_eq!((cells[1].effect, cells[1].param), (6, 7));
+        // 160 Hz a tick: 32 units of 5 Hz.
+        assert_eq!((cells[1].effect, cells[1].param), (6, 8));
+        assert_eq!(module.slide_hertz, Some((5, 1)));
+        assert!(module.one_loop_at_a_time);
+        assert_eq!(module.vibrato, crate::module::Vibrato::Alternating { hertz: 167 });
+        assert!(module.fast_portamentos);
         assert_eq!((cells[2].effect, cells[2].param), (16, 0xF4));
         // The pattern's speed, in the first channel without an effect.
         assert_eq!((cells[3].effect, cells[3].param), (1, 5));

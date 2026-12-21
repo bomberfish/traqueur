@@ -11,7 +11,7 @@
 //! that both show the same patterns.
 
 use crate::load::reader::Pcm;
-use crate::module::{Cell, ChannelSetting, NOTE_OFF, VolCmd};
+use crate::module::{Cell, ChannelSetting, VolCmd};
 
 /// A cursor that never fails: reading past the end yields zeros and does
 /// not move, which is how truncated chunked files are best read.
@@ -569,12 +569,8 @@ impl Event {
                 }
                 self.set_fx(Fx::None, 0);
             }
-            Fx::KeyOff => {
-                if self.param == 0 && self.note == 0 {
-                    self.note = NOTE_OFF;
-                }
-                self.set_fx(Fx::None, 0);
-            }
+            // Whatever its parameter, on the first tick.
+            Fx::KeyOff => self.param = 0,
             Fx::ExtraFinePorta => {
                 let value = self.param & 0x0F;
                 match self.param >> 4 {
@@ -610,25 +606,30 @@ impl Event {
             Fx::GlobalVolSlide => 23,
             Fx::Panning => 24,
             Fx::Panbrello => 25,
+            Fx::NoteSlideUp => crate::module::EFFECT_NOTE_SLIDE_UP,
+            Fx::NoteSlideDown => crate::module::EFFECT_NOTE_SLIDE_DOWN,
+            Fx::KeyOff => crate::module::EFFECT_KEY_OFF,
+            Fx::Reverse => crate::module::EFFECT_REVERSE_SAMPLE,
             // No letter, or (echo macros) one that would mean something
             // else to the player.
             Fx::None
             | Fx::Volume
             | Fx::ModEx
-            | Fx::KeyOff
             | Fx::ExtraFinePorta
             | Fx::EnvelopePosition
             | Fx::Macro
             | Fx::Dummy
-            | Fx::NoteSlideUp
-            | Fx::NoteSlideDown
-            | Fx::Echo
-            | Fx::Reverse => 0,
+            | Fx::Echo => 0,
+        };
+        // Scream Tracker's `S9F` and `S9E`, as libopenmpt plays them.
+        let (effect, param) = match (effect, self.param) {
+            (19, 0x9E | 0x9F) => (crate::module::EFFECT_PLAY_BACKWARDS, self.param & 1),
+            _ => (effect, self.param),
         };
         let (vol_cmd, vol) = self.volume_column();
         // A parameter with no effect beside it is kept, as libopenmpt keeps
         // it; the parameter of an effect that was dropped is not.
-        let param = if effect == 0 && self.fx != Fx::None { 0 } else { self.param };
+        let param = if effect == 0 && self.fx != Fx::None { 0 } else { param };
         Cell { note: self.note, instrument: self.instrument, vol_cmd, vol, effect, param }
     }
 
@@ -654,6 +655,8 @@ impl Event {
             Fx::ModEx => (14, self.param),
             Fx::Speed => (15, self.param.min(0x1F)),
             Fx::Tempo => (15, self.param.max(0x20)),
+            Fx::KeyOff => (crate::module::EFFECT_KEY_OFF, 0),
+            Fx::Reverse => (crate::module::EFFECT_REVERSE_SAMPLE, self.param),
             _ => (0, 0),
         };
         let (vol_cmd, vol) = self.volume_column();

@@ -2,9 +2,10 @@
 //! and what they do on the first tick of a row and on the ticks after.
 
 use super::{Player, recall};
-use crate::module::{FirstTick, Format, NewNoteAction, VolCmd};
+use crate::module::{Arpeggio, FirstTick, Format, GlideCarry, NewNoteAction, VolCmd};
 use crate::quirks::Quirk;
 use crate::song::{Song, TEMPO_UNIT};
+use crate::wave::Layout;
 use crate::tables::{IT_VOLUME_PORTA, hertz_linear_slide, hertz_slide, modplug_slide, retrigger_volume, waveform};
 
 /// An effect, whichever format wrote it.
@@ -89,6 +90,16 @@ pub(super) enum Fx {
     MegaArpeggio(u8),
     /// A tempo of any size: see [`EFFECT_TEMPO`](crate::module::EFFECT_TEMPO).
     WideTempo(u8),
+    /// A slide by whole semitones, up or down, starting the sample over
+    /// at each step or not: see
+    /// [`EFFECT_NOTE_SLIDE_UP`](crate::module::EFFECT_NOTE_SLIDE_UP).
+    NoteSlide { parameter: u8, up: bool, retrigger: bool },
+    /// See [`EFFECT_PLAY_BACKWARDS`](crate::module::EFFECT_PLAY_BACKWARDS).
+    PlayBackwards(bool),
+    /// See [`EFFECT_REVERSE_OFFSET`](crate::module::EFFECT_REVERSE_OFFSET).
+    ReverseOffset(u8),
+    /// See [`EFFECT_REVERSE_SAMPLE`](crate::module::EFFECT_REVERSE_SAMPLE).
+    ReverseSample(u8),
 }
 
 /// The fastest tempo an effect can ask for.
@@ -129,6 +140,28 @@ fn decode_special(parameter: u8) -> Fx {
 /// Turns a format's effect number and parameter into an [`Fx`].
 pub(super) fn decode(format: Format, effect: u8, parameter: u8) -> Fx {
     let bcd = (parameter >> 4) * 10 + (parameter & 15);
+    if format != Format::Xm {
+        use crate::module::{
+            EFFECT_NOTE_SLIDE_DOWN, EFFECT_NOTE_SLIDE_DOWN_RETRIGGER, EFFECT_NOTE_SLIDE_UP, EFFECT_NOTE_SLIDE_UP_RETRIGGER,
+        };
+        let (up, retrigger) = match effect {
+            EFFECT_NOTE_SLIDE_UP => (true, false),
+            EFFECT_NOTE_SLIDE_DOWN => (false, false),
+            EFFECT_NOTE_SLIDE_UP_RETRIGGER => (true, true),
+            EFFECT_NOTE_SLIDE_DOWN_RETRIGGER => (false, true),
+            _ => (false, false),
+        };
+        if (EFFECT_NOTE_SLIDE_UP..=EFFECT_NOTE_SLIDE_DOWN_RETRIGGER).contains(&effect) {
+            return Fx::NoteSlide { parameter, up, retrigger };
+        }
+        match effect {
+            crate::module::EFFECT_KEY_OFF => return Fx::KeyOff(0),
+            crate::module::EFFECT_PLAY_BACKWARDS => return Fx::PlayBackwards(parameter != 0),
+            crate::module::EFFECT_REVERSE_OFFSET => return Fx::ReverseOffset(parameter),
+            crate::module::EFFECT_REVERSE_SAMPLE => return Fx::ReverseSample(parameter),
+            _ => {}
+        }
+    }
     match format {
         Format::Mod | Format::Xm => {
             let extended = format == Format::Xm;
@@ -393,6 +426,15 @@ impl Player {
                 return;
             }
         }
+        if (1..=120).contains(&cell.note) {
+            // A note turns a sample reversed to the end forwards again, on
+            // its channel and the other of the pair.
+            for which in [channel, channel ^ 1] {
+                if self.channels.get(which).is_some_and(|state| state.reversed_until_note) {
+                    self.play_backwards(song, which, false);
+                }
+            }
+        }
         self.trigger(song, channel);
         self.first_tick(song, channel);
     }
@@ -540,7 +582,7 @@ impl Player {
                 // Scream Tracker keeps one loop for the whole song, not one
                 // a channel.
                 let modplug_loops = self.quirks.has(Quirk::ModPlugLoops);
-                let waits = self.quirks.has(Quirk::OneLoopAtATime)
+                let waits = (self.quirks.has(Quirk::OneLoopAtATime) || module.one_loop_at_a_time)
                     && self.channels.iter().enumerate().any(|(other, state)| other != channel && state.loop_count != 0);
                 let state = if format == Format::S3m { &mut self.channels[0] } else { &mut self.channels[channel] };
                 let mut jump = false;
@@ -617,6 +659,13 @@ impl Player {
             {
                 self.retrigger(song, channel)
             }
+            Fx::PlayBackwards(on) => self.play_backwards(song, channel, on),
+            Fx::ReverseOffset(p) => self.reverse_offset(song, channel, p),
+            Fx::ReverseSample(p) => {
+                let layout = if p == 0 { Layout::Whole } else { Layout::Bouncing };
+                self.reverse_whole(song, channel, layout, 0);
+                self.channels[channel].reversed_until_note = true;
+            }
             Fx::EnvelopePosition(p) => {
                 let voice = &mut self.voices[channel];
                 voice.volume_envelope.tick = p as u16;
@@ -675,6 +724,27 @@ impl Player {
         if format == Format::It {
             self.panbrello_offset(channel);
         }
+        if let Fx::Arpeggio(parameter) = fx {
+            if module.arpeggio != Arpeggio::Family {
+                self.held_arpeggio(song, channel, parameter);
+            }
+        }
+        if let Fx::NoteSlide { parameter, up, retrigger } = fx {
+            let state = &mut self.channels[channel];
+            if parameter & 0xF0 != 0 {
+                state.mem_note_slide = parameter & 0xF0 | state.mem_note_slide & 0x0F;
+            }
+            if parameter & 0x0F != 0 {
+                state.mem_note_slide = state.mem_note_slide & 0xF0 | parameter & 0x0F;
+            }
+            state.note_slide_countdown = state.mem_note_slide >> 4;
+            if module.note_slides_on_first_tick {
+                self.note_slide_step(song, channel, up, retrigger);
+            }
+        }
+        if module.glide_carry != GlideCarry::None {
+            self.carry_glide(module, channel);
+        }
         if module.fast_portamentos {
             self.first_tick_portamento(module, channel);
         }
@@ -704,6 +774,37 @@ impl Player {
         }
         if format == Format::It && state.cell.vol_cmd == VolCmd::TonePorta {
             glide(state, state.mem_tone_porta, rule);
+        }
+    }
+
+    /// A row's first tick, in a song whose slides go on after their rows:
+    /// which one goes on from here, and its first step if slides move on
+    /// this tick.
+    fn carry_glide(&mut self, module: &crate::module::Module, channel: usize) {
+        let state = &mut self.channels[channel];
+        let cell = state.cell;
+        let every_slide = module.glide_carry == GlideCarry::UntilNoteOrEffect;
+        if (1..=120).contains(&cell.note) || (every_slide && cell.effect != 0) {
+            state.carried = None;
+        }
+        match state.fx {
+            _ if gliding(state) => state.carried = Some(Fx::TonePorta(0)),
+            fx @ (Fx::PortaUp(_) | Fx::PortaDown(_)) if every_slide => state.carried = Some(fx),
+            _ if state.carried.is_some() && module.fast_portamentos => self.carried_glide_step(module, channel),
+            _ => {}
+        }
+    }
+
+    /// A step of a slide carried on from an earlier row.
+    fn carried_glide_step(&mut self, module: &crate::module::Module, channel: usize) {
+        let rule = self.slides(module);
+        let glide = if module.format == Format::It { super::impulse::glide } else { tone_porta };
+        let state = &mut self.channels[channel];
+        match state.carried {
+            Some(Fx::PortaUp(p)) => state.period = bend(state.period, p as i32 * 4, rule),
+            Some(Fx::PortaDown(p)) => state.period = bend(state.period, -(p as i32 * 4), rule),
+            Some(_) => glide(state, state.mem_tone_porta, rule),
+            None => {}
         }
     }
 
@@ -857,6 +958,7 @@ impl Player {
                 state.pan = (state.pan + step).clamp(0, 255);
             }
             Fx::MegaArpeggio(p) => state.mega_arpeggio(p),
+            Fx::Arpeggio(p) if module.arpeggio != Arpeggio::Family => self.held_arpeggio(song, channel, p),
             Fx::Arpeggio(p) => {
                 state.mega_position = p;
                 // FastTracker counts its ticks down, which turns the usual
@@ -910,14 +1012,123 @@ impl Player {
                     self.key_off(song, channel);
                 }
             }
+            Fx::ReverseOffset(p) => self.reverse_offset(song, channel, p),
+            Fx::NoteSlide { up, retrigger, .. } => {
+                let state = &mut self.channels[channel];
+                let due = if module.note_slides_on_first_tick {
+                    state.mem_note_slide >> 4 == 1
+                } else {
+                    state.note_slide_countdown = state.note_slide_countdown.wrapping_sub(1);
+                    state.note_slide_countdown == 0
+                };
+                if due {
+                    self.note_slide_step(song, channel, up, retrigger);
+                }
+            }
             _ => {}
         }
         if format == Format::It {
             self.panbrello_offset(channel);
         }
+        let state = &self.channels[channel];
+        if state.carried.is_some() && !gliding(state) && !matches!(fx, Fx::PortaUp(_) | Fx::PortaDown(_)) {
+            self.carried_glide_step(module, channel);
+        }
 
         let period = self.clamp_period(module, self.channels[channel].period);
         self.channels[channel].period = period;
+    }
+
+    /// Turns a channel's sounding note backwards or forwards.
+    pub(super) fn play_backwards(&mut self, song: &Song, channel: usize, on: bool) {
+        self.channels[channel].reversed_until_note = false;
+        let voice = &mut self.voices[channel];
+        let Some(prepared) = song.waves.get(voice.sample).filter(|prepared| prepared.has_reversed()) else { return };
+        if !voice.active {
+            return;
+        }
+        if on && voice.layout == Layout::Forwards {
+            start_backwards(song, voice);
+        } else if !on && voice.layout != Layout::Forwards {
+            voice.cursor.position = prepared.turn_around(voice.cursor.position, voice.layout, Layout::Forwards);
+            voice.layout = Layout::Forwards;
+        }
+    }
+
+    /// Polytracker's reversed offset: the whole sample backwards from so
+    /// far before its end.
+    fn reverse_offset(&mut self, song: &Song, channel: usize, parameter: u8) {
+        self.channels[channel].reversed_until_note = false;
+        self.reverse_whole(song, channel, Layout::Whole, (parameter as u64) << 8);
+    }
+
+    /// The sounding note plays its whole sample backwards from `from`
+    /// frames before its end.
+    fn reverse_whole(&mut self, song: &Song, channel: usize, layout: Layout, from: u64) {
+        let voice = &mut self.voices[channel];
+        let Some(prepared) = song.waves.get(voice.sample).filter(|prepared| prepared.has_reversed()) else { return };
+        if !voice.active || prepared.frames == 0 {
+            return;
+        }
+        voice.layout = layout;
+        voice.in_sustain = false;
+        voice.cursor.position = from.min(prepared.frames as u64 - 1) << crate::mixer::FRAC_BITS;
+    }
+
+    /// A tick of an arpeggio that plays its notes outright, in a format
+    /// whose arpeggio is not its family's.
+    fn held_arpeggio(&mut self, song: &Song, channel: usize, parameter: u8) {
+        let module = &song.module;
+        let tick = self.tick;
+        let (step, on_base) = match module.arpeggio {
+            Arpeggio::HeldFromSecond => ((tick + 2) % 3, true),
+            Arpeggio::HeldSoundFx => ((if tick > 3 { tick ^ 3 } else { tick }) % 3, false),
+            _ => (tick % 3, true),
+        };
+        let offset = match step {
+            1 => parameter >> 4,
+            2 => parameter & 15,
+            _ => 0,
+        };
+        if offset == 0 && !on_base {
+            return;
+        }
+        let state = &self.channels[channel];
+        let Some(sample) = module.samples.get(state.sample) else { return };
+        let note = state.note.saturating_add(offset).min(120);
+        if let Some(period) = self.note_period(module, note, sample, state.c5_speed, state.finetune) {
+            let period = self.clamp_period(module, period);
+            self.channels[channel].period = period;
+        }
+    }
+
+    /// One step of a note slide: the pitch moves to the note so many
+    /// semitones from the one nearest below it.
+    fn note_slide_step(&mut self, song: &Song, channel: usize, up: bool, retrigger: bool) {
+        let module = &song.module;
+        let state = &self.channels[channel];
+        let Some(sample) = module.samples.get(state.sample) else { return };
+        let (c5_speed, finetune, period) = (state.c5_speed, state.finetune, state.period);
+        let period_of = |note: i32| self.note_period(module, note as u8, sample, c5_speed, finetune);
+        // The lowest note whose period is no longer than the channel's.
+        let (mut low, mut high) = (1i32, 121i32);
+        while low < high {
+            let middle = (low + high) / 2;
+            match period_of(middle) {
+                Some(at) if at <= period => high = middle,
+                _ => low = middle + 1,
+            }
+        }
+        let steps = (state.mem_note_slide & 0x0F) as i32;
+        let note = (low + if up { steps } else { -steps }).clamp(1, 120);
+        let Some(period) = period_of(note) else { return };
+        let period = self.clamp_period(module, period);
+        let state = &mut self.channels[channel];
+        state.period = period;
+        state.note_slide_countdown = state.mem_note_slide >> 4;
+        if retrigger {
+            self.retrigger(song, channel);
+        }
     }
 
     fn vibrato(&mut self, song: &Song, channel: usize, fine: bool) {
@@ -974,7 +1185,12 @@ impl Player {
         }
         let voice = &mut self.voices[channel];
         if !voice.active {
-            return;
+            // A note that played to its end, where that is no obstacle.
+            let ended = voice.foreground && !voice.dying && song.waves.get(voice.sample).is_some();
+            if !(ended && song.module.retrigger_restarts_ended_notes) {
+                return;
+            }
+            voice.active = true;
         }
         voice.cursor.position = 0;
         voice.in_sustain = !voice.key_off && song.waves.get(voice.sample).is_some_and(|wave| wave.sustain.is_some());
@@ -1027,12 +1243,19 @@ pub(super) enum Slides {
     Hertz,
     /// Impulse Tracker's linear slides, on hertz held the same way.
     HertzLinear,
+    /// So many hertz to a unit of slide, numerator over denominator, on
+    /// hertz held the same way.
+    HertzSteps(u32, u32),
 }
 
 /// A period after a pitch slide of `amount` (positive raises the pitch).
 pub(super) fn bend(period: i32, amount: i32, rule: Slides) -> i32 {
     match rule {
         Slides::Periods => period - amount,
+        Slides::HertzSteps(numerator, denominator) => {
+            let hertz = amount as i64 * numerator as i64 / denominator.max(1) as i64;
+            (period as i64 - hertz).clamp(-(i32::MAX as i64), -1) as i32
+        }
         Slides::ModPlug => modplug_slide(period, amount),
         Slides::Hertz => hertz_slide(period, amount),
         Slides::HertzLinear => hertz_linear_slide(period, amount),
@@ -1069,6 +1292,25 @@ const MEGA_ARPEGGIO: [[u8; 16]; 16] = [
     [0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4],
 ];
 
+/// Turns a voice playing forwards round to play backwards, where it is;
+/// from its first frame, from the end of its sample, or of its loop.
+fn start_backwards(song: &Song, voice: &mut super::voice::Voice) {
+    let Some(prepared) = song.waves.get(voice.sample).filter(|prepared| prepared.has_reversed()) else { return };
+    let position = voice.cursor.position;
+    voice.cursor.position = if position == 0 {
+        (prepared.wave(false, Layout::Backwards).loop_start as u64) << crate::mixer::FRAC_BITS
+    } else {
+        prepared.turn_around(position, voice.layout, Layout::Backwards)
+    };
+    voice.layout = Layout::Backwards;
+    voice.in_sustain = false;
+}
+
+/// The channel's row has a tone portamento, in either column.
+fn gliding(state: &super::Channel) -> bool {
+    matches!(state.fx, Fx::TonePorta(_) | Fx::TonePortaVol(_)) || state.cell.vol_cmd == VolCmd::TonePorta
+}
+
 /// Moves a channel's pitch towards the note it is gliding to.
 pub(super) fn tone_porta(state: &mut super::Channel, amount: u8, rule: Slides) {
     let step = amount as i32 * 4;
@@ -1089,6 +1331,17 @@ mod tests {
         assert_eq!(slide(0x05, false, false, false), -5);
         assert_eq!(slide(0x35, false, false, false), 3);
         assert_eq!(slide(0x30, true, false, false), 0);
+    }
+
+    #[test]
+    fn slides_that_add_hertz() {
+        // 36318/1024 Hz a unit: a slide up of 4 units from 8363 Hz adds
+        // 141 Hz (held negated); down, it takes as much away.
+        let rule = Slides::HertzSteps(36318, 1024);
+        assert_eq!(bend(-8363, 4, rule), -8504);
+        assert_eq!(bend(-8363, -4, rule), -8222);
+        // Never through zero.
+        assert_eq!(bend(-100, -40, rule), -1);
     }
 
     #[test]

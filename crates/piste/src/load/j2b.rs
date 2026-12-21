@@ -267,7 +267,6 @@ fn unpack_pattern(mut data: Data, rows: usize, channels: usize, new: bool, cmds:
             continue;
         }
         let cmd = &mut cmds[row * channels + ((flags & 0x1F) as usize).min(channels - 1)];
-        let mut key_off = None;
         if flags & 0x80 != 0 {
             let pair = data.exact(2).unwrap_or(&[0, 0]);
             let (param, command) = (pair[0], pair[1]);
@@ -313,7 +312,6 @@ fn unpack_pattern(mut data: Data, rows: usize, channels: usize, new: bool, cmds:
                     }
                     cmd.param = (param & 0x0F) | 0xE0;
                 }
-                Fx::KeyOff => key_off = Some(param),
                 _ => {}
             }
         }
@@ -331,15 +329,6 @@ fn unpack_pattern(mut data: Data, rows: usize, channels: usize, new: bool, cmds:
             let volume = data.u8();
             let volume = if new { (volume as u32 * 64 / 127) as u8 } else { volume };
             cmd.set_vol(VolCmd::Volume, volume.min(64));
-        }
-        // Impulse Tracker has no "key off at tick": without a note of its
-        // own the cell gets a delayed note-off instead.
-        if let Some(tick) = key_off
-            && cmd.fx == Fx::KeyOff
-            && cmd.note == NOTE_NONE
-        {
-            cmd.note = NOTE_OFF;
-            cmd.set_fx(Fx::S3mCmdEx, 0xD0 | tick.min(0x0F));
         }
     }
 }
@@ -669,7 +658,8 @@ mod tests {
         assert_eq!((cell.note, cell.instrument, cell.vol_cmd, cell.vol), (61, 1, VolCmd::Volume, 64));
         assert_eq!((cell.effect, cell.param), (3, 12));
         let cell = pattern.cells[3];
-        assert_eq!((cell.note, cell.effect, cell.param), (NOTE_OFF, 19, 0xD3));
+        // A key-off at any tick acts on the first.
+        assert_eq!((cell.note, cell.effect, cell.param), (NOTE_NONE, crate::module::EFFECT_KEY_OFF, 0));
 
         assert!(module.use_instruments);
         let lead = &module.instruments[0];

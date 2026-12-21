@@ -87,6 +87,15 @@ struct Channel {
     mem_fine_vol_up: u8,
     mem_fine_vol_down: u8,
     mem_volcol_slide: u8,
+    /// The slide that goes on after its row (see `GlideCarry`): a tone
+    /// portamento, or a portamento with its parameter.
+    carried: Option<Fx>,
+    /// Its note was reversed by an effect that a note on the channel or
+    /// its partner undoes.
+    reversed_until_note: bool,
+    /// A note slide's speed and step, and the ticks to its next step.
+    mem_note_slide: u8,
+    note_slide_countdown: u8,
     /// Scream Tracker keeps one memory for nearly every effect.
     mem_shared: u8,
     high_offset: u32,
@@ -154,6 +163,16 @@ struct Channel {
     ft: fasttracker::State,
     /// Level for the interface's meters.
     level: [f32; 2],
+}
+
+/// Whether any of a module's effects play samples backwards, so that its
+/// samples need backwards layouts.
+pub(crate) fn plays_backwards(module: &Module) -> bool {
+    use crate::module::{EFFECT_PLAY_BACKWARDS, EFFECT_REVERSE_SAMPLE};
+    module.format != Format::Xm
+        && module.patterns.iter().any(|pattern| {
+            pattern.cells.iter().any(|cell| (EFFECT_PLAY_BACKWARDS..=EFFECT_REVERSE_SAMPLE).contains(&cell.effect))
+        })
 }
 
 /// Plays a [`Song`].
@@ -627,10 +646,7 @@ impl Player {
                 voice.active = false;
                 continue;
             };
-            let wave = match (&prepared.sustain, voice.in_sustain) {
-                (Some(sustain), true) => sustain,
-                _ => &prepared.main,
-            };
+            let wave = prepared.wave(voice.in_sustain, voice.layout);
             // A silent voice still moves, but need not be mixed.
             if voice.gains.is_silent() {
                 // Impulse Tracker's foreground notes run on to the end of
@@ -689,10 +705,7 @@ impl Player {
                 voice.active = false;
                 continue;
             };
-            let wave = match (&prepared.sustain, voice.in_sustain) {
-                (Some(sustain), true) => sustain,
-                _ => &prepared.main,
-            };
+            let wave = prepared.wave(voice.in_sustain, voice.layout);
             // Gains jump straight to where they were heading.
             voice.gains.left = voice.gains.target_left;
             voice.gains.right = voice.gains.target_right;
@@ -981,7 +994,9 @@ impl Player {
     }
 
     fn slides(&self, module: &Module) -> Slides {
-        if self.modplug_periods(module) {
+        if let (Some((numerator, denominator)), true) = (module.slide_hertz, self.hertz(module)) {
+            Slides::HertzSteps(numerator, denominator)
+        } else if self.modplug_periods(module) {
             Slides::ModPlug
         } else if self.hertz(module) {
             if module.linear_slides { Slides::HertzLinear } else { Slides::Hertz }
@@ -1218,8 +1233,12 @@ impl Player {
         let stacked = self.quirks.has(Quirk::StackedOffset);
         let remembered = stacked || self.quirks.has(Quirk::OffsetWithoutInstrument);
         let frames = song.sample_frames(sample_index);
-        if let Fx::Offset(_) = state.fx {
-            let mut wanted = state.high_offset + ((state.mem_offset as u32) << 8);
+        let column = (state.cell.vol_cmd == VolCmd::Offset).then(|| (state.cell.vol as u32) << 16);
+        if matches!(state.fx, Fx::Offset(_)) || column.is_some() {
+            let mut wanted = match state.fx {
+                Fx::Offset(_) => state.high_offset + ((state.mem_offset as u32) << 8) + column.unwrap_or(0),
+                _ => column.unwrap_or(0),
+            };
             let state = &mut self.channels[channel];
             if stacked {
                 // ProTracker adds the amount once as the note starts, and
@@ -1480,8 +1499,8 @@ impl Player {
                     self.protracker_swap(song, channel, sample_index, has_note);
                 }
             }
-            if module.lone_instrument_restarts_envelopes && module.use_instruments && !has_note {
-                self.lone_instrument(module, channel);
+            if module.lone_instrument_restarts_envelopes && module.use_instruments && (!has_note || glide) {
+                self.lone_instrument(module, channel, !has_note);
             }
             // An instrument number beside a sounding note starts its
             // envelopes over (FastTracker's "ghost" instruments).
@@ -1545,12 +1564,13 @@ impl Player {
         }
     }
 
-    /// An instrument number with no note, in a song where that starts the
-    /// sounding note's envelopes and fade over: the note keeps its sample,
-    /// whose default volume returns.
-    fn lone_instrument(&mut self, module: &Module, channel: usize) {
+    /// An instrument number with no note (or with one glided to), in a
+    /// song where that starts the sounding note's envelopes and fade
+    /// over: the note keeps its sample, whose default volume returns when
+    /// there is no note.
+    fn lone_instrument(&mut self, module: &Module, channel: usize, default_volume: bool) {
         let state = &mut self.channels[channel];
-        if let Some(sample) = module.samples.get(state.sample) {
+        if let Some(sample) = module.samples.get(state.sample).filter(|_| default_volume) {
             state.volume = sample.volume as i32;
         }
         let voice = &mut self.voices[channel];
@@ -2357,6 +2377,338 @@ mod tests {
         assert_eq!(pitch(&player), 2789.0);
         run(&mut player, 6);
         assert_eq!(pitch(&player), 2786.0);
+    }
+
+    #[test]
+    fn note_slides_step_by_semitones() {
+        use crate::module::{EFFECT_NOTE_SLIDE_DOWN, EFFECT_NOTE_SLIDE_UP, EFFECT_NOTE_SLIDE_UP_RETRIGGER};
+        // The note the channel's pitch stands at after the first row of
+        // C-5 beside a note slide, with or without Oktalyzer's rule.
+        let after = |format: Format, effect: u8, param: u8, first_tick: bool| {
+            let cells = vec![Cell { effect, param, ..note(61) }, Cell::default()];
+            let mut module = module(format, cells);
+            module.note_slides_on_first_tick = first_tick;
+            let mut player = Player::new(Song::new(module), 48_000);
+            run(&mut player, 6);
+            let state = &player.channels[0];
+            let sample = &player.song.module.samples[0];
+            (1..=120u8).find(|&key| player.note_period(&player.song.module, key, sample, 8363, 0) == Some(state.period))
+        };
+        for format in [Format::Mod, Format::S3m, Format::It] {
+            // Every third tick, two semitones: once in a row of six ticks.
+            assert_eq!(after(format, EFFECT_NOTE_SLIDE_UP, 0x32, false), Some(63), "{format:?}");
+            // Every tick but the first.
+            assert_eq!(after(format, EFFECT_NOTE_SLIDE_DOWN, 0x11, false), Some(56), "{format:?}");
+        }
+        // Oktalyzer: at speed 1, on every tick; otherwise once, at once.
+        assert_eq!(after(Format::It, EFFECT_NOTE_SLIDE_UP, 0x11, true), Some(67));
+        assert_eq!(after(Format::It, EFFECT_NOTE_SLIDE_DOWN, 0x53, true), Some(58));
+
+        // A step with retrigger starts the sample over.
+        let cells = vec![Cell { effect: EFFECT_NOTE_SLIDE_UP_RETRIGGER, param: 0x21, ..note(61) }, Cell::default()];
+        let mut player = Player::new(Song::new(module(Format::It, cells)), 48_000);
+        run(&mut player, 1);
+        // (Rendering plays the second tick.)
+        render(&mut player, 100);
+        assert!(player.voices[0].cursor.position > 0);
+        player.next_tick();
+        assert_eq!(player.voices[0].cursor.position, 0);
+    }
+
+    #[test]
+    fn a_retrigger_may_bring_back_a_note_that_has_ended() {
+        // A one-shot sample far shorter than a tick, retriggered every
+        // other tick (E92).
+        let play = |revive: bool| {
+            let cells = vec![Cell { effect: 14, param: 0x92, ..note(61) }, Cell::default()];
+            let mut module = module(Format::Mod, cells);
+            module.samples[0].loop_ = Loop::default();
+            module.samples[0].data.truncate(16);
+            module.retrigger_restarts_ended_notes = revive;
+            let mut player = Player::new(Song::new(module), 48_000);
+            player.set_amiga(Amiga::Off);
+            // (ProTracker's own habit would bring it back regardless.)
+            player.set_quirks(false);
+            // The first tick plays the sample out; the second has nothing.
+            render(&mut player, 1920);
+            let sounding = player.voices[0].active;
+            // The third retriggers it.
+            let (left, _) = render(&mut player, 960);
+            (sounding, left.iter().any(|sample| sample.abs() > 0.01))
+        };
+        assert_eq!(play(false), (false, false));
+        assert_eq!(play(true), (false, true));
+    }
+
+    #[test]
+    fn an_instrument_number_beside_a_glide_may_start_envelopes_over() {
+        use crate::module::{Envelope, EnvelopePoint, Instrument};
+        // An envelope that falls silent in two ticks; a second note,
+        // glided to with the instrument number beside it, a row later.
+        let level_after = |restart: bool| {
+            let cells = vec![note(49), Cell { effect: 3, param: 0xFF, ..note(54) }, Cell::default()];
+            let envelope = Envelope {
+                enabled: true,
+                points: vec![EnvelopePoint { tick: 0, value: 64 }, EnvelopePoint { tick: 2, value: 0 }],
+                ..Envelope::default()
+            };
+            let mut module = with_instrument(module(Format::Mod, cells), Instrument { volume_envelope: envelope, ..Instrument::default() });
+            module.lone_instrument_restarts_envelopes = restart;
+            let mut player = Player::new(Song::new(module), 48_000);
+            player.set_amiga(Amiga::Off);
+            render(&mut player, 960 * 7);
+            let (left, _) = render(&mut player, 960);
+            left.iter().fold(0f32, |peak, sample| peak.max(sample.abs()))
+        };
+        assert_eq!(level_after(false), 0.0);
+        assert!(level_after(true) > 0.05);
+    }
+
+    #[test]
+    fn a_tone_portamento_may_go_on_after_its_row() {
+        use crate::module::GlideCarry;
+        // C-5, then a slow glide to C-6, then rows with no glide of their
+        // own: a volume, and then a note of its own or another effect.
+        let glide = Cell { effect: 7, param: 0x01, ..note(73) };
+        let volume = Cell { vol_cmd: VolCmd::Volume, vol: 40, ..Cell::default() };
+        let period_after = |carry: GlideCarry, last: Cell| {
+            let cells = vec![note(61), glide, volume, last, Cell::default()];
+            let mut module = module(Format::It, cells);
+            module.glide_carry = carry;
+            let mut player = Player::new(Song::new(module), 48_000);
+            let mut periods = Vec::new();
+            for _ in 0..5 {
+                run(&mut player, 6);
+                periods.push(player.channels[0].period);
+            }
+            periods
+        };
+        let speed = Cell { effect: 1, param: 6, ..Cell::default() };
+        // Without carrying, the pitch rests once the glide's row is over.
+        let held = period_after(GlideCarry::None, Cell::default());
+        assert!(held[1] < held[0] && held[2] == held[1] && held[4] == held[1], "{held:?}");
+        // Carried on through rows without a note...
+        let carried = period_after(GlideCarry::UntilNote, speed);
+        assert!(carried[2] < carried[1] && carried[3] < carried[2] && carried[4] < carried[3], "{carried:?}");
+        // ...until a note.
+        let stopped = period_after(GlideCarry::UntilNote, note(61));
+        assert_eq!(stopped[4], stopped[3]);
+        // Composer 669: an effect stops it too.
+        let stopped = period_after(GlideCarry::UntilNoteOrEffect, speed);
+        assert!(stopped[2] < stopped[1] && stopped[4] == stopped[2], "{stopped:?}");
+    }
+
+    #[test]
+    fn a_key_off_effect_releases_the_note_beside_it_at_once() {
+        use crate::module::EFFECT_KEY_OFF;
+        for format in [Format::Mod, Format::S3m, Format::It] {
+            // Whatever its parameter, on the first tick, after the note.
+            let cells = vec![Cell { effect: EFFECT_KEY_OFF, param: 3, ..note(61) }, Cell::default()];
+            let mut module = module(format, cells);
+            module.samples[0].sustain = Loop { kind: LoopKind::Forward, start: 0, end: 64 };
+            let mut player = Player::new(Song::new(module), 48_000);
+            run(&mut player, 1);
+            let voice = &player.voices[0];
+            assert!(voice.active && voice.key_off && !voice.in_sustain, "{format:?}");
+        }
+    }
+
+    #[test]
+    fn arpeggios_that_play_their_notes_outright() {
+        use crate::module::Arpeggio;
+        // C-5 with arpeggio 0x47, tick by tick: the note each tick's
+        // pitch stands at, and where the next row's starts.
+        let notes = |style: Arpeggio, format: Format| {
+            let effect = if format == Format::Mod { 0 } else { 10 };
+            let cells = vec![Cell { effect, param: 0x47, ..note(61) }, Cell::default()];
+            let mut module = module(format, cells);
+            module.arpeggio = style;
+            let mut player = Player::new(Song::new(module), 48_000);
+            let sample = player.song.module.samples[0].clone();
+            let mut notes = Vec::new();
+            for _ in 0..7 {
+                player.next_tick();
+                let period = player.channels[0].period;
+                let module = &player.song.module;
+                notes.push((1..=120u8).find(|&key| player.note_period(module, key, &sample, 8363, 0) == Some(period)));
+            }
+            notes.into_iter().map(|note| note.unwrap_or(0)).collect::<Vec<_>>()
+        };
+        assert_eq!(notes(Arpeggio::Held, Format::S3m), [61, 65, 68, 61, 65, 68, 68]);
+        assert_eq!(notes(Arpeggio::HeldFromSecond, Format::It), [68, 61, 65, 68, 61, 65, 65]);
+        assert_eq!(notes(Arpeggio::HeldFromSecond, Format::Mod), [68, 61, 65, 68, 61, 65, 65]);
+        // SoundFX: base ticks leave the pitch where it was.
+        assert_eq!(notes(Arpeggio::HeldSoundFx, Format::Mod), [61, 65, 68, 68, 65, 65, 65]);
+    }
+
+    #[test]
+    fn effects_that_play_backwards() {
+        use crate::module::{EFFECT_PLAY_BACKWARDS, EFFECT_REVERSE_OFFSET, EFFECT_REVERSE_SAMPLE};
+        use crate::wave::Layout;
+        let fixed = |frames: u64| frames << FRAC_BITS;
+        // An unlooped sample of 1024 frames: backwards beside its note,
+        // from its end; forwards again on the next row, where it is; the
+        // next note forwards.
+        for format in [Format::Mod, Format::S3m, Format::It] {
+            let cells = vec![
+                Cell { effect: EFFECT_PLAY_BACKWARDS, param: 1, ..note(61) },
+                effect(EFFECT_PLAY_BACKWARDS, 0),
+                note(61),
+            ];
+            let mut module = module(format, cells);
+            module.samples[0].data = vec![1000; 1024];
+            module.samples[0].loop_ = Loop::default();
+            let song = Song::new(module);
+            assert!(song.waves[0].has_reversed());
+            let mut player = Player::new(song, 48_000);
+            run(&mut player, 1);
+            assert_eq!((player.voices[0].layout, player.voices[0].cursor.position), (Layout::Backwards, 0));
+            render(&mut player, 960 * 5);
+            let played = player.voices[0].cursor.position;
+            assert!(played > 0);
+            player.next_tick();
+            let voice = &player.voices[0];
+            assert_eq!(voice.layout, Layout::Forwards, "{format:?}");
+            assert_eq!(voice.cursor.position, fixed(1023) - played);
+            run(&mut player, 6);
+            assert_eq!((player.voices[0].layout, player.voices[0].cursor.position), (Layout::Forwards, 0));
+        }
+
+        // Polytracker's offset from the end, the whole sample, loop or not.
+        let cells = vec![Cell { effect: EFFECT_REVERSE_OFFSET, param: 2, ..note(61) }];
+        let mut offset = module(Format::It, cells);
+        offset.samples[0].data = vec![1000; 1024];
+        offset.samples[0].loop_ = Loop { kind: LoopKind::Forward, start: 512, end: 1024 };
+        let mut player = Player::new(Song::new(offset), 48_000);
+        run(&mut player, 1);
+        assert_eq!((player.voices[0].layout, player.voices[0].cursor.position), (Layout::Whole, fixed(512)));
+
+        // DigiBooster's: to and fro, until a note on the other channel of
+        // the pair turns it forwards again.
+        let mut pair = module(Format::Mod, vec![Cell::default()]);
+        pair.channels = 2;
+        pair.channel_settings = vec![Default::default(); 2];
+        let silent = Cell::default();
+        let cells = vec![Cell { effect: EFFECT_REVERSE_SAMPLE, param: 1, ..note(61) }, silent, silent, note(61)];
+        pair.patterns = vec![Pattern { rows: 2, cells }];
+        let mut player = Player::new(Song::new(pair), 48_000);
+        run(&mut player, 1);
+        assert_eq!(player.voices[0].layout, Layout::Bouncing);
+        run(&mut player, 6);
+        assert_eq!(player.voices[0].layout, Layout::Forwards);
+    }
+
+    #[test]
+    fn the_volume_column_offset_counts_in_steps_of_65536_frames() {
+        let start = |format: Format, effect: u8, param: u8| {
+            let cells = vec![Cell { vol_cmd: VolCmd::Offset, vol: 1, effect, param, ..note(61) }];
+            let mut module = module(format, cells);
+            module.samples[0].data = vec![1000; 100_000];
+            module.samples[0].loop_ = Loop::default();
+            let mut player = Player::new(Song::new(module), 48_000);
+            run(&mut player, 1);
+            player.voices[0].cursor.position >> FRAC_BITS
+        };
+        for format in [Format::Mod, Format::S3m, Format::It] {
+            let offset = if format == Format::Mod { 9 } else { 15 };
+            // Alone, and added to an offset effect.
+            assert_eq!(start(format, 0, 0), 65536, "{format:?}");
+            assert_eq!(start(format, offset, 0x10), 65536 + 0x1000, "{format:?}");
+        }
+    }
+
+    #[test]
+    fn a_plain_vibrato_reads_then_moves_but_not_on_the_first_tick() {
+        use crate::module::Vibrato;
+        // H8F on two rows: the second row's first tick, and its second.
+        let deltas = |style: Vibrato| {
+            let cells = vec![Cell { effect: 8, param: 0x8F, ..note(61) }, effect(8, 0x8F)];
+            let mut module = module(Format::It, cells);
+            module.vibrato = style;
+            let mut player = Player::new(Song::new(module), 48_000);
+            run(&mut player, 7);
+            let first = (player.channels[0].vibrato_delta, player.channels[0].vibrato_position);
+            run(&mut player, 1);
+            (first, (player.channels[0].vibrato_delta, player.channels[0].vibrato_position))
+        };
+        let wave = |position: u8| crate::tables::modplug_waveform(0, position, &mut 0);
+        // Five steps of 8 on the first row; the next first tick reads on
+        // without moving.
+        let ((first, at), (second, after)) = deltas(Vibrato::Plain { shift: 6, rests: false });
+        assert_eq!((first, at), (wave(40) * 60 / 64, 40));
+        assert_eq!((second, after), (wave(40) * 60 / 64, 48));
+        // Resting on the first tick, and twice as shallow.
+        let ((first, at), (second, _)) = deltas(Vibrato::Plain { shift: 7, rests: true });
+        assert_eq!((first, at), (0, 40));
+        assert_eq!(second, wave(40) * 60 / 128);
+    }
+
+    #[test]
+    fn own_pitch_rules_under_impulse_tracker_effects_take_the_finetune() {
+        use crate::module::Pitch;
+        let period = |finetune: i8| {
+            let mut module = module(Format::It, vec![note(61)]);
+            module.pitch = Pitch::TunedPeriods;
+            module.samples[0].finetune = finetune;
+            let mut player = Player::new(Song::new(module), 48_000);
+            run(&mut player, 1);
+            player.channels[0].period
+        };
+        // ProTracker's C-5 periods (in quarters): 428, and three eighths
+        // of a semitone flat, 437 and a half (half of finetune -3's 875).
+        assert_eq!((period(0), period(-3)), (428 * 4, 875 * 2));
+    }
+
+    #[test]
+    fn composer_669_slides_and_vibrato() {
+        use crate::module::{GlideCarry, Vibrato};
+        let hertz = |player: &Player| -player.channels[0].period;
+        // A portamento up of 4 units of 5 Hz on every tick, carried on to
+        // the next row, which has none, and stopped by an effect.
+        let cells = vec![Cell { effect: 6, param: 4, ..note(61) }, Cell::default(), effect(1, 4)];
+        let mut slides = module(Format::It, cells);
+        (slides.slide_hertz, slides.fast_portamentos, slides.glide_carry) = (Some((5, 1)), true, GlideCarry::UntilNoteOrEffect);
+        let mut player = Player::new(Song::new(slides), 48_000);
+        let start = crate::tables::hertz_note(60, 8363);
+        run(&mut player, 6);
+        assert_eq!(hertz(&player), start + 6 * 80);
+        run(&mut player, 6);
+        assert_eq!(hertz(&player), start + 12 * 80);
+        run(&mut player, 6);
+        assert_eq!(hertz(&player), start + 12 * 80);
+
+        // The vibrato: up by depth times 167 Hz on every other tick.
+        let cells = vec![Cell { effect: 8, param: 0x11, ..note(61) }];
+        let mut vibrato = module(Format::It, cells);
+        (vibrato.slide_hertz, vibrato.vibrato) = (Some((5, 1)), Vibrato::Alternating { hertz: 167 });
+        let mut player = Player::new(Song::new(vibrato), 48_000);
+        let deltas: Vec<i32> = (0..4)
+            .map(|_| {
+                player.next_tick();
+                player.channels[0].vibrato_delta
+            })
+            .collect();
+        // Depth 4 (one step) times 167 Hz, in units of 5 Hz.
+        assert_eq!(deltas, [0, -133, 0, -133]);
+    }
+
+    #[test]
+    fn a_pattern_loop_may_wait_for_another_channel_s() {
+        // Two channels loop rows 0 and 1 once each (E60, E61): together,
+        // or one after the other.
+        let length = |waits: bool| {
+            let mut module = module(Format::Mod, vec![Cell::default()]);
+            module.channels = 2;
+            module.channel_settings = vec![Default::default(); 2];
+            let (start, again) = (effect(14, 0x60), effect(14, 0x61));
+            let cells = vec![start, start, again, again, Cell::default(), Cell::default()];
+            module.patterns = vec![Pattern { rows: 3, cells }];
+            module.one_loop_at_a_time = waits;
+            let song = Song::new(module);
+            (song.duration() / 0.12).round() as usize
+        };
+        assert_eq!(length(false), 5);
+        assert_eq!(length(true), 7);
     }
 
     #[test]

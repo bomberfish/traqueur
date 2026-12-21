@@ -49,6 +49,11 @@ pub enum VolCmd {
     TonePorta = 11,
     PortaUp = 12,
     PortaDown = 13,
+    /// A note's sample offset in steps of 65536 frames: added to that of
+    /// an offset effect beside it, or the offset by itself. (Formats whose
+    /// offsets reach further than `Oxx` alone: Digital Symphony,
+    /// DigiTrakker, UltraTracker.)
+    Offset = 14,
 }
 
 /// One pattern cell.
@@ -57,7 +62,10 @@ pub enum VolCmd {
 /// the letters `0-9A-Z` (effect 0 with parameter 0 is "nothing"); for S3M
 /// and IT, 1..=26 for `A-Z` and 0 for "nothing". MOD has a few more, which
 /// only converted formats use: [`EFFECT_SYNTH_PORTA`], [`EFFECT_RETUNE`],
-/// [`EFFECT_TEMPO`], [`EFFECT_PARAMETER_LOW`] and [`EFFECT_MEGA_ARPEGGIO`].
+/// [`EFFECT_TEMPO`], [`EFFECT_PARAMETER_LOW`] and [`EFFECT_MEGA_ARPEGGIO`]; and every
+/// family but XM's has the note slides from [`EFFECT_NOTE_SLIDE_UP`] on,
+/// [`EFFECT_KEY_OFF`], and the backwards playing from
+/// [`EFFECT_PLAY_BACKWARDS`] on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Cell {
     pub note: u8,
@@ -89,7 +97,42 @@ pub const EFFECT_PARAMETER_LOW: u8 = 39;
 /// MOD-family effect beyond the letters: His Master's NoiseTracker's mega
 /// arpeggio. The low half of the parameter picks one of sixteen sixteen-
 /// step note patterns, which the channel steps through a tick at a time.
-pub const EFFECT_MEGA_ARPEGGIO: u8 = 40;
+pub const EFFECT_MEGA_ARPEGGIO: u8 = 48;
+
+/// Effect beyond the letters, in every family but FastTracker's: slides
+/// the note up by whole semitones. The parameter's high nibble is how
+/// many ticks apart the steps fall, its low nibble how many semitones
+/// make a step; a nibble left at 0 keeps the channel's last. The first
+/// step comes that many ticks into the row (but see
+/// [`Module::note_slides_on_first_tick`]).
+pub const EFFECT_NOTE_SLIDE_UP: u8 = 40;
+/// As [`EFFECT_NOTE_SLIDE_UP`], down.
+pub const EFFECT_NOTE_SLIDE_DOWN: u8 = 41;
+/// As [`EFFECT_NOTE_SLIDE_UP`], starting the sample over at each step.
+pub const EFFECT_NOTE_SLIDE_UP_RETRIGGER: u8 = 42;
+/// As [`EFFECT_NOTE_SLIDE_DOWN`], starting the sample over at each step.
+pub const EFFECT_NOTE_SLIDE_DOWN_RETRIGGER: u8 = 43;
+/// Effect beyond the letters, in every family but FastTracker's (whose
+/// `Kxx` it is with a parameter of 0): releases the key on the row's
+/// first tick, after any note beside it has started.
+pub const EFFECT_KEY_OFF: u8 = 44;
+/// Effect beyond the letters, in every family but FastTracker's: the
+/// sounding note plays on backwards (parameter 1) or forwards (0) from
+/// where it is. Turned backwards at its first frame, it plays from the
+/// end of its sample (or loop) back; a sample that loops loops
+/// backwards. The channel's next note plays forwards.
+pub const EFFECT_PLAY_BACKWARDS: u8 = 45;
+/// Effect beyond the letters, in every family but FastTracker's: on every
+/// tick of the row, the sounding note plays its whole sample backwards,
+/// loop or no loop, from the parameter times 256 frames before its end
+/// (Polytracker).
+pub const EFFECT_REVERSE_OFFSET: u8 = 46;
+/// Effect beyond the letters, in every family but FastTracker's: on the
+/// row's first tick, the sounding note plays its whole sample backwards
+/// from the end, once (parameter 0) or then to and fro over all of it
+/// (any other). A note on the channel, or on the other channel of its
+/// pair (0 and 1, 2 and 3, ...), turns it forwards again (DigiBooster).
+pub const EFFECT_REVERSE_SAMPLE: u8 = 47;
 
 impl Cell {
     pub fn is_empty(&self) -> bool {
@@ -318,6 +361,59 @@ pub enum Pitch {
     OctavePeriods,
 }
 
+/// Whether a tone portamento goes on by itself on the rows after its own,
+/// at the speed it last had.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GlideCarry {
+    /// It stops with its row.
+    #[default]
+    None,
+    /// It goes on until the channel's next note (Farandole Composer,
+    /// UltraTracker).
+    UntilNote,
+    /// It goes on until the channel's next note or any other effect, and
+    /// so do portamentos up and down (Composer 669).
+    UntilNoteOrEffect,
+}
+
+/// How an arpeggio plays, where a format departs from its family's way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Arpeggio {
+    /// As the family does: a passing transposition of the pitch.
+    #[default]
+    Family,
+    /// Each tick plays the channel's note, or the note so many semitones
+    /// above it, outright (a slide's work is lost), in the order base,
+    /// first, second; the pitch stays where the row's last tick left it
+    /// (Scream Tracker 2).
+    Held,
+    /// As `Held`, in the order second, base, first (DigiBooster,
+    /// DigiBooster Pro).
+    HeldFromSecond,
+    /// As `Held`, but base ticks leave the pitch alone, and from the
+    /// fourth tick on the order runs back: base, first, second, base,
+    /// first, base (SoundFX).
+    HeldSoundFx,
+}
+
+/// How a vibrato moves under Impulse Tracker's effects, in a format that
+/// does not share its tracker's oscillators.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Vibrato {
+    /// Impulse Tracker's.
+    #[default]
+    Family,
+    /// libopenmpt's for such formats: the wave read, then moved on (not
+    /// on a row's first tick), the pitch bent by the wave times the depth
+    /// over 2 to the power `shift`; with `rests`, no vibrato at all on a
+    /// row's first tick (DigiTrakker: 6; DigiBooster Pro: 7, resting).
+    Plain { shift: u8, rests: bool },
+    /// On every other tick, counted from the note, the frequency rises by
+    /// the depth (four to a parameter step) times `hertz`; on the rest it
+    /// is as it was (Composer 669: 167).
+    Alternating { hertz: u16 },
+}
+
 /// How a pan position divides a voice between left and right.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PanLaw {
@@ -439,8 +535,33 @@ pub struct Module {
     /// In a song with instruments, an instrument number with no note
     /// beside it starts the sounding note's envelopes and fade over, and
     /// brings back the default volume of the sample that is sounding
-    /// rather than that of the instrument named (OctaMED).
+    /// rather than that of the instrument named (OctaMED). Beside a note
+    /// glided to, it starts them over too.
     pub lone_instrument_restarts_envelopes: bool,
+    /// Note slides ([`EFFECT_NOTE_SLIDE_UP`] and the rest) take their
+    /// first step on the first tick of a row, and further steps on every
+    /// tick after it only at a speed of 1 (Oktalyzer).
+    pub note_slides_on_first_tick: bool,
+    /// A retrigger (`E9x`, `Qxy`) starts a channel's last note over even
+    /// when it has played to its end (OctaMED).
+    pub retrigger_restarts_ended_notes: bool,
+    /// Whether a tone portamento goes on by itself after its row.
+    pub glide_carry: GlideCarry,
+    /// How an arpeggio plays.
+    pub arpeggio: Arpeggio,
+    /// How a vibrato moves, for formats under Impulse Tracker's effects.
+    pub vibrato: Vibrato,
+    /// Under Impulse Tracker's effects, pitch slides and vibrato move the
+    /// frequency by a fixed number of hertz to a unit of slide (a quarter
+    /// of a portamento's parameter step), numerator over denominator,
+    /// whatever the pitch (Composer 669, Farandole Composer).
+    pub slide_hertz: Option<(u32, u32)>,
+    /// A pattern loop does not start while another channel's is under
+    /// way (formats libopenmpt plays by ProTracker's or Scream Tracker's
+    /// rules without those trackers' own loops: DigiBooster, SoundFX,
+    /// ASYLUM and DSMI AMF, Composer 669, Farandole, Scream Tracker 2,
+    /// DSIK, MultiTracker, and OctaMED songs that ProTracker could hold).
+    pub one_loop_at_a_time: bool,
     /// The lowest and highest period a channel may reach, in the player's
     /// units (four to an Amiga period), for formats with limits of their
     /// own. Applied whatever `amiga_limits` says.
@@ -511,6 +632,13 @@ impl Module {
             first_tick_vibrato: FirstTick::Family,
             envelopes_skip_first_tick: false,
             lone_instrument_restarts_envelopes: false,
+            note_slides_on_first_tick: false,
+            retrigger_restarts_ended_notes: false,
+            glide_carry: GlideCarry::None,
+            arpeggio: Arpeggio::Family,
+            vibrato: Vibrato::Family,
+            slide_hertz: None,
+            one_loop_at_a_time: false,
             period_limits: None,
             st2_tempo: false,
             amiga_limits: false,

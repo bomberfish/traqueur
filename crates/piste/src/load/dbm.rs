@@ -481,6 +481,10 @@ pub fn load(data: &[u8]) -> Result<Module> {
 
     let mut module = Module::new(Format::It);
     module.type_name = "dbm".to_string();
+    // An arpeggio plays its notes outright, starting on the second.
+    module.arpeggio = crate::module::Arpeggio::HeldFromSecond;
+    // Vibrato by libopenmpt's own oscillators, silent on a row's first tick.
+    module.vibrato = crate::module::Vibrato::Plain { shift: 7, rests: true };
     module.format_name = "DigiBooster Pro".to_string();
     module.tracker = format!("DigiBooster Pro {version_high:x}.{version_low:x}");
     module.title = title;
@@ -565,6 +569,8 @@ mod tests {
     fn loads_a_tiny_file() {
         let module = load(&tiny()).unwrap();
         assert_eq!((module.format, module.type_name.as_str()), (Format::It, "dbm"));
+        assert_eq!(module.arpeggio, crate::module::Arpeggio::HeldFromSecond);
+        assert_eq!(module.vibrato, crate::module::Vibrato::Plain { shift: 7, rests: true });
         assert_eq!(module.tracker, "DigiBooster Pro 2.21");
         assert_eq!(module.title, "tiny song");
         assert_eq!(module.channels, 3);

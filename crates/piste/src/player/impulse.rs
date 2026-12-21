@@ -196,7 +196,7 @@ impl Player {
             self.change_note(song, channel, note, glide, playing);
         }
 
-        if let Fx::Offset(_) = fx {
+        if matches!(fx, Fx::Offset(_)) || cell.vol_cmd == VolCmd::Offset {
             self.offset_impulse(song, channel);
         }
 
@@ -490,6 +490,13 @@ impl Player {
             voice.sample = usize::MAX;
         }
         {
+            // Another sample plays forwards.
+            if voice.sample != sample - 1 && voice.layout != crate::wave::Layout::Forwards {
+                if let Some(old) = song.waves.get(voice.sample) {
+                    voice.cursor.position = old.turn_around(voice.cursor.position, voice.layout, crate::wave::Layout::Forwards);
+                }
+                voice.layout = crate::wave::Layout::Forwards;
+            }
             let prepared = &song.waves[sample - 1];
             let hold = prepared.sustain.is_some() && (!glide || (definition.is_some() && !was_key_off));
             let wave = if hold { prepared.sustain.as_ref().unwrap_or(&prepared.main) } else { &prepared.main };
@@ -562,6 +569,8 @@ impl Player {
         let state = &mut self.channels[channel];
         if let (false, Some(data)) = (glide, data) {
             state.c5_speed = data.c5_speed;
+            // (Only formats with their own pitch rules have a finetune.)
+            state.finetune = data.finetune;
         }
         state.pattern_note = note;
         state.note = play;
@@ -654,6 +663,7 @@ impl Player {
             voice.instrument = state.instrument;
             voice.pattern_note = note;
             voice.in_sustain = prepared.sustain.is_some();
+            voice.layout = crate::wave::Layout::Forwards;
             voice.cursor = Cursor::default();
             voice.paula = Default::default();
             voice.audition_fade = 0;
@@ -902,6 +912,25 @@ impl Player {
         let module = &song.module;
         let first_tick = self.tick == 0;
         let state = &mut self.channels[channel];
+        if let crate::module::Vibrato::Alternating { hertz } = module.vibrato {
+            // In hertz, as slide units.
+            let (numerator, denominator) = module.slide_hertz.unwrap_or((1, 1));
+            let rise = state.vibrato_depth as i64 * hertz as i64 * denominator as i64 / numerator.max(1) as i64;
+            state.vibrato_delta = if state.vibrato_position & 1 != 0 { -(rise as i32) } else { 0 };
+            state.vibrato_position = state.vibrato_position.wrapping_add(1);
+            return;
+        }
+        if let crate::module::Vibrato::Plain { shift, rests } = module.vibrato {
+            if first_tick && rests {
+                return;
+            }
+            let wave = modplug_waveform(state.vibrato_wave, state.vibrato_position, &mut self.random);
+            state.vibrato_delta = wave * state.vibrato_depth as i32 / (1 << shift.min(16));
+            if !first_tick {
+                state.vibrato_position = state.vibrato_position.wrapping_add(state.vibrato_speed);
+            }
+            return;
+        }
         if self.quirks.has(Quirk::ModPlugOscillators) {
             // ModPlug's own: read, then moved on, and upside down.
             let wave = modplug_waveform(state.vibrato_wave, state.vibrato_position, &mut self.random);
@@ -987,7 +1016,12 @@ impl Player {
                 return;
             }
         }
-        let wanted = state.high_offset + ((state.mem_offset as u32) << 8);
+        // (The volume column's offset counts in steps of 65536 frames.)
+        let column = if cell.vol_cmd == VolCmd::Offset { (cell.vol as u32) << 16 } else { 0 };
+        let wanted = match state.fx {
+            Fx::Offset(_) => state.high_offset + ((state.mem_offset as u32) << 8) + column,
+            _ => column,
+        };
         let voice = &mut self.voices[channel];
         if !voice.active {
             return;

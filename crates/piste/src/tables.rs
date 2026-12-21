@@ -260,12 +260,11 @@ pub(crate) fn st2_tempo(byte: u8) -> u32 {
     const FACTOR: [i64; 16] = [140, 50, 25, 15, 10, 7, 6, 4, 3, 3, 2, 2, 2, 2, 1, 1];
     const MIXING_RATE: i64 = 23863;
     let divisor = 50 - ((FACTOR[(byte >> 4) as usize] * (byte & 0x0F) as i64) >> 4);
-    // Below zero the tracker's sixteen-bit arithmetic wraps. (No byte
-    // makes the divisor zero.)
-    let mut per_tick = if divisor == 0 { 0 } else { MIXING_RATE / divisor };
-    if per_tick <= 0 {
-        per_tick += 65536;
-    }
+    // Below zero the divisor is read unsigned, a huge number: no frames,
+    // which the tracker's sixteen-bit arithmetic wraps round to 65536.
+    // (No byte makes the divisor zero.)
+    let per_tick = if divisor > 0 { MIXING_RATE / divisor } else { 0 };
+    let per_tick = if per_tick <= 0 { per_tick + 65536 } else { per_tick };
     let (numerator, denominator) = (MIXING_RATE * 5 * 10_000, per_tick * 2);
     ((numerator + denominator / 2) / denominator) as u32
 }
@@ -346,8 +345,10 @@ mod tests {
         // Speed 6 with no adjustment: 477 frames a tick at 23863 Hz.
         assert_eq!(st2_tempo(0x60), 1_250_681);
         assert_eq!((st2_tempo(0x45) as f64 / 1e4).round(), 118.0);
-        // The tracker's arithmetic wraps for the slowest bytes.
-        assert_eq!(st2_tempo(0x06), 11_129);
+        // The tracker's arithmetic wraps for the slowest bytes, all to
+        // ticks of 65536 frames.
+        assert_eq!(st2_tempo(0x06), 9_103);
+        assert_eq!(st2_tempo(0x0F), 9_103);
         for byte in 0..=255 {
             assert!(st2_tempo(byte) > 0);
         }

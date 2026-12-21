@@ -251,6 +251,10 @@ pub fn load(data: &[u8]) -> Result<Module> {
         module.type_name = "sfx2".to_string();
         module.format_name = "SoundFX 2.0 / MultiMedia Sound".to_string();
     }
+    // An arpeggio plays its notes outright, in an order of its own.
+    module.arpeggio = crate::module::Arpeggio::HeldSoundFx;
+    // A pattern loop waits for any other channel's to finish.
+    module.one_loop_at_a_time = true;
     module.channels = 4;
     module.channel_settings = amiga_panning(4);
     module.restart = if restart < order_count { restart } else { 0 };
@@ -331,6 +335,7 @@ mod tests {
 
         let module = load(&tiny(31)).unwrap();
         assert_eq!((module.type_name.as_str(), module.samples.len()), ("sfx2", 31));
+        assert_eq!(module.arpeggio, crate::module::Arpeggio::HeldSoundFx);
         assert_eq!(module.patterns[0].cells[0].note, 61);
         assert_eq!(module.samples[0].data.len(), 8);
     }

@@ -443,6 +443,8 @@ pub fn load(data: &[u8]) -> Result<Module> {
     // Periods come from ProTracker's tuned table, the sample's rate
     // applied after: slides move as far whatever the rate.
     module.pitch = crate::module::Pitch::TunedPeriods;
+    // Portamentos slide on every tick of a row, the first included.
+    module.fast_portamentos = true;
     module.compatible_gxx = true;
     // Not "old effects": see the note on vibrato at the top.
     module.old_effects = false;
@@ -543,6 +545,8 @@ mod tests {
         // The rate as given, and finetune +1 kept apart for the periods.
         assert_eq!((wide.c5_speed, wide.finetune), (44100, 1));
         assert_eq!(module.pitch, crate::module::Pitch::TunedPeriods);
+        // Portamentos slide on the first tick of a row too.
+        assert!(module.fast_portamentos);
     }
 
     #[test]

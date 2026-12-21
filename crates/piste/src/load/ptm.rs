@@ -162,8 +162,11 @@ pub fn load(data: &[u8]) -> Result<Module> {
                         0x10 => (Cmd::GlobalVolume, param),
                         0x11 => (Cmd::Retrig, param),
                         0x12 => (Cmd::FineVibrato, param),
-                        // Note slides, with and without retrigger: not supported.
-                        0x13..=0x16 => (Cmd::None, 0),
+                        // Note slides, without and with retrigger.
+                        0x13 => (Cmd::NoteSlideUp, param),
+                        0x14 => (Cmd::NoteSlideDown, param),
+                        0x15 => (Cmd::NoteSlideUpRetrig, param),
+                        0x16 => (Cmd::NoteSlideDownRetrig, param),
                         0x17 => (Cmd::ReverseOffset, param),
                         _ => (Cmd::None, 0),
                     };
@@ -173,7 +176,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
                         }
                         Cmd::GlobalVolume => event.param = event.param.min(0x40) * 2,
                         // Offsets count bytes, also in 16-bit samples.
-                        Cmd::Offset => {
+                        Cmd::Offset | Cmd::ReverseOffset => {
                             let wide = (event.instrument as usize).checked_sub(1).and_then(|index| bits16.get(index));
                             if wide == Some(&true) {
                                 event.param /= 2;

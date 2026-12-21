@@ -147,6 +147,8 @@ pub(super) struct Voice {
     pub pattern_note: u8,
     /// Playing the sample's sustain layout.
     pub in_sustain: bool,
+    /// Which way it plays the sample.
+    pub layout: crate::wave::Layout,
     pub cursor: Cursor,
     pub gains: Gains,
     pub filter: Filter,

@@ -3,7 +3,7 @@
 use std::sync::{Arc, OnceLock};
 
 use crate::load::LoadError;
-use crate::module::{Envelope, Format, Instrument, Module};
+use crate::module::{Envelope, Format, Instrument, Module, ORDER_SKIP};
 use crate::player::Player;
 use crate::quirks::Quirk;
 use crate::wave::{Prepared, Turn};
@@ -47,7 +47,9 @@ impl Song {
         } else {
             Turn::AtEnd
         };
-        let waves = module.samples.iter_mut().map(|sample| Prepared::take_turning(sample, turn)).collect();
+        // Backwards layouts, for songs with effects that play backwards.
+        let backwards = crate::player::plays_backwards(&module);
+        let waves = module.samples.iter_mut().map(|sample| Prepared::take_with(sample, turn, backwards)).collect();
         let scripted = module.instruments.iter().any(|instrument| instrument.synth.is_some());
         let mut song = Arc::new(Song { module, waves, scripted, duration: OnceLock::new() });
         if suspect {
@@ -92,6 +94,13 @@ impl Song {
 fn sanitise(module: &mut Module) {
     module.channels = module.channels.clamp(1, 256);
     module.channel_settings.resize(module.channels, Default::default());
+    // A pattern without rows stands for one the file does not have: the
+    // orders that name it are passed over, as markers are.
+    for order in &mut module.orders {
+        if module.patterns.get(*order as usize).is_some_and(|pattern| pattern.rows == 0) {
+            *order = ORDER_SKIP;
+        }
+    }
     for pattern in &mut module.patterns {
         pattern.rows = pattern.rows.clamp(1, MAX_ROWS);
         pattern.cells.resize(pattern.rows * module.channels, Default::default());
@@ -172,4 +181,26 @@ fn sanitise_envelope(envelope: &mut Envelope) {
     let valid = |range: Option<(u8, u8)>| range.filter(|(start, end)| start <= end && *end < count);
     envelope.loop_ = valid(envelope.loop_);
     envelope.sustain = valid(envelope.sustain);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::module::{Cell, Pattern};
+
+    #[test]
+    fn orders_naming_a_pattern_without_rows_are_passed_over() {
+        let mut module = Module::new(Format::S3m);
+        module.channels = 1;
+        module.patterns = vec![Pattern { rows: 2, cells: vec![Cell::default(); 2] }, Pattern::default()];
+        module.orders = vec![1, 0, 1];
+        let song = Song::new(module);
+        assert_eq!(song.module.orders, [ORDER_SKIP, 0, ORDER_SKIP]);
+        // The pattern itself stays, with a row to show.
+        assert_eq!(song.module.patterns[1].rows, 1);
+        let player = Player::new(song.clone(), 48_000);
+        assert_eq!((player.order(), player.pattern()), (1, 0));
+        // Two rows of six ticks at 125 beats per minute.
+        assert!((song.duration() - 0.24).abs() < 0.001, "{}", song.duration());
+    }
 }
