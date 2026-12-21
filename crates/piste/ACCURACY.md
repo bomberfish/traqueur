@@ -12,18 +12,18 @@ render. "Closer" means a score at least 0.02 higher.
 | Format | Reference | Files | piste closer | Tied | libopenmpt closer |
 |---|---|---|---|---|---|
 | MOD | pt2-clone (ProTracker 2.3D), A1200 Paula emulation | 31 | 30 | 1 | 0 |
-| XM | ft2play (FastTracker 2.09) | 64 | 17 | 46 | 1 |
-| IT | it2play (Impulse Tracker 2.15, SB16 driver) | 116 | 10 | 103 | 3 |
-| S3M | st3play (Scream Tracker 3.21) | 22 | 1 | 20 | 1 |
+| XM | ft2play (FastTracker 2.09) | 64 | 13 | 50 | 1 |
+| IT | it2play (Impulse Tracker 2.15, SB16 driver) | 116 | 16 | 100 | 0 |
+| S3M | st3play (Scream Tracker 3.21) | 22 | 1 | 21 | 0 |
 
 The same comparison on the XM, S3M and IT files outside the core corpus,
 mostly OpenMPT's and libxmp's test files, scored on sixth-octave spectra:
 
 | Format | Reference | Files | piste closer | Tied | libopenmpt closer |
 |---|---|---|---|---|---|
-| XM | ft2play | 143 | 32 | 107 | 4 |
-| S3M | st3play | 43 | 4 | 34 | 5 |
-| IT | it2play | 227 | 36 | 184 | 7 |
+| XM | ft2play | 143 | 35 | 105 | 3 |
+| S3M | st3play | 43 | 6 | 36 | 1 |
+| IT | it2play | 227 | 63 | 158 | 6 |
 
 S3M AdLib instruments play on an emulated OPL2 chip, ported from
 st3play's, which matches st3play sample for sample. On OpenMPT's AdLib
@@ -55,14 +55,22 @@ How each format is scored:
 
 The files where libopenmpt comes out ahead:
 
-- **XM:** one file, made with ModPlug Tracker.
-- **IT:** three files.
-  - In one, Impulse Tracker's own output differs from both players only
-    in level and fine mixing detail.
-  - One is silent in both players, so its score compares noise.
-  - The third is a stereo test.
-- **S3M:** one file, which both players play poorly against Scream
-  Tracker's Sound Blaster emulation.
+- **XM:** in the core set, one file made with ModPlug Tracker. Among the
+  extras, two of OpenMPT's tests of its own finetune handling, which
+  FastTracker 2 does not share.
+- **IT:** none in the core set. Among the extras, six: a stereo test,
+  three of OpenMPT's MIDI macro tests, and two envelope-reset tests.
+- **S3M:** none in the core set; one extra, a glide after an arpeggio.
+
+Like the trackers themselves, piste steps through IT, XM and S3M samples
+in 16.16 fixed point, from whole-hertz frequencies, and through S3M samples
+at Scream Tracker's own Sound Blaster rate. So long notes stay in phase
+with the original players instead of drifting ahead.
+
+Impulse Tracker's filtered drivers were compared too, on the 37 IT files
+that use its resonant filter. Against the high-quality driver, piste scores
+0.852 on spectra and 0.791 on correlation, against libopenmpt's 0.838 and
+0.732. Against the SB16 MMX driver, 0.803 and 0.731, against 0.791 and 0.699.
 
 Both players are rendered with the same settings: linear interpolation
 with volume ramping for XM, nearest-neighbour for S3M, and linear without
