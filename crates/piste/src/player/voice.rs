@@ -1,7 +1,7 @@
 //! A sounding note: the mixer's cursor and gains, plus the envelope, fade
 //! and automatic-vibrato state that carry on after its channel moves on.
 
-use crate::mixer::{Cursor, FRAC_BITS, Filter, Gains};
+use crate::mixer::{Cursor, Filter, Gains};
 use crate::module::{Envelope, Format, Module, NewNoteAction, Sample};
 use crate::song::Song;
 use crate::tables::sine;
@@ -122,9 +122,7 @@ impl Voice {
         self.key_off = true;
         if self.in_sustain {
             if let Some(prepared) = song.waves.get(self.sample) {
-                let frames = (self.cursor.position >> FRAC_BITS) as u32;
-                let fraction = self.cursor.position & ((1 << FRAC_BITS) - 1);
-                self.cursor.position = ((prepared.release_position(frames) as u64) << FRAC_BITS) | fraction;
+                self.cursor.position = prepared.release_position(self.cursor.position);
             }
             self.in_sustain = false;
         }

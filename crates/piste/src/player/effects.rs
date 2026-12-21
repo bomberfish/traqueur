@@ -5,7 +5,7 @@ use super::{Player, recall};
 use crate::module::{Format, NewNoteAction, VolCmd};
 use crate::quirks::Quirk;
 use crate::song::Song;
-use crate::tables::{IT_VOLUME_PORTA, retrigger_volume, waveform};
+use crate::tables::{IT_VOLUME_PORTA, modplug_slide, retrigger_volume, waveform};
 
 /// An effect, whichever format wrote it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -344,6 +344,7 @@ impl Player {
         let scream = matches!(format, Format::S3m | Format::It);
         let fast = !self.quirks.is_empty() && module.fast_volume_slides && format == Format::S3m;
         let every_tick = format == Format::It && !module.old_effects;
+        let modplug = self.modplug_periods(module);
         let row = self.row;
         let fx = self.channels[channel].fx;
         let state = &mut self.channels[channel];
@@ -396,18 +397,18 @@ impl Player {
                 }
             }
             Fx::HighOffset(p) => state.high_offset = (p as u32) << 16,
-            Fx::FinePortaUp(p) => state.period -= p as i32 * 4,
-            Fx::FinePortaDown(p) => state.period += p as i32 * 4,
-            Fx::ExtraFinePortaUp(p) => state.period -= p as i32,
-            Fx::ExtraFinePortaDown(p) => state.period += p as i32,
+            Fx::FinePortaUp(p) => state.period = bend(state.period, p as i32 * 4, modplug),
+            Fx::FinePortaDown(p) => state.period = bend(state.period, -(p as i32 * 4), modplug),
+            Fx::ExtraFinePortaUp(p) => state.period = bend(state.period, p as i32, modplug),
+            Fx::ExtraFinePortaDown(p) => state.period = bend(state.period, -(p as i32), modplug),
             Fx::PortaUp(p) if scream => match p >> 4 {
-                0xF => state.period -= (p & 15) as i32 * 4,
-                0xE => state.period -= (p & 15) as i32,
+                0xF => state.period = bend(state.period, (p & 15) as i32 * 4, modplug),
+                0xE => state.period = bend(state.period, (p & 15) as i32, modplug),
                 _ => {}
             },
             Fx::PortaDown(p) if scream => match p >> 4 {
-                0xF => state.period += (p & 15) as i32 * 4,
-                0xE => state.period += (p & 15) as i32,
+                0xF => state.period = bend(state.period, -((p & 15) as i32 * 4), modplug),
+                0xE => state.period = bend(state.period, -((p & 15) as i32), modplug),
                 _ => {}
             },
             Fx::FineVolUp(p) => state.volume = (state.volume + p as i32).min(64),
@@ -577,6 +578,7 @@ impl Player {
         let format = module.format;
         let scream = matches!(format, Format::S3m | Format::It);
         let fast = !self.quirks.is_empty() && module.fast_volume_slides && format == Format::S3m;
+        let modplug = self.modplug_periods(module);
         let tick = self.tick;
 
         let delay = self.channels[channel].delay;
@@ -609,7 +611,8 @@ impl Player {
             VolCmd::PanSlideRight => state.pan = (state.pan + cell.vol as i32).min(255),
             VolCmd::PortaUp | VolCmd::PortaDown => {
                 let amount = recall(&mut state.mem_porta_up, cell.vol.saturating_mul(4)) as i32 * 4;
-                state.period += if cell.vol_cmd == VolCmd::PortaUp { -amount } else { amount };
+                let amount = if cell.vol_cmd == VolCmd::PortaUp { amount } else { -amount };
+                state.period = bend(state.period, amount, modplug);
             }
             VolCmd::TonePorta => {
                 let amount = if format == Format::Xm {
@@ -620,7 +623,7 @@ impl Player {
                 let shared = format == Format::It && !module.compatible_gxx;
                 let memory = if shared { &mut state.mem_porta_up } else { &mut state.mem_tone_porta };
                 let amount = recall(memory, amount);
-                tone_porta(state, amount);
+                tone_porta(state, amount, modplug);
             }
             _ => {}
         }
@@ -632,22 +635,22 @@ impl Player {
         match fx {
             Fx::PortaUp(p) => {
                 if !scream || p < 0xE0 {
-                    state.period -= p as i32 * 4;
+                    state.period = bend(state.period, p as i32 * 4, modplug);
                 }
             }
             Fx::PortaDown(p) => {
                 if !scream || p < 0xE0 {
-                    state.period += p as i32 * 4;
+                    state.period = bend(state.period, -(p as i32 * 4), modplug);
                 }
             }
-            Fx::TonePorta(p) => tone_porta(state, p),
+            Fx::TonePorta(p) => tone_porta(state, p, modplug),
             Fx::TonePortaVol(p) => {
                 let amount = if format == Format::It && !module.compatible_gxx {
                     state.mem_porta_up
                 } else {
                     state.mem_tone_porta
                 };
-                tone_porta(state, amount);
+                tone_porta(state, amount, modplug);
                 state.volume = (state.volume + slide(p, false, scream, fast)).clamp(0, 64);
             }
             Fx::VolSlide(p) | Fx::VibratoVol(p) => {
@@ -786,13 +789,19 @@ impl Player {
     }
 }
 
+/// A period after a pitch slide of `amount` (positive raises the pitch):
+/// a subtraction, except by ModPlug Tracker's linear-slide arithmetic.
+fn bend(period: i32, amount: i32, modplug: bool) -> i32 {
+    if modplug { modplug_slide(period, amount) } else { period - amount }
+}
+
 /// Moves a channel's pitch towards the note it is gliding to.
-fn tone_porta(state: &mut super::Channel, amount: u8) {
+fn tone_porta(state: &mut super::Channel, amount: u8, modplug: bool) {
     let step = amount as i32 * 4;
     if state.period < state.target_period {
-        state.period = (state.period + step).min(state.target_period);
+        state.period = bend(state.period, -step, modplug).min(state.target_period);
     } else if state.period > state.target_period {
-        state.period = (state.period - step).max(state.target_period);
+        state.period = bend(state.period, step, modplug).max(state.target_period);
     }
 }
 

@@ -3,10 +3,10 @@
 use std::sync::{Arc, OnceLock};
 
 use crate::load::LoadError;
-use crate::module::{Envelope, Instrument, Module};
+use crate::module::{Envelope, Format, Instrument, Module};
 use crate::player::Player;
 use crate::quirks::Quirk;
-use crate::wave::Prepared;
+use crate::wave::{Prepared, Turn};
 
 /// A module together with its samples laid out for playback. Immutable and
 /// cheap to share: players and the interface hold it by [`Arc`].
@@ -32,7 +32,14 @@ impl Song {
         sanitise(&mut module);
         let suspect = module.quirks.has(Quirk::VblankSuspect);
         module.quirks.unset(Quirk::VblankSuspect);
-        let waves = module.samples.iter_mut().map(Prepared::take).collect();
+        // Impulse Tracker's ping-pong loops turn a frame early; ModPlug
+        // Tracker played its own files with the usual kind.
+        let turn = if module.format == Format::It && !module.quirks.has(Quirk::ModPlugPingPong) {
+            Turn::OnLastFrame
+        } else {
+            Turn::AtEnd
+        };
+        let waves = module.samples.iter_mut().map(|sample| Prepared::take_turning(sample, turn)).collect();
         let mut song = Arc::new(Song { module, waves, duration: OnceLock::new() });
         if suspect {
             // Read as tempos, do the song's Fxx commands make it implausibly

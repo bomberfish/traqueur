@@ -24,6 +24,7 @@ use crate::quirks::{Quirk, Quirks};
 use crate::song::Song;
 use crate::tables::{
     OCTAVE_PERIODS, PAL_CLOCK, PERIOD_CLOCK, PROTRACKER_NOTES, PROTRACKER_PERIODS, fasttracker_period,
+    modplug_slide,
 };
 
 /// Voices kept beyond one per channel, for notes still ringing after their
@@ -826,7 +827,14 @@ impl Player {
     // ---- pitch ---------------------------------------------------------------------------
 
     fn linear(&self, module: &Module) -> bool {
-        module.linear_slides && matches!(module.format, Format::Xm | Format::It)
+        module.linear_slides && matches!(module.format, Format::Xm | Format::It) && !self.modplug_periods(module)
+    }
+
+    /// ModPlug Tracker's way with a linear-slide Impulse Tracker song is in
+    /// force: periods are whole Amiga periods at 8363 Hz, whatever the
+    /// sample's own rate, and slides multiply them.
+    fn modplug_periods(&self, module: &Module) -> bool {
+        module.format == Format::It && module.linear_slides && self.quirks.has(Quirk::ModPlugPeriods)
     }
 
     /// The period at which `note` plays `sample`, or `None` when the note
@@ -846,6 +854,9 @@ impl Player {
                 } else {
                     Some(fasttracker_period(real, fine * 8).max(1))
                 }
+            }
+            Format::It if self.modplug_periods(module) => {
+                Some((((OCTAVE_PERIODS[(key % 12) as usize] << 5) >> (key / 12)) as i32).max(1))
             }
             Format::It if module.linear_slides => Some(7680 - key * 64),
             Format::Mod => {
@@ -871,6 +882,9 @@ impl Player {
     fn frequency(&self, module: &Module, period: f64, c5_speed: u32) -> f64 {
         match module.format {
             Format::Xm if module.linear_slides => 8363.0 * 2f64.powf((4608.0 - period) / 768.0),
+            Format::It if self.modplug_periods(module) => {
+                if period <= 0.0 { 0.0 } else { c5_speed as f64 * 1712.0 / period }
+            }
             Format::It if module.linear_slides => {
                 let frequency = c5_speed as f64 * 2f64.powf((3840.0 - period) / 768.0);
                 // Impulse Tracker's pitch is a whole number of hertz.
@@ -963,19 +977,18 @@ impl Player {
         self.voices[slot] = voice;
     }
 
-    /// Applies an instrument's duplicate check to the notes its channel has
-    /// left ringing.
+    /// Applies the duplicate checks of the notes a channel has sounding or
+    /// left ringing, now that it plays another: each earlier note is judged
+    /// by its own instrument's check, against a new note of that same
+    /// instrument.
     fn check_duplicates(&mut self, module: &Module, channel: usize, instrument: usize, sample: usize, note: u8) {
-        let Some(definition) = module.instruments.get(instrument.wrapping_sub(1)) else { return };
-        if definition.duplicate_check == DuplicateCheck::Off {
-            return;
-        }
         let song = self.song.clone();
-        let first = self.channels.len();
-        for voice in self.voices.iter_mut().skip(first) {
+        for index in 0..self.voices.len() {
+            let voice = &mut self.voices[index];
             if !voice.active || voice.channel != channel || voice.instrument != instrument {
                 continue;
             }
+            let Some(definition) = module.instruments.get(instrument.wrapping_sub(1)) else { return };
             let duplicate = match definition.duplicate_check {
                 DuplicateCheck::Note => voice.pattern_note == note,
                 DuplicateCheck::Sample => voice.sample == sample,
@@ -1232,6 +1245,7 @@ impl Player {
     fn update_voices(&mut self, song: &Song) {
         let module = &song.module;
         let linear = self.linear(module);
+        let modplug_periods = self.modplug_periods(module);
         let master = match module.format {
             // MOD files carry no mixing level: fewer channels play louder.
             Format::Mod => (256 / module.channels.max(1)).clamp(32, 128) as f32 / 128.0,
@@ -1254,7 +1268,11 @@ impl Player {
                 state.level = [0.0; 2];
                 continue;
             }
-            voice.period = state.period + state.vibrato_delta;
+            voice.period = if modplug_periods {
+                modplug_slide(state.period, -state.vibrato_delta)
+            } else {
+                state.period + state.vibrato_delta
+            };
             voice.arpeggio = state.arpeggio_semitones;
             voice.c5_speed = state.c5_speed;
             voice.volume = if state.tremor_muted { 0 } else { (state.volume + state.tremolo_delta).clamp(0, 64) };
@@ -1634,6 +1652,77 @@ mod tests {
         sought.seek_seconds(1.0);
         assert_eq!((sought.order(), sought.row()), (played.order(), played.row()));
         assert!(sought.active_voices() <= 1);
+    }
+
+    /// Gives a module one instrument that plays sample 1 on every key.
+    fn with_instrument(mut module: Module, instrument: crate::module::Instrument) -> Module {
+        let mut instrument = instrument;
+        instrument.keymap = (1..=120u8).map(|note| (note, 1)).collect();
+        module.instruments.push(instrument);
+        module.use_instruments = true;
+        module
+    }
+
+    /// Plays `ticks` ticks without mixing.
+    fn run(player: &mut Player, ticks: usize) {
+        for _ in 0..ticks {
+            player.next_tick();
+        }
+    }
+
+    fn sounding(player: &Player) -> usize {
+        player.voices.iter().filter(|voice| voice.active && !voice.dying).count()
+    }
+
+    #[test]
+    fn a_duplicate_check_reaches_the_note_being_replaced() {
+        use crate::module::{DuplicateAction, DuplicateCheck, Instrument, NewNoteAction};
+        let play = |second: u8, check: DuplicateCheck| {
+            let mut cells = vec![note(61), note(second)];
+            cells.resize(8, Cell::default());
+            let instrument = Instrument {
+                new_note_action: NewNoteAction::Continue,
+                duplicate_check: check,
+                duplicate_action: DuplicateAction::Cut,
+                ..Instrument::default()
+            };
+            let module = with_instrument(module(Format::It, cells), instrument);
+            let mut player = Player::new(Song::new(module), 48_000);
+            run(&mut player, 8);
+            sounding(&player)
+        };
+        // The same note again cuts the first; another note leaves it be.
+        assert_eq!(play(61, DuplicateCheck::Note), 1);
+        assert_eq!(play(64, DuplicateCheck::Note), 2);
+        assert_eq!(play(64, DuplicateCheck::Instrument), 1);
+        assert_eq!(play(61, DuplicateCheck::Off), 2);
+    }
+
+    #[test]
+    fn modplug_plays_linear_slides_on_whole_periods() {
+        // G-8: Impulse Tracker plays the exact pitch; ModPlug Tracker the
+        // period 142, a little sharp of the true 142.5.
+        let play = |modplug: bool, cell: Cell| {
+            let mut cells = vec![note(104), cell];
+            cells.resize(4, Cell::default());
+            let mut module = module(Format::It, cells);
+            module.linear_slides = true;
+            if modplug {
+                module.quirks.set(Quirk::ModPlugPeriods);
+            }
+            let mut player = Player::new(Song::new(module), 48_000);
+            run(&mut player, 12);
+            let state = &player.channels[0];
+            (state.period, player.frequency(&player.song.module, state.period as f64, state.c5_speed))
+        };
+        let (period, frequency) = play(true, Cell::default());
+        assert_eq!(period, 142);
+        assert!((frequency - 8363.0 * 1712.0 / 142.0).abs() < 1e-6);
+        let (_, exact) = play(false, Cell::default());
+        assert!((exact / (8363.0 * 2f64.powf(43.0 / 12.0)) - 1.0).abs() < 1e-4);
+        // An extra-fine slide down (EE1) is too fine for so short a period,
+        // and moves it by a whole one all the same.
+        assert_eq!(play(true, effect(5, 0xE1)).0, 143);
     }
 
     #[test]

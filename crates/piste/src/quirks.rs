@@ -40,10 +40,19 @@ pub enum Quirk {
     /// ModPlug Tracker: a pattern loop waits while another channel's loop
     /// is running.
     OneLoopAtATime,
+    /// ModPlug Tracker: Impulse Tracker's linear slides are worked out on
+    /// whole Amiga periods, which are coarse in the high octaves: notes
+    /// there sit a few cents off, and slides move in larger steps.
+    ModPlugPeriods,
+    /// ModPlug Tracker: ping-pong loops turn at the loop's end, playing
+    /// its last frame twice, where Impulse Tracker turns on that frame.
+    /// Settled when the song is prepared: switching quirks off in the
+    /// player does not undo it.
+    ModPlugPingPong,
 }
 
 impl Quirk {
-    pub const ALL: [Quirk; 11] = [
+    pub const ALL: [Quirk; 13] = [
         Quirk::VblankTiming,
         Quirk::VblankSuspect,
         Quirk::TempoOnSecondTick,
@@ -55,6 +64,8 @@ impl Quirk {
         Quirk::WholeHertz,
         Quirk::ModPlugLevels,
         Quirk::OneLoopAtATime,
+        Quirk::ModPlugPeriods,
+        Quirk::ModPlugPingPong,
     ];
 
     /// A short name for display.
@@ -71,6 +82,8 @@ impl Quirk {
             Quirk::WholeHertz => "whole-hertz pitch",
             Quirk::ModPlugLevels => "modplug levels",
             Quirk::OneLoopAtATime => "one loop at a time",
+            Quirk::ModPlugPeriods => "modplug periods",
+            Quirk::ModPlugPingPong => "modplug ping-pong",
         }
     }
 }

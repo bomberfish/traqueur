@@ -126,6 +126,37 @@ pub(crate) fn retrigger_volume(kind: u8, volume: i32) -> i32 {
     .clamp(0, 64)
 }
 
+/// A period after a linear slide of `amount` sixty-fourths of a semitone
+/// (positive raises the pitch), the way ModPlug Tracker worked it out: a
+/// multiplication by a sixteen-bit factor, rounded to a whole period, in
+/// steps of at most 255 quarter-units; and a slide that rounding would
+/// swallow still moves the period by one.
+pub(crate) fn modplug_slide(period: i32, amount: i32) -> i32 {
+    if period <= 0 || amount == 0 {
+        return period;
+    }
+    let factor = |sixty_fourths: f64| (65536.0 * 2f64.powf(sixty_fourths / 768.0)).round() as i64;
+    let scale = |period: i64, factor: i64| (period * factor + 32768) >> 16;
+    let direction = if amount > 0 { -1.0 } else { 1.0 };
+    let mut size = amount.unsigned_abs();
+    let mut slid = period as i64;
+    if size < 16 {
+        slid = scale(slid, factor(direction * size as f64));
+    } else {
+        // Coarse slides drop the odd sixty-fourths.
+        size /= 4;
+        while size > 0 {
+            let step = size.min(255);
+            slid = scale(slid, factor(direction * step as f64 * 4.0));
+            size -= step;
+        }
+    }
+    if slid == period as i64 {
+        slid += if amount > 0 { -1 } else { 1 };
+    }
+    slid.clamp(1, i32::MAX as i64) as i32
+}
+
 /// Portamento amounts for IT's volume-column `Gx`.
 pub(crate) const IT_VOLUME_PORTA: [u8; 10] = [0, 1, 4, 8, 16, 32, 64, 96, 128, 255];
 
@@ -228,6 +259,18 @@ mod tests {
         // At phase 0 the full-band kernel is (nearly) the sample itself.
         let centre = sinc.tables[0][0];
         assert!(centre[3] > 0.99, "{centre:?}");
+    }
+
+    #[test]
+    fn modplug_slides_multiply_and_never_stall() {
+        // A semitone up from period 1712 is the next note's 1616.
+        assert_eq!(modplug_slide(1712, 64), 1616);
+        assert_eq!(modplug_slide(1616, -64), 1712);
+        // An octave in steps of 255 quarter-units.
+        assert_eq!(modplug_slide(1712, 768), 856);
+        // High up, a slide too fine to show still moves by one.
+        assert_eq!(modplug_slide(214, 1), 213);
+        assert_eq!(modplug_slide(214, -1), 215);
     }
 
     #[test]

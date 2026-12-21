@@ -21,6 +21,10 @@ fn settle_quirks(module: &mut Module) {
         module.quirks = Quirks::none();
         module.quirks.set(Quirk::ModPlugLevels);
         module.quirks.set(Quirk::OneLoopAtATime);
+        if module.format == Format::It {
+            module.quirks.set(Quirk::ModPlugPeriods);
+            module.quirks.set(Quirk::ModPlugPingPong);
+        }
     }
 }
 
