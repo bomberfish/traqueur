@@ -18,7 +18,7 @@ use crate::load::reader::{LoadError, Pcm, Reader, Result, decode_text};
 use crate::quirks::{Quirk, Quirks};
 use crate::module::{
     Cell, ChannelSetting, DuplicateAction, DuplicateCheck, Envelope, EnvelopePoint, Format, Instrument, Loop, LoopKind,
-    Module, NOTE_CUT, NOTE_FADE, NOTE_OFF, NewNoteAction, ORDER_END, ORDER_SKIP, Pattern, Sample, VolCmd,
+    Macros, Module, NOTE_CUT, NOTE_FADE, NOTE_OFF, NewNoteAction, ORDER_END, ORDER_SKIP, Pattern, Sample, VolCmd,
 };
 
 const INSTRUMENT_SIZE: usize = 554;
@@ -356,6 +356,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
         module.warnings.push(format!("{skipped} oversized patterns left empty"));
     }
 
+    module.macros = extras.macros.filter(|macros| *macros != Macros::default());
     if let Some(day) = origin.schism_day {
         schism_quirks(day, module.linear_slides, &mut module.quirks);
     }
@@ -420,6 +421,8 @@ struct Extras {
     modplug_chunks: bool,
     /// Channels named by ModPlug's `CNAM` chunk.
     named_channels: usize,
+    /// The MIDI macros, when the file embeds them.
+    macros: Option<Macros>,
 }
 
 fn read_extras(mut file: Reader, header: &Header, first_block: usize) -> Extras {
@@ -443,8 +446,16 @@ fn read_extras(mut file: Reader, header: &Header, first_block: usize) -> Extras 
     // MIDI macros: 9 global, 16 parametered and 128 fixed, 32 bytes each.
     if header.flags & FLAG_EMBEDDED_MIDI != 0 || header.special & SPECIAL_MIDI != 0 {
         const MIDI_CONFIG_SIZE: usize = (9 + 16 + 128) * 32;
-        if file.remaining() >= MIDI_CONFIG_SIZE {
-            let _ = file.skip(MIDI_CONFIG_SIZE);
+        if let Ok(config) = file.bytes(MIDI_CONFIG_SIZE) {
+            // Each is 32 bytes of text, ended by a NUL. The first nine are
+            // for MIDI output alone.
+            let text = |index: usize| {
+                let raw = &config[index * 32..(index + 1) * 32];
+                let end = raw.iter().position(|byte| *byte == 0).unwrap_or(raw.len());
+                raw[..end].iter().map(|byte| *byte as char).collect::<String>()
+            };
+            extras.macros =
+                Some(Macros { parametric: (9..25).map(text).collect(), fixed: (25..153).map(text).collect() });
         }
     }
 
@@ -1346,7 +1357,8 @@ fn unpack_pattern(data: &[u8], rows: usize, vibrato_speed_quirk: bool, mut visit
             let Ok(param) = reader.u8() else { return };
             // Stored even when the effect is not one: a parameter alone
             // must still replace the remembered effect.
-            last.effect = if (1..=26).contains(&effect) { effect } else { 0 };
+            // 28 is OpenMPT's `\xx`, a `Zxx` that slides.
+            last.effect = if (1..=26).contains(&effect) || effect == 28 { effect } else { 0 };
             last.param = param;
         }
         visit(row, channel, mask, *last);
@@ -2177,6 +2189,31 @@ mod tests {
         assert_eq!(named(0x5131, 0x0214, &[0x02, 0x05, 0, 0]), "OpenMPT 1.31.05.02 (compatibility export)");
         assert_eq!(named(0x7123, 0x0214, &[0; 4]), "ITMCK 1.2.3");
         assert_eq!(named(0x9000, 0x0214, &[0; 4]), "Unknown");
+    }
+
+    #[test]
+    fn embedded_macros_are_kept_when_they_differ_from_the_defaults() {
+        let config = |parametric_1: &[u8]| {
+            let mut config = vec![0u8; 153 * 32];
+            config[9 * 32..9 * 32 + 7].copy_from_slice(b"F0F000z");
+            config[10 * 32..10 * 32 + parametric_1.len()].copy_from_slice(parametric_1);
+            for step in 0..16 {
+                let text = format!("F0F001{:02X}", step * 8);
+                config[(25 + step) * 32..(25 + step) * 32 + 8].copy_from_slice(text.as_bytes());
+            }
+            config
+        };
+        let mut file = TestFile::new();
+        file.special = SPECIAL_MIDI;
+        // Impulse Tracker's own set: nothing to remember.
+        file.extra = config(b"");
+        assert_eq!(load(&file.build()).unwrap().macros, None);
+        // A second macro for the resonance.
+        file.extra = config(b"F0F001z");
+        let macros = load(&file.build()).unwrap().macros.unwrap();
+        assert_eq!(macros.parametric[1], "F0F001z");
+        assert_eq!((macros.parametric.len(), macros.fixed.len()), (16, 128));
+        assert_eq!(macros.fixed[15], "F0F00178");
     }
 
     #[test]

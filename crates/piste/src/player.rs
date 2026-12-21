@@ -138,6 +138,8 @@ struct Channel {
     restore_pan: Option<(i32, bool)>,
     /// The last panbrello offset, which holds until a note or a panning.
     panbrello_hold: i32,
+    /// The macro `Zxx` runs, of the sixteen (`SFx`).
+    active_macro: u8,
     /// Level for the interface's meters.
     level: [f32; 2],
 }
@@ -2115,6 +2117,30 @@ mod tests {
         assert!(player.voices[0].filter.enabled);
         run(&mut player, 6);
         assert!(!player.voices[0].filter.enabled);
+    }
+
+    #[test]
+    fn zxx_runs_the_macro_the_channel_has_chosen() {
+        // The song's second macro sets the resonance. Z30 with the first
+        // macro is a cutoff; after SF1 it is a resonance; \\10 slides the
+        // resonance down to 0x10 by the end of its row.
+        let mut macros = crate::module::Macros::default();
+        macros.parametric[1] = "F0F001z".to_string();
+        let mut cells =
+            vec![Cell { effect: 26, param: 0x30, ..note(61) }, effect(19, 0xF1), effect(26, 0x50), effect(28, 0x10)];
+        cells.resize(6, Cell::default());
+        let mut module = module(Format::It, cells);
+        module.macros = Some(macros);
+        let mut player = Player::new(Song::new(module), 48_000);
+        run(&mut player, 1);
+        assert_eq!((player.channels[0].cutoff, player.channels[0].resonance), (0x30, 0));
+        run(&mut player, 12);
+        assert_eq!((player.channels[0].cutoff, player.channels[0].resonance), (0x30, 0x50));
+        run(&mut player, 8);
+        let midway = player.channels[0].resonance;
+        assert!(midway < 0x50 && midway > 0x10, "{midway}");
+        run(&mut player, 3);
+        assert_eq!(player.channels[0].resonance, 0x10);
     }
 
     #[test]

@@ -72,6 +72,10 @@ pub(super) enum Fx {
     EnvelopeSwitch(u8),
     /// IT `Zxx`.
     Filter(u8),
+    /// OpenMPT's `\xx`: `Zxx`, reached by the end of the row.
+    SmoothFilter(u8),
+    /// IT `SFx`: which macro `Zxx` runs.
+    SetMacro(u8),
     /// The Amiga's LED filter: `E00` on, `E01` off.
     LedFilter(bool),
 }
@@ -103,6 +107,7 @@ fn decode_special(parameter: u8) -> Fx {
         12 => Fx::NoteCut(value),
         13 => Fx::NoteDelay(value),
         14 => Fx::PatternDelay(value),
+        15 => Fx::SetMacro(value),
         _ => Fx::None,
     }
 }
@@ -198,6 +203,7 @@ pub(super) fn decode(format: Format, effect: u8, parameter: u8) -> Fx {
                 24 => Fx::SetPan((parameter.min(0x80) as u32 * 255 / 0x80) as u8),
                 25 => Fx::Panbrello(parameter),
                 26 => Fx::Filter(parameter),
+                28 if impulse => Fx::SmoothFilter(parameter),
                 _ => Fx::None,
             }
         }
@@ -535,6 +541,8 @@ impl Player {
                 }
             }
             Fx::NoteCut(0) if format != Format::It => state.volume = 0,
+            Fx::SetMacro(p) if format == Format::It => state.active_macro = p,
+            Fx::Filter(p) | Fx::SmoothFilter(p) if format == Format::It => self.run_macro(song, channel, p, fx),
             Fx::Filter(p) => {
                 if p < 0x80 {
                     state.cutoff = p;
@@ -762,6 +770,7 @@ impl Player {
                     }
                 }
             }
+            Fx::SmoothFilter(p) if format == Format::It => self.run_macro(song, channel, p, fx),
             Fx::Tempo(p) if p < 0x20 && format == Format::It => {
                 // Impulse Tracker: T0x slides the tempo down, T1x up.
                 let step = (p & 15) as i32;

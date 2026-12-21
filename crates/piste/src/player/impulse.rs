@@ -784,6 +784,115 @@ impl Player {
         self.voices[channel].cursor.position = 0;
     }
 
+    /// Runs the MIDI macro a `Zxx` names: below `Z80` the channel's
+    /// chosen macro with the parameter put in for `z`, from `Z80` up the
+    /// fixed macro of that number. Only what the macro tells the tracker's
+    /// own filter is acted on: cutoff and resonance. The sliding kind
+    /// (`\xx`) moves towards the value a step a tick and arrives on the
+    /// row's last.
+    pub(super) fn run_macro(&mut self, song: &Song, channel: usize, parameter: u8, fx: Fx) {
+        let module = &song.module;
+        let defaults;
+        let macros = match &module.macros {
+            Some(macros) => macros,
+            None => {
+                defaults = crate::module::Macros::default();
+                &defaults
+            }
+        };
+        let state = &self.channels[channel];
+        let text = if parameter < 0x80 {
+            macros.parametric.get(state.active_macro as usize)
+        } else {
+            macros.fixed.get(parameter as usize - 0x80)
+        };
+        let Some(text) = text else { return };
+        if text.is_empty() {
+            return;
+        }
+
+        // The values a letter can stand for.
+        let sample = module.samples.get(state.sample);
+        let instrument = self.instrument_named(module, state.instrument);
+        let level = (state.volume * 4 * self.global_volume * 2) as i64
+            * (state.channel_volume as i64
+                * sample.map_or(64, |sample| sample.global_volume as i64)
+                * instrument.map_or(128, |instrument| instrument.global_volume as i64)
+                / 128)
+            >> 20;
+        let velocity = (level / 2).clamp(1, 127) as u8;
+        let mut bytes = [0u8; 32];
+        let mut count = 0;
+        let mut half: Option<u8> = None;
+        for letter in text.bytes() {
+            let nibble = match letter {
+                b'0'..=b'9' => Some(letter - b'0'),
+                b'A'..=b'F' => Some(letter - b'A' + 10),
+                // The MIDI channel: there is none.
+                b'c' => Some(0),
+                _ => None,
+            };
+            let byte = match (nibble, half.take()) {
+                (Some(low), Some(high)) => Some(high << 4 | low),
+                (Some(high), None) => {
+                    half = Some(high);
+                    None
+                }
+                (None, pending) => {
+                    // A lone digit before a letter is a byte of its own.
+                    if let (Some(digit), true) = (pending, count < bytes.len()) {
+                        bytes[count] = digit;
+                        count += 1;
+                    }
+                    match letter {
+                        b'z' => Some(parameter),
+                        b'n' => Some(state.last_note.saturating_sub(1)),
+                        b'v' | b'u' => Some(velocity),
+                        b'x' | b'y' => Some((state.pan / 2).clamp(0, 127) as u8),
+                        b'o' => Some(state.mem_offset),
+                        b'h' => Some((channel & 0x7F) as u8),
+                        b'a' | b'b' | b'p' | b'm' => Some(0),
+                        _ => None,
+                    }
+                }
+            };
+            if let (Some(byte), true) = (byte, count < bytes.len()) {
+                bytes[count] = byte;
+                count += 1;
+            }
+        }
+
+        // Rows left to go, for the sliding kind: it arrives on the last tick.
+        let smooth = matches!(fx, Fx::SmoothFilter(_));
+        let ticks = (self.speed + self.fine_delay) * self.pattern_delay.max(1);
+        let done = self.pass * (self.speed + self.fine_delay) + self.tick;
+        let left = ticks.saturating_sub(done).max(1) as i32;
+        let approach = |current: u8, target: u8| {
+            if smooth && left > 1 {
+                (current as f32 + (target as f32 - current as f32) / left as f32).round() as u8
+            } else {
+                target
+            }
+        };
+        let state = &mut self.channels[channel];
+        let mut at = 0;
+        while at + 3 < count {
+            if bytes[at] == 0xF0 && bytes[at + 1] == 0xF0 {
+                let (what, value) = (bytes[at + 2], bytes[at + 3]);
+                if value < 0x80 {
+                    match what {
+                        0 => state.cutoff = approach(state.cutoff, value),
+                        1 => state.resonance = approach(state.resonance, value),
+                        _ => {}
+                    }
+                }
+                at += 4;
+            } else {
+                at += 1;
+            }
+        }
+    }
+
     /// One tick of vibrato. The oscillator moves on before it is read, on
     /// every tick of the row; "old effects" holds it still on the first
     /// tick, doubles the depth and turns the wave upside down.
