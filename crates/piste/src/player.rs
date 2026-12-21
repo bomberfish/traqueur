@@ -17,7 +17,7 @@ use voice::{EnvelopeCursor, Voice};
 use crate::mixer::{self, FRAC_BITS, Interpolation};
 use crate::module::{
     Cell, DuplicateAction, DuplicateCheck, Format, Module, NOTE_CUT, NOTE_FADE, NOTE_OFF, NewNoteAction,
-    ORDER_END, ORDER_SKIP, Sample, VolCmd,
+    ORDER_END, ORDER_SKIP, PanLaw, Sample, VolCmd,
 };
 use crate::paula::Amiga;
 use crate::quirks::{Quirk, Quirks};
@@ -1356,7 +1356,7 @@ impl Player {
                 pan = (pan + envelope_pan * room / 32).clamp(0, 255);
             }
             let position = (0.5 + (pan as f32 - 128.0) / 256.0 * separation).clamp(0.0, 1.0);
-            let (pan_left, pan_right) = if module.format == Format::Xm {
+            let (pan_left, pan_right) = if module.pan_law == PanLaw::EqualPower {
                 // FastTracker keeps power constant across the field.
                 ((1.0 - position).sqrt(), position.sqrt())
             } else {

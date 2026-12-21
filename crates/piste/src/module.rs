@@ -271,6 +271,18 @@ impl Default for ChannelSetting {
     }
 }
 
+/// How a pan position divides a voice between left and right.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PanLaw {
+    /// Each side's share is its distance from the other: centre is half
+    /// on each.
+    #[default]
+    Linear,
+    /// FastTracker's: the square root of that, so a voice is as loud
+    /// wherever it sits.
+    EqualPower,
+}
+
 #[derive(Clone, Debug)]
 pub struct Module {
     pub format: Format,
@@ -322,6 +334,8 @@ pub struct Module {
     pub amiga_limits: bool,
     /// Music for the Amiga's own sound chip, which the player can imitate.
     pub amiga: bool,
+    /// How a pan position divides a voice between left and right.
+    pub pan_law: PanLaw,
     /// The quirks of the tracker that made the file.
     pub quirks: crate::quirks::Quirks,
     /// Pattern highlighting hints.
@@ -367,6 +381,7 @@ impl Module {
             fast_volume_slides: false,
             amiga_limits: false,
             amiga: false,
+            pan_law: if format == Format::Xm { PanLaw::EqualPower } else { PanLaw::Linear },
             quirks: crate::quirks::Quirks::of(format),
             rows_per_beat: 4,
             rows_per_measure: 16,

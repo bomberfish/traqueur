@@ -1,0 +1,306 @@
+//! PolyTracker `.ptm` files.
+//!
+//! The layout follows S3M's, the effects ProTracker's with a few more.
+//! Sample data is delta-coded byte by byte, also in 16-bit samples.
+
+use crate::load::common::{Cmd, Event, Grid, MAX_PADDING, Rules, mod_effect, orders};
+use crate::load::reader::{LoadError, Reader, Result, decode_text};
+use crate::module::{ChannelSetting, Format, Loop, LoopKind, Module, NOTE_CUT, NOTE_NONE, Sample};
+
+const HEADER_LENGTH: usize = 608;
+const SAMPLE_HEADER_LENGTH: usize = 80;
+const ROWS: usize = 64;
+
+/// Decodes PolyTracker's sample data: a delta-coded byte stream which,
+/// for 16-bit samples, then holds little-endian words.
+fn decode(bytes: &[u8], bits16: bool, frames: usize, padding: &mut usize) -> Vec<i16> {
+    let width = if bits16 { 2 } else { 1 };
+    let present = bytes.len() / width;
+    let decoded = frames.min(present.saturating_add(*padding));
+    *padding -= decoded.saturating_sub(present).min(*padding);
+    let mut value = 0u8;
+    let mut stream = bytes.iter().map(|delta| {
+        value = value.wrapping_add(*delta);
+        value
+    });
+    let mut data = Vec::with_capacity(decoded);
+    for _ in 0..decoded.min(present) {
+        data.push(if bits16 {
+            let low = stream.next().unwrap_or(0);
+            i16::from_le_bytes([low, stream.next().unwrap_or(0)])
+        } else {
+            i16::from(stream.next().unwrap_or(0) as i8) << 8
+        });
+    }
+    data.resize(decoded, 0);
+    data
+}
+
+pub fn load(data: &[u8]) -> Result<Module> {
+    let file = Reader::new(data);
+    let mut reader = file;
+    if data.get(44..48) != Some(b"PTMF") {
+        return Err(LoadError::NotThisFormat);
+    }
+    let Ok(header) = reader.bytes(HEADER_LENGTH) else { return Err(LoadError::NotThisFormat) };
+    let mut header = Reader::new(header);
+    let title = header.bytes(28)?;
+    let eof = header.u8()?;
+    let version_low = header.u8()?;
+    let version_high = header.u8()?;
+    header.skip(1)?;
+    let order_count = header.u16le()? as usize;
+    let sample_count = header.u16le()? as usize;
+    let pattern_count = header.u16le()? as usize;
+    let channels = header.u16le()? as usize;
+    let flags = header.u16le()?;
+    header.skip(2 + 4 + 16)?;
+    let pans = header.bytes(32)?;
+    let order_bytes = header.bytes(256)?;
+    if eof != 26
+        || version_high > 2
+        || flags != 0
+        || !(1..=32).contains(&channels)
+        || !(1..=256).contains(&order_count)
+        || !(1..=255).contains(&sample_count)
+        || !(1..=128).contains(&pattern_count)
+    {
+        return Err(LoadError::NotThisFormat);
+    }
+    let pattern_offsets: Vec<usize> =
+        (0..pattern_count).map(|_| header.u16le().map(|offset| (offset as usize) << 4)).collect::<Result<_>>()?;
+    if reader.remaining() < sample_count * SAMPLE_HEADER_LENGTH {
+        return Err(LoadError::Truncated);
+    }
+
+    let rules = Rules { global7: true, ..Rules::new(Format::It) };
+    let mut module = Module::new(rules.family);
+    module.type_name = "ptm".to_string();
+    module.format_name = "PolyTracker".to_string();
+    module.tracker = format!("PolyTracker {version_high}.{version_low:02x}");
+    module.title = decode_text(title);
+    module.channels = channels;
+    module.old_effects = true;
+    module.pan_law = crate::module::PanLaw::EqualPower;
+    module.compatible_gxx = true;
+    module.orders = orders(&order_bytes[..order_count], Some(0xFF), Some(0xFE));
+    module.channel_settings = pans[..channels]
+        .iter()
+        .map(|pan| ChannelSetting { pan: ((pan & 0x0F) << 4) + 4, ..ChannelSetting::default() })
+        .collect();
+
+    let mut padding = MAX_PADDING;
+    let mut bits16 = Vec::with_capacity(sample_count);
+    for _ in 0..sample_count {
+        let mut header = Reader::new(reader.bytes(SAMPLE_HEADER_LENGTH)?);
+        let mut sample = Sample { global_volume: 64, ..Sample::default() };
+        let flags = header.u8()?;
+        sample.filename = header.string(12)?;
+        sample.volume = header.u8()?.min(64);
+        // The speed is that of C-4.
+        sample.c5_speed = header.u16le()? as u32 * 2;
+        header.skip(2)?;
+        let data_offset = header.u32le()? as usize;
+        let mut length = header.u32le()?;
+        let mut loop_start = header.u32le()?;
+        let mut loop_end = header.u32le()?;
+        header.skip(14)?;
+        sample.name = header.string(28)?;
+        let wide = flags & 0x10 != 0 && flags & 3 == 1;
+        bits16.push(wide);
+        if flags & 3 == 1 {
+            if loop_end > loop_start {
+                loop_end -= 1;
+            }
+            if wide {
+                length /= 2;
+                loop_start /= 2;
+                loop_end /= 2;
+            }
+            if length != 0
+                && let Ok(mut source) = file.at(data_offset)
+            {
+                let bytes = source.bytes_lenient((length as usize).saturating_mul(if wide { 2 } else { 1 }));
+                sample.data = decode(bytes, wide, length as usize, &mut padding);
+            }
+            let end = loop_end.min(sample.data.len() as u32);
+            if flags & 0x04 != 0 && loop_start < end {
+                let kind = if flags & 0x08 != 0 { LoopKind::PingPong } else { LoopKind::Forward };
+                sample.loop_ = Loop { kind, start: loop_start, end };
+            }
+        }
+        module.samples.push(sample);
+    }
+
+    for offset in pattern_offsets {
+        let mut grid = Grid::new(ROWS, channels);
+        let source = if offset == 0 { None } else { file.at(offset).ok() };
+        if let Some(mut source) = source {
+            let mut row = 0;
+            while row < ROWS {
+                let Ok(what) = source.u8() else { break };
+                if what == 0 {
+                    row += 1;
+                    continue;
+                }
+                // Channels beyond those in use are read and dropped.
+                let mut scratch = Event::default();
+                let event = grid.get_mut(row, (what & 0x1F) as usize).unwrap_or(&mut scratch);
+                if what & 0x20 != 0 {
+                    let (note, instrument) = pair(&mut source);
+                    event.note = match note {
+                        254 => NOTE_CUT,
+                        1..=120 => note,
+                        _ => NOTE_NONE,
+                    };
+                    event.instrument = instrument;
+                }
+                if what & 0x40 != 0 {
+                    let (command, param) = pair(&mut source);
+                    (event.cmd, event.param) = match command {
+                        0x00..=0x0F => mod_effect(command, param),
+                        0x10 => (Cmd::GlobalVolume, param),
+                        0x11 => (Cmd::Retrig, param),
+                        0x12 => (Cmd::FineVibrato, param),
+                        // Note slides, with and without retrigger: not supported.
+                        0x13..=0x16 => (Cmd::None, 0),
+                        0x17 => (Cmd::ReverseOffset, param),
+                        _ => (Cmd::None, 0),
+                    };
+                    match event.cmd {
+                        Cmd::Panning => {
+                            (event.cmd, event.param) = (Cmd::S3mEx, 0x80 | ((event.param >> 3).max(1) - 1) & 0x0F)
+                        }
+                        Cmd::GlobalVolume => event.param = event.param.min(0x40) * 2,
+                        // Offsets count bytes, also in 16-bit samples.
+                        Cmd::Offset => {
+                            let wide = (event.instrument as usize).checked_sub(1).and_then(|index| bits16.get(index));
+                            if wide == Some(&true) {
+                                event.param /= 2;
+                            }
+                        }
+                        Cmd::None => event.param = 0,
+                        _ => {}
+                    }
+                }
+                if what & 0x80 != 0 {
+                    event.set_volume(source.u8().unwrap_or(0));
+                }
+            }
+        }
+        module.patterns.push(grid.pattern(&rules));
+    }
+    Ok(module)
+}
+
+/// The next two bytes, or zeros (reading nothing) if both are not there.
+fn pair(source: &mut Reader) -> (u8, u8) {
+    match source.bytes(2) {
+        Ok(bytes) => (bytes[0], bytes[1]),
+        Err(_) => (0, 0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::module::VolCmd;
+
+    /// Two channels, one pattern, an 8-bit and a 16-bit sample.
+    fn demo() -> Vec<u8> {
+        let mut file = b"demo".to_vec();
+        file.resize(28, 0);
+        file.extend([26, 0x03, 0x02, 0]);
+        for word in [2u16, 2, 1, 2, 0] {
+            file.extend(word.to_le_bytes());
+        }
+        file.extend([0, 0]);
+        file.extend(b"PTMF");
+        file.extend([0; 16]);
+        let mut pans = [7u8; 32];
+        pans[1] = 15;
+        file.extend(pans);
+        let mut orders = [0xFFu8; 256];
+        orders[0] = 0;
+        file.extend(orders);
+        // The pattern at paragraph 0x31.
+        let mut offsets = [0u8; 256];
+        offsets[0] = 0x31;
+        file.extend(offsets);
+        assert_eq!(file.len(), HEADER_LENGTH);
+        for (index, (flags, length)) in [(0x05u8, 4u32), (0x11, 8)].into_iter().enumerate() {
+            let mut header = vec![flags];
+            header.extend(b"file.smp\0\0\0\0");
+            header.push(40);
+            header.extend(4181u16.to_le_bytes());
+            header.extend([0, 0]);
+            header.extend((0x300u32 + index as u32 * 4).to_le_bytes());
+            header.extend(length.to_le_bytes());
+            header.extend(1u32.to_le_bytes());
+            header.extend(4u32.to_le_bytes());
+            header.extend([0; 14]);
+            let mut name = b"sample".to_vec();
+            name.resize(28, 0);
+            header.extend(name);
+            header.extend(b"PTMS");
+            file.extend(header);
+        }
+        assert_eq!(file.len(), 0x300);
+        // Deltas: 1, 2, 3, 4 and then the words 0x0100, 0x0302...
+        file.extend([1, 1, 1, 1]);
+        file.extend([0, 1, 1, 1, 1, 1, 1, 1]);
+        file.resize(0x310, 0);
+        // Row 0: a note with volume and a pan; a global volume; row 1: an
+        // offset into the 16-bit sample.
+        file.extend([0x20 | 0x40 | 0x80, 61, 1, 0x08, 0x40, 33]);
+        file.extend([0x40 | 1, 0x10, 0x30, 0]);
+        file.extend([0x20 | 0x40, 62, 2, 0x09, 0x10, 0]);
+        file.extend([0; 62]);
+        file
+    }
+
+    #[test]
+    fn loads_a_small_file() {
+        let module = load(&demo()).unwrap();
+        assert_eq!(module.type_name, "ptm");
+        assert_eq!(module.tracker, "PolyTracker 2.03");
+        assert_eq!(module.title, "demo");
+        assert_eq!(module.orders, vec![0]);
+        assert_eq!((module.channel_settings[0].pan, module.channel_settings[1].pan), (0x74, 0xF4));
+        let cells = &module.patterns[0].cells;
+        assert_eq!(cells.len(), 128);
+        let cell = cells[0];
+        assert_eq!((cell.note, cell.instrument, cell.vol_cmd, cell.vol), (61, 1, VolCmd::Volume, 33));
+        // Panning 0x40 is S87.
+        assert_eq!((cell.effect, cell.param), (19, 0x87));
+        // Global volume 0x30 on Impulse Tracker's scale.
+        assert_eq!((cells[1].effect, cells[1].param), (22, 0x60));
+        // The offset is halved for the 16-bit sample.
+        assert_eq!((cells[2].note, cells[2].effect, cells[2].param), (62, 15, 0x08));
+
+        let sample = &module.samples[0];
+        assert_eq!((sample.name.as_str(), sample.filename.as_str()), ("sample", "file.smp"));
+        assert_eq!(sample.data, vec![0x100, 0x200, 0x300, 0x400]);
+        assert_eq!((sample.volume, sample.c5_speed), (40, 8362));
+        assert_eq!(sample.loop_, Loop { kind: LoopKind::Forward, start: 1, end: 3 });
+        let sample = &module.samples[1];
+        assert_eq!(sample.data, vec![0x0100, 0x0302, 0x0504, 0x0706]);
+        assert_eq!(sample.loop_, Loop::default());
+    }
+
+    #[test]
+    fn truncated_and_garbage() {
+        let file = demo();
+        assert_eq!(load(&[0x55; 4096]).err(), Some(LoadError::NotThisFormat));
+        assert_eq!(load(&file[..100]).err(), Some(LoadError::NotThisFormat));
+        assert_eq!(load(&file[..700]).err(), Some(LoadError::Truncated));
+        // Cut in the 16-bit sample: the patterns are gone, the samples
+        // are padded.
+        let module = load(&file[..0x300 + 7]).unwrap();
+        assert_eq!(module.samples[1].data, vec![0x0100, 0, 0, 0]);
+        assert!(module.patterns[0].cells.iter().all(|cell| cell.is_empty()));
+        for length in 0..file.len() {
+            let _ = load(&file[..length]);
+        }
+    }
+}

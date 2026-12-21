@@ -1,14 +1,28 @@
 //! Loading modules from bytes.
 
+pub mod amf;
 pub mod amiga;
 mod chunk;
+mod common;
+pub mod composer669;
+pub mod dsm;
 pub mod dsym;
+pub mod far;
+pub mod gdm;
+pub mod imf;
+pub mod mtm;
+pub mod ptm;
+pub mod stm;
+pub mod ult;
+pub mod unpack;
 mod fxconv;
 pub mod ims;
 mod inflate;
 pub mod it;
 pub mod j2b;
 pub mod mdl;
+pub mod mo3;
+pub mod med;
 pub mod psm;
 pub mod reader;
 pub mod rtm;
@@ -31,21 +45,75 @@ fn settle_quirks(module: &mut Module) {
         module.quirks.set(Quirk::ModPlugLevels);
         module.quirks.set(Quirk::OneLoopAtATime);
     }
+    // A format that borrows another's rules does not borrow its tracker's
+    // accidents: only real MOD files get ProTracker's, and so on.
+    let native = match module.format {
+        Format::Mod => "mod",
+        Format::S3m => "s3m",
+        Format::Xm => "xm",
+        Format::It => "it",
+    };
+    // (MO3 is a wrapping, not a format: what is inside keeps its ways.)
+    if module.type_name != native && module.type_name != "mo3" {
+        module.quirks = Quirks::none();
+    }
 }
 
-/// Parses a module, trying each format in turn. Formats with a signature
-/// are tried first; MOD, which may have none, is last.
+/// How many containers deep a module may sit: a packed file inside a
+/// package, say.
+const MAX_NESTING: usize = 2;
+
+/// Parses a module. A packed file or container (PowerPacker, XPK, MMCMP,
+/// Unreal package, gzip) is unwrapped first; then each format is tried in
+/// turn.
 pub fn load(data: &[u8]) -> Result<Module> {
+    load_nested(data, MAX_NESTING)
+}
+
+fn load_nested(data: &[u8], nesting_left: usize) -> Result<Module> {
+    if nesting_left > 0 {
+        match unpack::try_unpack(data) {
+            Ok(unpacked) => return load_nested(&unpacked, nesting_left - 1),
+            Err(LoadError::NotThisFormat) => {}
+            // It has a packer's signature but does not unpack. Should a
+            // module merely look like one, it still loads as itself.
+            Err(error) => {
+                return match load_plain(data) {
+                    Err(LoadError::NotThisFormat) => Err(error),
+                    result => result,
+                };
+            }
+        }
+    }
+    load_plain(data)
+}
+
+/// Tries each format loader. Formats with a signature are tried first;
+/// MOD, which may have none, is last.
+fn load_plain(data: &[u8]) -> Result<Module> {
     let loaders: &[fn(&[u8]) -> Result<Module>] = &[
         it::load,
         xm::load,
         s3m::load,
+        mo3::load,
         mdl::load,
         psm::load,
         rtm::load,
         j2b::load,
         dsym::load,
+        far::load,
+        ult::load,
+        mtm::load,
+        ptm::load,
+        gdm::load,
+        dsm::load,
+        imf::load,
+        amf::load,
+        med::load,
+        stm::load_stx,
+        stm::load,
         // No signature from here on: recognised by their headers making sense.
+        composer669::load,
         ims::load,
         amiga::load,
     ];

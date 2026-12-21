@@ -32,6 +32,16 @@ pub(crate) fn zlib(input: &[u8], limit: usize) -> Option<Inflated> {
     Some(Inflated { data: out, complete })
 }
 
+/// Decompresses a bare DEFLATE stream that must be whole and fit in
+/// `limit` bytes. Returns the output and how much of `input` it took.
+pub(crate) fn stream(input: &[u8], limit: usize) -> Option<(Vec<u8>, usize)> {
+    let mut bits = Bits::new(input);
+    let mut out = Vec::new();
+    inflate(&mut bits, &mut out, limit)?;
+    let used = input.len() - bits.rest().len();
+    Some((out, used))
+}
+
 /// Decompresses a bare DEFLATE stream, producing at most `limit` bytes.
 #[cfg(test)]
 pub(crate) fn raw(input: &[u8], limit: usize) -> Inflated {
