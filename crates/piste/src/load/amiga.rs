@@ -563,16 +563,20 @@ fn load_signed(data: &[u8]) -> Result<Module> {
     let protracker = matches!(&magic, b"M.K." | b"M!K!" | b"PATT") && only_amiga_notes && !has_zero_loop_length;
     // Files with a channel count in their signature came from PC trackers.
     let generic = magic.ends_with(b"CHN") || magic.ends_with(b"CH") || magic.ends_with(b"CN") || magic.starts_with(b"TDZ");
-    // Any four-channel Amiga MOD, played in ProTracker, takes a new tempo
-    // a tick late: its timer, not the file, decides.
+    // Any four-channel Amiga MOD, played in ProTracker, gets ProTracker's
+    // ways, a new tempo a tick late among them: the player, not the file,
+    // decides.
     let amiga_timer = channels == 4 && only_amiga_notes && !generic;
     if !protracker {
         if !amiga_timer {
             module.quirks.unset(Quirk::TempoOnSecondTick);
         }
-        module.quirks.unset(Quirk::SampleSwap);
-        module.quirks.unset(Quirk::StackedOffset);
-        module.quirks.unset(Quirk::ArpeggioWraparound);
+        // (ProTracker's other habits too.)
+        if !amiga_timer {
+            module.quirks.unset(Quirk::SampleSwap);
+            module.quirks.unset(Quirk::StackedOffset);
+            module.quirks.unset(Quirk::ArpeggioWraparound);
+        }
     }
     module.amiga = only_amiga_notes && !generic;
     module.warnings = warnings;
