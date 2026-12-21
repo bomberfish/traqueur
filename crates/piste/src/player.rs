@@ -1390,7 +1390,8 @@ impl Player {
         state.retrigger_count = 0;
         state.tremor_count = 0;
         state.tremor_muted = false;
-        if state.vibrato_wave < 4 {
+        // (DigiBooster leaves the vibrato where it was.)
+        if state.vibrato_wave < 4 && song.module.oscillator != crate::module::Oscillator::DigiBooster {
             state.vibrato_position = 0;
         }
         if state.tremolo_wave < 4 {
@@ -2812,6 +2813,22 @@ mod tests {
         assert_eq!((player.channels[0].tremolo_delta, player.channels[0].tremolo_position), ((33 * 4 / 16 + 2) / 4, 0));
         run(&mut player, 2);
         assert_eq!((player.channels[0].tremolo_delta, player.channels[0].tremolo_position), ((96 * 4 / 16 + 2) / 4, 16));
+    }
+
+    #[test]
+    fn digibooster_one_vibrates_on_its_own_wave_too() {
+        use crate::module::Oscillator;
+        // 48F on two notes, under MOD rules: DigiBooster's wave, at half
+        // as many steps, carrying on through the second note.
+        let cells = vec![Cell { effect: 4, param: 0x8F, ..note(61) }, Cell { effect: 4, param: 0x8F, ..note(61) }];
+        let mut module = module(Format::Mod, cells);
+        module.oscillator = Oscillator::DigiBooster;
+        let mut player = Player::new(Song::new(module), 48_000);
+        let wave = crate::tables::digibooster_waveform;
+        run(&mut player, 2);
+        assert_eq!((player.channels[0].vibrato_delta, player.channels[0].vibrato_position), (wave(0) * 15 / 16, 32));
+        run(&mut player, 6);
+        assert_eq!((player.channels[0].vibrato_delta, player.channels[0].vibrato_position), (wave(40) * 15 / 16, 192));
     }
 
     #[test]

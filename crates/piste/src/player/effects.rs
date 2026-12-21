@@ -2,11 +2,11 @@
 //! and what they do on the first tick of a row and on the ticks after.
 
 use super::{Player, recall};
-use crate::module::{Arpeggio, FirstTick, Format, GlideCarry, NewNoteAction, VolCmd};
+use crate::module::{Arpeggio, FirstTick, Format, GlideCarry, NewNoteAction, Oscillator, VolCmd};
 use crate::quirks::Quirk;
 use crate::song::{Song, TEMPO_UNIT};
 use crate::wave::Layout;
-use crate::tables::{IT_VOLUME_PORTA, hertz_linear_slide, hertz_slide, modplug_slide, retrigger_volume, waveform};
+use crate::tables::{IT_VOLUME_PORTA, digibooster_waveform, hertz_linear_slide, hertz_slide, modplug_slide, retrigger_volume, waveform};
 
 /// An effect, whichever format wrote it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1182,7 +1182,11 @@ impl Player {
             return self.vibrato_impulse(song, channel);
         }
         let state = &mut self.channels[channel];
-        let wave = waveform(state.vibrato_wave, state.vibrato_position, &mut self.random);
+        let wave = match module.oscillator {
+            // DigiBooster's wave, at half as many steps.
+            Oscillator::DigiBooster => digibooster_waveform(state.vibrato_position / 4),
+            Oscillator::Family => waveform(state.vibrato_wave, state.vibrato_position, &mut self.random),
+        };
         let depth = state.vibrato_depth as i32;
         state.vibrato_delta = if module.format == Format::It {
             // Half as deep unless the song asks for "old effects".
@@ -1200,8 +1204,14 @@ impl Player {
             return self.tremolo_impulse(song, channel);
         }
         let state = &mut self.channels[channel];
-        let wave = waveform(state.tremolo_wave, state.tremolo_position, &mut self.random);
-        let divisor = if module.format == Format::It && !module.old_effects { 64 } else { 32 };
+        let digibooster = module.oscillator == Oscillator::DigiBooster;
+        let wave = if digibooster {
+            digibooster_waveform(state.tremolo_position / 4)
+        } else {
+            waveform(state.tremolo_wave, state.tremolo_position, &mut self.random)
+        };
+        // (DigiBooster's tremolo is half as deep.)
+        let divisor = if digibooster || (module.format == Format::It && !module.old_effects) { 64 } else { 32 };
         state.tremolo_delta = wave * state.tremolo_depth as i32 / divisor;
         state.tremolo_position = state.tremolo_position.wrapping_add(state.tremolo_speed.wrapping_mul(4));
     }

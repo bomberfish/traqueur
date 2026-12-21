@@ -122,6 +122,8 @@ pub fn load(data: &[u8]) -> Result<Module> {
     module.one_loop_at_a_time = true;
     // An arpeggio plays its notes outright, starting on the second.
     module.arpeggio = crate::module::Arpeggio::HeldFromSecond;
+    // Vibrato and tremolo on DigiBooster's own wave.
+    module.oscillator = crate::module::Oscillator::DigiBooster;
     module.format_name = "DigiBooster".to_string();
     module.tracker = format!("Digi Booster {}.{}", version >> 4, version & 0x0F);
     module.title = title;
