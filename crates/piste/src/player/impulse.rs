@@ -611,8 +611,10 @@ impl Player {
                         self.random ^= self.random << 5;
                         (self.random & 0xFF) as i32 - 128
                     };
-                    voice.volume_swing = next() * definition.volume_swing as i32 / 128;
-                    voice.pan_offset = next() * definition.pan_swing as i32 / 128;
+                    // In sixty-fourths of the note's own volume, and in
+                    // panning positions.
+                    voice.volume_swing = (next() * definition.volume_swing as i32 / 64 + 1) * 64 / 199;
+                    voice.pan_offset = next() * definition.pan_swing as i32 / 32;
                 }
             }
         }

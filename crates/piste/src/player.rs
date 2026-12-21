@@ -1464,13 +1464,21 @@ impl Player {
             // Level.
             let instrument_volume = instrument.map_or(1.0, |instrument| instrument.global_volume as f32 / 128.0);
             let swing = (64 + voice.volume_swing).clamp(0, 128) as f32 / 64.0;
+            // Impulse Tracker's swing may also raise a note, as far as the
+            // sample's and instrument's own volumes leave room.
+            let room = if module.format == Format::It {
+                1.0 / (sample.global_volume as f32 / 64.0 * instrument_volume).max(1.0 / 128.0)
+            } else {
+                1.0
+            };
+            let swing = swing.min(room);
             let level = voice.volume as f32 / 64.0
                 * voice.channel_volume as f32 / 64.0
                 * envelope_volume
                 * (fade.max(0) as f32 / 65536.0)
                 * (sample.global_volume as f32 / 64.0)
                 * instrument_volume
-                * swing.min(1.0)
+                * swing
                 * global;
             let silenced = voice.dying
                 || muted.get(voice.channel).copied().unwrap_or(false)
