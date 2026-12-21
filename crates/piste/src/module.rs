@@ -62,7 +62,8 @@ pub enum VolCmd {
 /// the letters `0-9A-Z` (effect 0 with parameter 0 is "nothing"); for S3M
 /// and IT, 1..=26 for `A-Z` and 0 for "nothing". MOD has a few more, which
 /// only converted formats use: [`EFFECT_SYNTH_PORTA`], [`EFFECT_RETUNE`],
-/// [`EFFECT_TEMPO`], [`EFFECT_PARAMETER_LOW`] and [`EFFECT_MEGA_ARPEGGIO`]; and every
+/// [`EFFECT_TEMPO`], [`EFFECT_PARAMETER_LOW`], [`EFFECT_MEGA_ARPEGGIO`] and
+/// [`EFFECT_SYNTH_JUMP`]; and every
 /// family but XM's has the note slides from [`EFFECT_NOTE_SLIDE_UP`] on,
 /// [`EFFECT_KEY_OFF`], and the backwards playing from
 /// [`EFFECT_PLAY_BACKWARDS`] on.
@@ -98,6 +99,12 @@ pub const EFFECT_PARAMETER_LOW: u8 = 39;
 /// arpeggio. The low half of the parameter picks one of sixteen sixteen-
 /// step note patterns, which the channel steps through a tick at a time.
 pub const EFFECT_MEGA_ARPEGGIO: u8 = 48;
+/// MOD-family effect beyond the letters: OctaMED's synth jump. On the
+/// row's first tick, the second track of the channel's synthetic
+/// instrument (see [`Synth`](crate::synth::Synth)) carries on at the first
+/// [`Step::Mark`](crate::synth::Step::Mark) numbered the parameter or more,
+/// leaving off any wait.
+pub const EFFECT_SYNTH_JUMP: u8 = 49;
 
 /// Effect beyond the letters, in every family but FastTracker's: slides
 /// the note up by whole semitones. The parameter's high nibble is how

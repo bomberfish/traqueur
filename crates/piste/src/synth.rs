@@ -76,6 +76,57 @@ pub enum Step {
     /// all, starting now; meanwhile the track takes no turns. Ends the
     /// turn.
     VolumeSlide { step: i8, ticks: u8 },
+
+    // OctaMED's steps. In its scripts the level and the pitch move on by
+    // themselves on every turn a track takes, waits included, before its
+    // steps run; a few things run on every tick, whatever the pace.
+    /// Does nothing: marks the place of the original's byte `n` in its
+    /// table, for [`EFFECT_SYNTH_JUMP`](crate::module::EFFECT_SYNTH_JUMP)
+    /// to find.
+    Mark(u16),
+    /// As [`Step::Pace`], but the count to the track's next turn, already
+    /// under way, is left alone: the new pace is felt from that turn on.
+    Repace(u8),
+    /// From now on, on each of this track's turns, the level moves by
+    /// this much (0..=64 is the scale; it stops at either end). The step
+    /// is taken in 256ths of a level and wraps at 16 bits, as the
+    /// original's does, so a step of 128 or more goes down.
+    VolumeStep(i16),
+    /// From now on, on each of this track's turns, the period falls by
+    /// this much (rises, if it is negative). What has been bent stays bent.
+    PitchStep(i16),
+    /// Drop what [`Step::PitchStep`] and [`Step::Bend`] have done to the
+    /// pitch so far (they go on from there), and the arpeggio's note of
+    /// this tick. Ends the turn.
+    ResetPitch,
+    /// From now on, on each of this track's turns, the level is read from
+    /// a waveform: one-based sample number `sample`, a value of its first
+    /// 128 at a turn, -128..=127 standing for 0..=64. At the 128th it
+    /// stays, or starts over if `looped`. A sample that is not there
+    /// reads as 0 (half the level).
+    VolumeEnvelope { sample: u16, looped: bool },
+    /// The `notes` steps after this one are an arpeggio's
+    /// ([`Step::ArpeggioNote`]): from this tick on, every tick plays the
+    /// next of them, round and round, until the note ends. The track
+    /// carries on after them. Ends the turn (none, with no notes).
+    Arpeggio(u8),
+    /// A note of an arpeggio, in semitones above the one played. Run as
+    /// a step, it does nothing.
+    ArpeggioNote(u8),
+    /// A vibrato in OctaMED's manner runs on every tick: the period moves
+    /// by the waveform's value (-128..=127) times `depth`, over 256 (and
+    /// rounded towards zero, in quarters of a period). Its position moves
+    /// `speed` 512ths of a cycle a tick. Depth 0 stops it.
+    VibratoSpeed(u8),
+    /// See [`Step::VibratoSpeed`].
+    VibratoDepth(u8),
+    /// The vibrato's waveform: a sine for 0, else the first 32 values of
+    /// one-based sample number `sample` (a sample not there reads as 0).
+    VibratoWave(u16),
+    /// After `ticks` more ticks, the track carries on at step `then`,
+    /// whatever it is doing: a wait goes on, and the pace is not reset.
+    /// For a note's hold and decay.
+    Hold { ticks: u8, then: u16 },
 }
 
 /// A synthetic instrument's program.
@@ -84,7 +135,10 @@ pub struct Synth {
     /// The scripts, each a list of steps. All of them take their turn on
     /// every tick, in this order, so a [`Step::Restart`] reaches a later
     /// track within the same tick. (Future Composer has two: one for the
-    /// waveform and pitch, one for the level.)
+    /// waveform and pitch, one for the level. OctaMED has the same two the
+    /// other way round, and its pattern command
+    /// [`EFFECT_SYNTH_JUMP`](crate::module::EFFECT_SYNTH_JUMP) moves the
+    /// second.)
     pub tracks: Vec<Vec<Step>>,
     /// The pitch table [`Step::Transpose`] and [`Step::Note`] look notes
     /// up in: an Amiga period for each entry, the pattern note 1 being

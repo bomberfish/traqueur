@@ -22,9 +22,10 @@ use super::Player;
 use super::effects::Fx;
 use super::voice::Voice;
 use crate::mixer::FRAC_BITS;
+use crate::module::EFFECT_SYNTH_JUMP;
 use crate::song::Song;
 use crate::synth::{Change, Step, Synth};
-use crate::wave::Wave;
+use crate::wave::{GUARD_BEFORE, Wave};
 
 /// Tracks of a script that are run; any beyond are ignored.
 const MAX_TRACKS: usize = 4;
@@ -60,29 +61,69 @@ struct Track {
     slide: i8,
     slides_left: u8,
     sliding: bool,
+
+    // What moves on by itself on each turn (OctaMED).
+    /// Added to the level, in 256ths.
+    level_step: i16,
+    /// Taken from the period, in quarter units.
+    pitch_step: i16,
+    /// The one-based sample the level is read from, 0 for none; whether
+    /// it starts over after its 128th value, and the next to read.
+    envelope: u16,
+    envelope_loops: bool,
+    envelope_at: u8,
+    /// Ticks to go before carrying on at a step, whatever else happens.
+    hold: Option<(u8, u16)>,
 }
 
 impl Default for Track {
     fn default() -> Self {
-        Track { next: 0, wait: 0, pace: 1, countdown: 0, slide: 0, slides_left: 0, sliding: false }
+        Track {
+            next: 0,
+            wait: 0,
+            pace: 1,
+            countdown: 0,
+            slide: 0,
+            slides_left: 0,
+            sliding: false,
+            level_step: 0,
+            pitch_step: 0,
+            envelope: 0,
+            envelope_loops: false,
+            envelope_at: 0,
+            hold: None,
+        }
     }
 }
 
 impl Track {
     /// One tick of a level slide. The count wraps as the original's does:
     /// a slide of no steps that falls on a moving tick runs 255.
-    fn slide_on(&mut self, volume: &mut u8) {
+    fn slide_on(&mut self, volume: &mut u16) {
         self.sliding = !self.sliding;
         if self.sliding {
             self.slides_left = self.slides_left.wrapping_sub(1);
-            let target = *volume as i32 + self.slide as i32;
+            let target = *volume as i32 + self.slide as i32 * 256;
             // Sliding off the scale ends the slide.
-            if !(0..128).contains(&target) {
+            if !(0..128 * 256).contains(&target) {
                 self.slides_left = 0;
             }
-            *volume = target.clamp(0, 64) as u8;
+            *volume = target.clamp(0, FULL as i32) as u16;
         }
     }
+}
+
+/// The level of a voice whose script sets none, in the 256ths it is kept in.
+const FULL: u16 = 64 * 256;
+
+/// Frame `at` of a sample, as the 8-bit original has it; 0 where there is
+/// none (or none kept: frames after a loop are not).
+fn sample_byte(song: &Song, sample: u16, at: usize) -> i32 {
+    let Some(prepared) = (sample as usize).checked_sub(1).and_then(|index| song.waves.get(index)) else { return 0 };
+    if at >= prepared.frames as usize || at >= prepared.main.end as usize {
+        return 0;
+    }
+    prepared.main.data.get(GUARD_BEFORE + at).map_or(0, |value| (*value >> 8) as i32)
 }
 
 /// What a script has asked of the pitch.
@@ -101,8 +142,8 @@ pub(super) struct SynthVoice {
     /// use only then.
     on: bool,
     tracks: [Track; MAX_TRACKS],
-    /// 0..=64.
-    volume: u8,
+    /// In 256ths of the 0..=64 scale.
+    volume: u16,
     pitch: Pitch,
 
     vibrato_speed: u8,
@@ -121,6 +162,21 @@ pub(super) struct SynthVoice {
     /// What the bends so far have added to the period, in quarter units.
     bend: i32,
 
+    /// An arpeggio running (OctaMED): the track and step of its first
+    /// note, how many notes, and the one to play next.
+    arpeggio: Option<(u8, u16, u8)>,
+    arpeggio_at: u8,
+    /// The arpeggio's note of this tick, in semitones up.
+    semitones: u8,
+    /// OctaMED's vibrato: speed, depth, waveform (0 for a sine) and
+    /// position (in 512ths of a cycle), and where it has the period
+    /// this tick, in quarter units.
+    wobble_speed: u8,
+    wobble_depth: u8,
+    wobble_wave: u16,
+    wobble_at: u16,
+    wobble: i32,
+
     /// One-based number of the sample to change to when the present wave
     /// ends; 0 for none.
     queued: u16,
@@ -130,8 +186,10 @@ pub(super) struct SynthVoice {
     resting: bool,
 
     // What the scripts came to on this tick.
-    /// Added to the period, in quarter units.
+    /// Added to the period, in quarter units: in all, and of that what
+    /// takes the note to the pitch table's.
     shift: i32,
+    note_shift: i32,
     /// The period is kept within `longest` (it is always kept above
     /// `shortest`).
     limited: bool,
@@ -152,7 +210,7 @@ impl Default for SynthVoice {
         SynthVoice {
             on: false,
             tracks: [Track::default(); MAX_TRACKS],
-            volume: 64,
+            volume: FULL,
             pitch: Pitch::Offset(0),
             vibrato_speed: 0,
             vibrato_depth: 0,
@@ -164,10 +222,19 @@ impl Default for SynthVoice {
             bends_left: 0,
             bending: false,
             bend: 0,
+            arpeggio: None,
+            arpeggio_at: 0,
+            semitones: 0,
+            wobble_speed: 0,
+            wobble_depth: 0,
+            wobble_wave: 0,
+            wobble_at: 0,
+            wobble: 0,
             queued: 0,
             rest: 0,
             resting: false,
             shift: 0,
+            note_shift: 0,
             limited: false,
             shortest: 0,
             longest: 0,
@@ -184,7 +251,14 @@ impl SynthVoice {
         if !self.on {
             return period;
         }
-        let mut period = period + self.shift as f64;
+        // An arpeggio's interval is a ratio, taken of the note's period
+        // before anything else is added.
+        let mut period = if self.semitones != 0 {
+            let note = period + self.note_shift as f64;
+            note * (-(self.semitones as f64) / 12.0).exp2() + (self.shift - self.note_shift) as f64
+        } else {
+            period + self.shift as f64
+        };
         if self.limited && self.longest > 0 {
             period = period.min(self.longest as f64);
         }
@@ -196,7 +270,7 @@ impl SynthVoice {
     pub(super) fn gain(&self) -> f32 {
         match (self.on, self.resting) {
             (false, _) => 1.0,
-            (true, false) => self.volume as f32 / 64.0,
+            (true, false) => self.volume as f32 / FULL as f32,
             (true, true) => 0.0,
         }
     }
@@ -228,6 +302,29 @@ impl SynthVoice {
                 self.bends_left -= 1;
                 self.bend = (self.bend - self.bend_step as i32 * 4).clamp(-(1 << 20), 1 << 20);
             }
+        }
+    }
+
+    /// A tick of OctaMED's arpeggio and vibrato, which run on every tick
+    /// whatever the scripts' pace.
+    fn wobble_on(&mut self, song: &Song, synth: &Synth) {
+        if let Some((track, first, notes)) = self.arpeggio {
+            let step = synth.tracks.get(track as usize).and_then(|steps| steps.get(first as usize + self.arpeggio_at as usize));
+            self.semitones = match step {
+                Some(Step::ArpeggioNote(note)) => *note,
+                _ => 0,
+            };
+            self.arpeggio_at = (self.arpeggio_at + 1) % notes.max(1);
+        }
+        if self.wobble_depth != 0 {
+            let at = self.wobble_at / 16;
+            let value = match self.wobble_wave {
+                // A sine of 64 steps, read at every other one.
+                0 => crate::tables::sine(((at * 2) % 64 * 4) as u8),
+                wave => sample_byte(song, wave, at as usize),
+            };
+            self.wobble = value * self.wobble_depth as i32 / 64;
+            self.wobble_at = (self.wobble_at + self.wobble_speed as u16) % 512;
         }
     }
 }
@@ -290,9 +387,33 @@ fn next_wave(song: &Song, voice: &mut Voice) {
     voice.cursor.position = ((start as u64) << FRAC_BITS) | voice.synth.fraction as u64;
 }
 
+/// OctaMED's synth jump: the second track carries on at the first mark
+/// numbered `to` or more, leaving off any wait. A track that has yet to
+/// start takes its pace first, and its first turn at once.
+fn synth_jump(synth: &Synth, state: &mut SynthVoice, to: u8) {
+    let Some(steps) = synth.tracks.get(1) else { return };
+    let Some(target) = steps.iter().position(|step| matches!(step, Step::Mark(mark) if *mark >= to as u16)) else { return };
+    let track = &mut state.tracks[1];
+    if track.next == 0 {
+        if let Some(Step::Pace(ticks)) = steps.first() {
+            (track.pace, track.countdown) = (*ticks, 0);
+        }
+    }
+    (track.next, track.wait) = (target as u32, 0);
+}
+
 /// One track's turn on this tick.
 fn turn(song: &Song, synth: &Synth, voice: &mut Voice, index: usize) {
     let mut track = voice.synth.tracks[index];
+    if let Some((ticks, then)) = track.hold {
+        track.hold = match ticks.checked_sub(1) {
+            Some(ticks) => Some((ticks, then)),
+            None => {
+                track.next = then as u32;
+                None
+            }
+        };
+    }
     'turn: {
         // A level slide holds its track up until it is done.
         if track.slides_left != 0 {
@@ -307,6 +428,23 @@ fn turn(song: &Song, synth: &Synth, voice: &mut Voice, index: usize) {
             break 'turn;
         }
         track.countdown = track.pace - 1;
+        // What moves on by itself does so on every turn, waits included.
+        let state = &mut voice.synth;
+        if track.level_step != 0 {
+            state.volume = (state.volume as i32 + track.level_step as i32).clamp(0, FULL as i32) as u16;
+        }
+        if track.pitch_step != 0 {
+            state.bend = (state.bend - track.pitch_step as i32).clamp(i16::MIN as i32, i16::MAX as i32);
+        }
+        if track.envelope != 0 {
+            let value = sample_byte(song, track.envelope, track.envelope_at as usize);
+            state.volume = ((value + 128) * 64).clamp(0, FULL as i32) as u16;
+            if track.envelope_at < 127 {
+                track.envelope_at += 1;
+            } else if track.envelope_loops {
+                track.envelope_at = 0;
+            }
+        }
         if track.wait != 0 {
             track.wait -= 1;
             break 'turn;
@@ -370,7 +508,7 @@ fn turn(song: &Song, synth: &Synth, voice: &mut Voice, index: usize) {
                     voice.synth.bends_left = ticks;
                 }
                 Step::Volume(level) => {
-                    voice.synth.volume = level.min(64);
+                    voice.synth.volume = level.min(64) as u16 * 256;
                     break;
                 }
                 Step::VolumeSlide { step, ticks } => {
@@ -379,6 +517,31 @@ fn turn(song: &Song, synth: &Synth, voice: &mut Voice, index: usize) {
                     track.slide_on(&mut voice.synth.volume);
                     break;
                 }
+                Step::Mark(_) | Step::ArpeggioNote(_) => {}
+                Step::Repace(ticks) => track.pace = ticks,
+                Step::VolumeStep(step) => track.level_step = (step as i32 * 256) as i16,
+                Step::PitchStep(step) => track.pitch_step = step.saturating_mul(4),
+                Step::ResetPitch => {
+                    voice.synth.bend = 0;
+                    voice.synth.semitones = 0;
+                    break;
+                }
+                Step::VolumeEnvelope { sample, looped } => {
+                    (track.envelope, track.envelope_loops, track.envelope_at) = (sample, looped, 0);
+                }
+                Step::Arpeggio(notes) => {
+                    if notes != 0 {
+                        let first = track.next;
+                        track.next = first.saturating_add(notes as u32);
+                        let first = u16::try_from(first).unwrap_or(u16::MAX);
+                        (voice.synth.arpeggio, voice.synth.arpeggio_at) = (Some((index as u8, first, notes)), 0);
+                        break;
+                    }
+                }
+                Step::VibratoSpeed(speed) => voice.synth.wobble_speed = speed,
+                Step::VibratoDepth(depth) => voice.synth.wobble_depth = depth,
+                Step::VibratoWave(sample) => voice.synth.wobble_wave = sample,
+                Step::Hold { ticks, then } => track.hold = Some((ticks, then)),
             }
         }
     }
@@ -428,21 +591,30 @@ impl Player {
         let Some(synth) = &instrument.synth else { return };
         voice.synth.on = true;
         voice.synth.rest = synth.rest;
+        let channel = self.channels.get(voice.channel).filter(|_| voice.foreground);
+        // A synth jump on the row's first tick.
+        if let Some(channel) = channel.filter(|channel| channel.cell.effect == EFFECT_SYNTH_JUMP && self.tick == 0 && self.pass == 0) {
+            synth_jump(synth, &mut voice.synth, channel.cell.param);
+        }
         for index in 0..synth.tracks.len().min(MAX_TRACKS) {
             turn(song, synth, voice, index);
         }
         voice.synth.sway();
+        voice.synth.wobble_on(song, synth);
         voice.synth.resting = synth.rest != 0 && voice.sample + 1 == synth.rest as usize;
 
         // The note the scripts' pitches are relative to: the channel's
         // latest, which a glide may have changed since the voice began.
-        let channel = self.channels.get(voice.channel).filter(|_| voice.foreground);
         let played = channel.map_or(voice.pattern_note, |channel| channel.pattern_note);
         let state = &mut voice.synth;
         state.shortest = synth.period_range.0 as i32 * 4;
         state.longest = synth.period_range.1 as i32 * 4;
         state.limited = state.bend != 0;
         state.shift = state.bend;
+        state.note_shift = 0;
+        if state.wobble_depth != 0 {
+            state.shift += state.wobble;
+        }
         let table = &synth.periods;
         if table.is_empty() || !(1..=120).contains(&played) {
             return;
@@ -460,7 +632,8 @@ impl Player {
             self.note_period(module, *note, sample, voice.c5_speed, finetune)
         });
         if let Some(own) = own {
-            state.shift += table[entry as usize] as i32 * 4 - own;
+            state.note_shift = table[entry as usize] as i32 * 4 - own;
+            state.shift += state.note_shift;
         }
         let mut swing = state.vibrato_value - state.vibrato_depth as i32;
         if swing != 0 && state.vibrato_delay == 0 {
@@ -810,6 +983,198 @@ mod tests {
         // ...with the level script where it was, not started over.
         let peak = |tick: usize| left[tick * TICK..(tick + 1) * TICK].iter().fold(0.0f32, |peak, value| peak.max(value.abs()));
         assert!((peak(13) / peak(0) - 0.5).abs() < 0.01);
+    }
+
+    /// The level of each of the first `ticks` ticks of a note on the
+    /// high sample, in 256ths of the 0..=64 scale.
+    fn fine_levels(module: Module, ticks: usize) -> Vec<i32> {
+        let full = render(super::tests::module(vec![vec![Step::End]], HIGH as u8, vec![note()]), TICK)[TICK / 2];
+        let left = render(module, ticks * TICK);
+        (0..ticks).map(|tick| (left[tick * TICK + TICK / 2] / full * FULL as f32).round() as i32).collect()
+    }
+
+    /// The same in whole levels, for a script on the first track.
+    fn med_levels(track: Vec<Step>, ticks: usize) -> Vec<i32> {
+        fine_levels(module(vec![track], HIGH as u8, vec![note()]), ticks).iter().map(|level| level / 256).collect()
+    }
+
+    /// The average length of a cycle in each of `ticks` ticks from `from`.
+    fn cycle_lengths(samples: &[f32], from: usize, ticks: usize) -> Vec<f64> {
+        (from..from + ticks)
+            .map(|tick| {
+                let rising: Vec<usize> =
+                    (tick * TICK..(tick + 1) * TICK - 1).filter(|at| samples[*at] < 0.0 && samples[*at + 1] >= 0.0).collect();
+                (rising[rising.len() - 1] - rising[0]) as f64 / (rising.len() - 1) as f64
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_new_pace_can_wait_for_the_next_turn() {
+        // A pace from the turn after: the count under way is kept.
+        let track = vec![Step::Pace(2), Step::Volume(40), Step::Repace(1), Step::Volume(20), Step::Volume(10), Step::End];
+        assert_eq!(med_levels(track, 6), [40, 40, 20, 20, 10, 10]);
+        // A pace from now on.
+        let track = vec![Step::Pace(2), Step::Volume(40), Step::Pace(1), Step::Volume(20), Step::Volume(10), Step::End];
+        assert_eq!(med_levels(track, 6), [40, 40, 20, 10, 10, 10]);
+    }
+
+    #[test]
+    fn the_level_steps_on_every_turn() {
+        // Waits and all, and after the track has ended, as far as the
+        // scale goes.
+        let track = vec![Step::Pace(1), Step::Volume(10), Step::VolumeStep(4), Step::Wait(2), Step::Volume(40), Step::End];
+        assert_eq!(med_levels(track, 12), [10, 10, 14, 18, 40, 44, 48, 52, 56, 60, 64, 64]);
+        // Every other tick, at a pace of two.
+        let track = vec![Step::Pace(2), Step::Volume(0), Step::VolumeStep(8), Step::End];
+        assert_eq!(med_levels(track, 8), [0, 0, 0, 0, 8, 8, 16, 16]);
+        // A step of 192 is -64, as the original has it.
+        assert_eq!(med_levels(vec![Step::VolumeStep(192), Step::End], 3), [64, 0, 0]);
+        assert_eq!(med_levels(vec![Step::Volume(4), Step::VolumeStep(-3), Step::End], 4), [4, 4, 1, 0]);
+    }
+
+    #[test]
+    fn the_pitch_steps_on_every_turn_until_reset() {
+        let plain = render(module(vec![vec![Step::End]], SQUARE, vec![note()]), 30 * TICK);
+        // Down by 8 periods a tick from the second, for nine ticks, then
+        // back where it began on the tenth.
+        let track = vec![Step::Pace(1), Step::PitchStep(8), Step::Wait(9), Step::PitchStep(0), Step::ResetPitch, Step::End];
+        let left = render(module(vec![track], SQUARE, vec![note()]), 30 * TICK);
+        let lengths = cycle_lengths(&left, 1, 9);
+        let expected = |tick: usize| 32.0 * (428.0 - 8.0 * tick as f64) * 48_000.0 / 3_546_895.0;
+        for (tick, length) in (1..).zip(&lengths) {
+            assert!((length / expected(tick) - 1.0).abs() < 0.04, "{tick}: {length} {}", expected(tick));
+        }
+        assert_eq!(cycles(&left, 11, 19), cycles(&plain, 11, 19));
+        // Upwards for a negative step.
+        let left = render(module(vec![vec![Step::PitchStep(-8), Step::End]], SQUARE, vec![note()]), 30 * TICK);
+        assert!(cycles(&left, 10, 10) < cycles(&plain, 10, 10));
+    }
+
+    /// The module with a sixth sample, 128 frames rising from -128 by
+    /// 2 a frame, as an 8-bit sample would be loaded.
+    fn with_ramp(mut module: Module) -> Module {
+        let data: Vec<i16> = (0..128).map(|frame| (frame * 2 - 128) << 8).collect();
+        module.samples.push(Sample { data, c5_speed: 8363, volume: 64, global_volume: 64, ..Sample::default() });
+        module
+    }
+
+    #[test]
+    fn the_level_can_follow_a_waveform() {
+        // Read from the second tick: (value + 128) / 4, a level of half the
+        // frame number.
+        let envelope = |looped| vec![Step::VolumeEnvelope { sample: 6, looped }, Step::End];
+        let levels = fine_levels(with_ramp(module(vec![envelope(false)], HIGH as u8, vec![note()])), 132);
+        assert_eq!(&levels[..5], [FULL as i32, 0, 128, 256, 384]);
+        assert_eq!(levels[100], 99 * 128);
+        // It stays at the last value...
+        assert_eq!(&levels[127..], [126 * 128, 127 * 128, 127 * 128, 127 * 128, 127 * 128]);
+        // ...or starts over.
+        let levels = fine_levels(with_ramp(module(vec![envelope(true)], HIGH as u8, vec![note()])), 132);
+        assert_eq!(&levels[127..], [126 * 128, 127 * 128, 0, 128, 256]);
+        // A sample that is not there reads as the middle of the scale.
+        let track = vec![Step::VolumeEnvelope { sample: 99, looped: false }, Step::End];
+        assert_eq!(med_levels(track, 3), [64, 32, 32]);
+    }
+
+    #[test]
+    fn an_arpeggio_runs_on_every_tick() {
+        let track = vec![
+            Step::Pace(1),
+            Step::Arpeggio(3),
+            Step::ArpeggioNote(0),
+            Step::ArpeggioNote(12),
+            Step::ArpeggioNote(7),
+            Step::Volume(32),
+            Step::End,
+        ];
+        let left = render(module(vec![track], SQUARE, vec![note()]), 12 * TICK);
+        let plain = 32.0 * 428.0 * 48_000.0 / 3_546_895.0;
+        let ratios: Vec<f64> = cycle_lengths(&left, 0, 9).iter().map(|length| length / plain).collect();
+        let expected = [1.0, 0.5, 2f64.powf(-7.0 / 12.0)];
+        for (tick, ratio) in ratios.iter().enumerate() {
+            assert!((ratio - expected[tick % 3]).abs() < 0.03, "{tick}: {ratios:?}");
+        }
+        // The track carries on after the notes, a turn later.
+        let peak = |tick: usize| left[tick * TICK..(tick + 1) * TICK].iter().fold(0.0f32, |peak, value| peak.max(value.abs()));
+        assert!((peak(1) / peak(0) - 0.5).abs() < 0.01);
+        // A step of the arpeggio run as a step does nothing, nor one of
+        // no notes, nor a mark.
+        let track = vec![Step::ArpeggioNote(12), Step::Arpeggio(0), Step::Mark(3), Step::Volume(16), Step::End];
+        assert_eq!(med_levels(track, 2), [16, 16]);
+    }
+
+    #[test]
+    fn octamed_vibrato_follows_a_sine_or_a_waveform() {
+        let song = Song::new(with_ramp(module(vec![], SQUARE, vec![])));
+        let synth = Synth::default();
+        let swing = |wave: u16, depth: u8, ticks: usize| {
+            let mut voice = SynthVoice { wobble_speed: 16, wobble_depth: depth, wobble_wave: wave, ..SynthVoice::default() };
+            (0..ticks)
+                .map(|_| {
+                    voice.wobble_on(&song, &synth);
+                    voice.wobble
+                })
+                .collect::<Vec<i32>>()
+        };
+        // A 64-step sine at every other step, 16 positions to the step.
+        assert_eq!(swing(0, 64, 10), [0, 25, 49, 71, 90, 106, 117, 125, 127, 125]);
+        assert_eq!(swing(0, 64, 40)[16..20], [0, -25, -49, -71]);
+        // Smaller, rounded towards zero.
+        assert_eq!(swing(0, 32, 20)[16..20], [0, -12, -24, -35]);
+        // The waveform's first 32 frames; one that is not there is flat.
+        assert_eq!(swing(6, 64, 34)[..4], [-128, -126, -124, -122]);
+        assert_eq!(swing(6, 64, 34)[31..], [-66, -128, -126]);
+        assert_eq!(swing(99, 64, 4), [0, 0, 0, 0]);
+
+        // In a note: depth 255 swings the period by up to 126 either way.
+        let track = vec![Step::VibratoSpeed(64), Step::VibratoDepth(255), Step::End];
+        let left = render(module(vec![track], SQUARE, vec![note()]), 24 * TICK);
+        let lengths = cycle_lengths(&left, 0, 24);
+        let plain = 32.0 * 428.0 * 48_000.0 / 3_546_895.0;
+        let (shortest, longest) = lengths.iter().fold((f64::MAX, 0.0f64), |(low, high), value| (low.min(*value), high.max(*value)));
+        assert!(shortest / plain < 0.8 && longest / plain > 1.2, "{lengths:?}");
+    }
+
+    #[test]
+    fn a_hold_sends_the_track_on_whatever_it_is_doing() {
+        // Out of a loop...
+        let track = vec![Step::Pace(1), Step::Hold { ticks: 3, then: 5 }, Step::Volume(64), Step::Wait(1), Step::Jump(2), Step::Volume(16), Step::End];
+        assert_eq!(med_levels(track, 7), [64, 64, 64, 64, 16, 16, 16]);
+        // ...and past a step, once a wait is over.
+        let track = vec![Step::Pace(1), Step::Hold { ticks: 1, then: 4 }, Step::Wait(3), Step::Volume(48), Step::Volume(16), Step::End];
+        assert_eq!(med_levels(track, 6), [64, 64, 64, 64, 16, 16]);
+    }
+
+    #[test]
+    fn a_synth_jump_moves_the_second_track() {
+        let jump = |row: usize, param: u8| {
+            let mut cells = vec![Cell::default(); row + 1];
+            cells[0] = note();
+            cells[row] = Cell { effect: EFFECT_SYNTH_JUMP, param, ..cells[row] };
+            cells
+        };
+        let second = vec![
+            Step::Pace(6),
+            Step::Mark(0),
+            Step::Volume(48),
+            Step::Wait(100),
+            Step::Mark(4),
+            Step::Volume(16),
+            Step::Volume(8),
+            Step::End,
+        ];
+        let levels = |cells: Vec<Cell>| fine_levels(module(vec![vec![], second.clone()], HIGH as u8, cells), 20);
+        // On the third row (tick 12), out of a wait.
+        let heard: Vec<i32> = levels(jump(2, 1)).iter().map(|level| level / 256).collect();
+        assert_eq!(heard, [&[48; 12][..], &[16; 6], &[8; 2]].concat());
+        // On the note's own row, before the track has started: it takes
+        // its pace first.
+        let heard: Vec<i32> = levels(jump(0, 3)).iter().map(|level| level / 256).collect();
+        assert_eq!(heard, [&[16; 6][..], &[8; 14]].concat());
+        // Past the last mark, nothing.
+        let heard: Vec<i32> = levels(jump(2, 5)).iter().map(|level| level / 256).collect();
+        assert_eq!(heard, [48; 20]);
     }
 
     #[test]
