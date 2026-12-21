@@ -75,6 +75,12 @@ fn vendored() {
             .opt_level(3)
             .debug(false)
             .warnings(false);
+        // On macOS, a GNU `ar` ahead of Apple's in PATH (Homebrew binutils)
+        // writes archives whose members Apple's linker refuses to read.
+        let apple = std::env::var("CARGO_CFG_TARGET_VENDOR").as_deref() == Ok("apple");
+        if apple && std::env::var_os("AR").is_none() && Path::new("/usr/bin/ar").exists() {
+            build.archiver("/usr/bin/ar");
+        }
     };
 
     let mut cxx = cc::Build::new();
