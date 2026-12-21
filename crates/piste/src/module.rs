@@ -233,6 +233,9 @@ pub struct Sample {
     /// Default panning 0..=255, if the sample sets one.
     pub panning: Option<u8>,
     pub vibrato: AutoVibrato,
+    /// Scream Tracker: an AdLib melody instrument's twelve bytes of OPL2
+    /// settings, in place of sample data.
+    pub adlib: Option<[u8; 12]>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -354,11 +357,14 @@ pub struct ChannelSetting {
     pub volume: u8,
     pub muted: bool,
     pub surround: bool,
+    /// Scream Tracker: the AdLib melody channel, 0..=8, this channel plays
+    /// on, if it is one of those rather than a sample channel.
+    pub adlib: Option<u8>,
 }
 
 impl Default for ChannelSetting {
     fn default() -> Self {
-        ChannelSetting { pan: 128, volume: 64, muted: false, surround: false }
+        ChannelSetting { pan: 128, volume: 64, muted: false, surround: false, adlib: None }
     }
 }
 

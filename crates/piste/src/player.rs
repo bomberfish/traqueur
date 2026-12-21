@@ -6,6 +6,7 @@
 //! the places where trackers disagree branch on [`Format`] and the
 //! module's flags.
 
+mod adlib;
 mod echo;
 mod effects;
 mod fasttracker;
@@ -109,6 +110,8 @@ struct Channel {
     /// ProTracker: the period an unplayed delayed note left, not yet
     /// written out to the sounding note.
     latent_period: Option<i32>,
+    /// Scream Tracker: the AdLib note on this channel was keyed off.
+    adlib_off: bool,
     /// His Master's NoiseTracker: where the mega arpeggio is in its
     /// pattern (shared with the plain arpeggio's parameter).
     mega_position: u8,
@@ -257,6 +260,8 @@ pub struct Player {
     audition: Option<usize>,
     /// The song's echo, if it has one.
     echo: Option<echo::Echo>,
+    /// Scream Tracker's AdLib chip, for songs with AdLib channels.
+    adlib: Option<Box<adlib::Adlib>>,
 }
 
 /// Puts a voice's pending sample in place, `past` (in fixed-point frames)
@@ -274,6 +279,18 @@ fn swap_in(song: &Song, voice: &mut Voice, past: u64) {
         }
         _ => voice.active = false,
     }
+}
+
+/// Scream Tracker's arpeggio: the period of the note so many above the
+/// channel's last, from its table at the sample's speed.
+fn st3_arpeggio(state: &Channel) -> Option<i32> {
+    let key = state.note as i32 - 1 + state.arpeggio_semitones;
+    if state.note == 0 || !(0..120).contains(&key) {
+        return None;
+    }
+    let base = (OCTAVE_PERIODS[(key % 12) as usize] as u64) << 5;
+    let divisor = (state.c5_speed.max(1) as u64) << (key / 12);
+    Some((8363 * base / divisor).clamp(1, 1 << 30) as i32)
 }
 
 /// How far ProTracker lets a sample offset reach: the loop's end when
@@ -404,6 +421,7 @@ impl Player {
             random: 0x1234_5678,
             audition: None,
             echo: None,
+            adlib: None,
             song,
         };
         player.reset(0, 0);
@@ -419,6 +437,9 @@ impl Player {
     /// Changes the output rate; takes effect from the next tick.
     pub fn set_rate(&mut self, rate: u32) {
         self.rate = rate.max(1000);
+        if self.adlib.is_some() {
+            self.adlib = Some(Box::new(adlib::Adlib::new(self.rate)));
+        }
     }
 
     pub fn set_interpolation(&mut self, interpolation: Interpolation) {
@@ -583,6 +604,11 @@ impl Player {
         self.frames_left = 0;
         self.seconds = 0.0;
         self.audition = None;
+        // A fresh chip, as Scream Tracker sets it up to play.
+        let adlib = module.format == Format::S3m
+            && module.channel_settings.iter().any(|channel| channel.adlib.is_some())
+            && module.samples.iter().any(|sample| sample.adlib.is_some());
+        self.adlib = adlib.then(|| Box::new(adlib::Adlib::new(self.rate)));
         self.echo = module.echo.as_ref().map(|settings| {
             let mut echo = echo::Echo::new(settings, module.channels, CHUNK);
             echo.clear(self.rate);
@@ -678,6 +704,15 @@ impl Player {
             let count = self.frames_to_wave_change(&song, count);
             let count = self.frames_to_swap(&song, count);
             self.mix(&song, &mut left[produced..produced + count], &mut right[produced..produced + count], taps.as_deref_mut(), produced, frames);
+            if let Some(adlib) = self.adlib.as_deref_mut().filter(|adlib| adlib.used) {
+                // Scream Tracker mixes the samples lower to make room for
+                // the chip.
+                let (left, right) = (&mut left[produced..produced + count], &mut right[produced..produced + count]);
+                for value in left.iter_mut().chain(right.iter_mut()) {
+                    *value *= 2.0 / 3.0;
+                }
+                adlib.render(left, right);
+            }
             self.change_waves(&song, count);
             self.swap_samples(&song, count);
             if self.amiga != Amiga::Off && song.module.amiga {
@@ -1275,7 +1310,9 @@ impl Player {
         if sample == 0 || sample > module.samples.len() {
             return None;
         }
-        let playable = self.song.waves.get(sample - 1).is_some_and(|wave| !wave.main.is_empty());
+        // (An AdLib instrument has no sample data but still plays.)
+        let playable = self.song.waves.get(sample - 1).is_some_and(|wave| !wave.main.is_empty())
+            || module.samples[sample - 1].adlib.is_some();
         playable.then_some((sample - 1, play))
     }
 
@@ -1532,6 +1569,61 @@ impl Player {
             }
         }
         self.voices[channel] = voice;
+        self.adlib_note(module, channel, sample_index);
+    }
+
+    /// A note on one of Scream Tracker's AdLib channels plays on the chip,
+    /// not as a sample; beside an instrument number that is not an AdLib
+    /// one, not at all.
+    fn adlib_note(&mut self, module: &Module, channel: usize, sample_index: usize) {
+        let Some(adlib) = self.adlib.as_deref_mut() else { return };
+        let Some(opl_channel) = module.channel_settings.get(channel).and_then(|setting| setting.adlib) else { return };
+        self.voices[channel].active = false;
+        let state = &mut self.channels[channel];
+        state.adlib_off = false;
+        let glide = matches!(state.fx, Fx::TonePorta(_) | Fx::TonePortaVol(_));
+        let refused = state.cell.instrument != 0 && module.samples.get(sample_index).is_none_or(|sample| sample.adlib.is_none());
+        if !glide && !refused {
+            adlib.note(opl_channel as usize);
+        }
+    }
+
+    /// The tick's AdLib update: each AdLib channel's pitch and volume out
+    /// to the chip.
+    fn update_adlib(&mut self, module: &Module) {
+        let Some(mut adlib) = self.adlib.take() else { return };
+        for (index, state) in self.channels.iter().enumerate() {
+            let Some(opl_channel) = module.channel_settings.get(index).and_then(|setting| setting.adlib) else { continue };
+            let muted = self.muted.get(index).copied().unwrap_or(false);
+            if muted {
+                adlib.volume_changed(opl_channel as usize);
+            }
+            let opl_channel = opl_channel as usize;
+            if self.tick == 0 && state.cell.vol_cmd == VolCmd::Volume {
+                adlib.volume_changed(opl_channel);
+            }
+            if matches!(state.fx, Fx::VolSlide(_) | Fx::VibratoVol(_) | Fx::TonePortaVol(_)) {
+                adlib.volume_changed(opl_channel);
+            }
+            let period = if state.adlib_off || state.period <= 0 {
+                0
+            } else {
+                let period = effects::bend(state.period, -state.vibrato_delta, Slides::Periods) as f64;
+                let period = if state.arpeggio_semitones != 0 {
+                    match st3_arpeggio(state) {
+                        Some(period) => period as f64,
+                        None => self.transpose(module, period, state.arpeggio_semitones as f64),
+                    }
+                } else {
+                    period
+                };
+                period.max(1.0) as u32
+            };
+            let volume = if muted { 0 } else { state.volume.clamp(0, 63) as u8 };
+            let settings = adlib.instrument_of(opl_channel).and_then(|index| module.samples.get(index)).and_then(|sample| sample.adlib.as_ref());
+            adlib.update(opl_channel, period, volume, settings);
+        }
+        self.adlib = Some(adlib);
     }
 
     /// ProTracker: an instrument number with no note to start, or beside
@@ -1662,6 +1754,11 @@ impl Player {
                     state.surround = false;
                 }
             }
+            if let (Some((sample_index, _)), Some(adlib)) = (found, self.adlib.as_deref_mut()) {
+                if let Some(opl_channel) = module.channel_settings.get(channel).and_then(|setting| setting.adlib) {
+                    adlib.instrument(opl_channel as usize, sample_index, module.samples[sample_index].adlib.as_ref());
+                }
+            }
             if let Some((sample_index, _)) = found {
                 if self.quirks.has(Quirk::SampleSwap) && (!has_note || glide) {
                     self.protracker_swap(song, channel, sample_index);
@@ -1725,6 +1822,9 @@ impl Player {
                 }
             }
         } else {
+            if matches!(cell.note, NOTE_OFF | NOTE_CUT) {
+                self.channels[channel].adlib_off = true;
+            }
             match cell.note {
                 NOTE_OFF => self.key_off(song, channel),
                 NOTE_CUT => self.voices[channel].dying = true,
@@ -1830,6 +1930,14 @@ impl Player {
                 );
                 voice.arpeggio = 0;
             }
+            if voice.arpeggio != 0 && module.format == Format::S3m && module.pitch == Pitch::Family {
+                // Scream Tracker plays the note so many above the channel's
+                // last, straight from its table.
+                if let Some(period) = st3_arpeggio(state) {
+                    voice.period = period;
+                    voice.arpeggio = 0;
+                }
+            }
             voice.c5_speed = state.c5_speed;
             voice.volume = if state.tremor_muted { 0 } else { (state.volume + state.tremolo_delta).clamp(0, 64) };
             voice.channel_volume = state.channel_volume;
@@ -1838,6 +1946,7 @@ impl Player {
             voice.cutoff = state.cutoff;
             voice.resonance = state.resonance;
         }
+        self.update_adlib(module);
 
         let muted = &self.muted;
         let global = self.global_volume as f32 / 128.0;
@@ -3064,6 +3173,30 @@ mod tests {
         assert_eq!((wave.end, wave.loop_start, wave.loop_end), (96, 64, 96));
         assert_eq!(song.sample_frames(0), 64);
         assert_eq!(song.module.samples[0].loop_.end, 32);
+    }
+
+    #[test]
+    fn scream_tracker_adlib_channels_play_on_the_chip() {
+        // A sine on both operators at full volume, on AdLib melody channel 1.
+        let mut module = module(Format::S3m, vec![note(61), Cell::default(), Cell { note: NOTE_CUT, ..Cell::default() }]);
+        module.channel_settings[0].adlib = Some(0);
+        module.samples[0] = Sample {
+            adlib: Some([0x01, 0x01, 0x3F, 0x00, 0xF0, 0xF0, 0x00, 0x00, 0, 0, 0, 0]),
+            c5_speed: 8363,
+            volume: 63,
+            global_volume: 64,
+            ..Sample::default()
+        };
+        let mut player = Player::new(Song::new(module), 48_000);
+        let (audio, _) = render(&mut player, 960 * 6);
+        let peak = audio.iter().fold(0.0f32, |peak, value| peak.max(value.abs()));
+        assert!(peak > 0.05, "{peak}");
+        assert!(!player.voices[0].active);
+        // Keyed off, the note dies away.
+        render(&mut player, 960 * 12);
+        let (audio, _) = render(&mut player, 960 * 6);
+        let peak = audio.iter().fold(0.0f32, |peak, value| peak.max(value.abs()));
+        assert!(peak < 0.01, "{peak}");
     }
 
     #[test]

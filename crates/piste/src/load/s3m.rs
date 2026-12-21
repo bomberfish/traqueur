@@ -340,6 +340,9 @@ pub fn load(data: &[u8]) -> Result<Module> {
         if (16..=29).contains(&kind) {
             channel.pan = 128;
             adlib_channel[index] = true;
+            // Kinds 16..=24 are the nine melody channels; the drums after
+            // them Scream Tracker never plays.
+            channel.adlib = (kind <= 24 && *setting != 0xFF).then_some(kind - 16);
         }
         // The optional table of pan positions, which Scream Tracker
         // does not apply to its AdLib channels.
@@ -377,8 +380,21 @@ pub fn load(data: &[u8]) -> Result<Module> {
         };
 
         if adlib {
-            if !adlib_warned {
-                module.warnings.push("AdLib instruments are not supported and will be silent".to_string());
+            // A melody instrument's OPL2 settings sit where a sample's
+            // pointer and lengths would; Scream Tracker takes a C-4 speed
+            // under 1000 as the default. Its drums it never plays.
+            if instrument.kind == 2 {
+                if let Some(bytes) = file.at(*pointer as usize * 16 + 16).ok().and_then(|mut reader| reader.bytes(12).ok()) {
+                    let mut settings = [0u8; 12];
+                    settings.copy_from_slice(bytes);
+                    sample.adlib = Some(settings);
+                }
+                sample.c5_speed = match instrument.c5_speed & 0xFFFF {
+                    speed if speed < 1000 => 8363,
+                    speed => speed,
+                };
+            } else if !adlib_warned {
+                module.warnings.push("AdLib drums are not supported and will be silent".to_string());
                 adlib_warned = true;
             }
             module.samples.push(sample);
@@ -734,13 +750,17 @@ mod tests {
         assert_eq!(sample.loop_, Loop { kind: LoopKind::Forward, start: 2, end: 6 });
         assert_eq!((sample.volume, sample.global_volume, sample.c5_speed), (50, 64, 22050));
         assert!(!sample.sustain.is_active());
-        // AdLib instruments are kept as empty samples, with one warning.
+        // AdLib instruments are kept as empty samples. A melody one keeps
+        // its twelve bytes of OPL2 settings (here the length and loop
+        // fields); drums get a warning.
         for adlib in &module.samples[1..3] {
             assert!(adlib.data.is_empty() && !adlib.loop_.is_active());
         }
         assert_eq!(module.samples[1].name, "sample 1");
+        assert_eq!(module.samples[1].adlib, Some([0x34, 0x12, 0, 0, 7, 0, 0, 0, 8, 0, 0, 0]));
+        assert_eq!(module.samples[2].adlib, None);
         assert_eq!((module.samples[2].volume, module.samples[2].c5_speed), (64, 8363));
-        assert_eq!(module.warnings, ["AdLib instruments are not supported and will be silent"]);
+        assert_eq!(module.warnings, ["AdLib drums are not supported and will be silent"]);
         // Stereo keeps both channels; very low speeds are raised.
         assert_eq!(module.samples[3].data, [0, 0x100, -0x100]);
         assert_eq!(module.samples[3].right, [0, 0x300, -0x300]);

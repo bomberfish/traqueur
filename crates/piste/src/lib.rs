@@ -8,6 +8,7 @@
 pub mod load;
 pub mod mixer;
 pub mod module;
+mod opl2;
 mod paula;
 pub mod quirks;
 mod player;

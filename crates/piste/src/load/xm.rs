@@ -603,6 +603,7 @@ fn convert_sample(
         global_volume: 64,
         panning: Some(header.panning),
         vibrato,
+        adlib: None,
     }
 }
 
