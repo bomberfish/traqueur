@@ -13,7 +13,7 @@ pub mod ffmpeg;
 pub mod frame;
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::sync_channel;
@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use ffmpeg_sidecar::command::FfmpegCommand;
 use ffmpeg_sidecar::event::{FfmpegEvent, LogLevel};
+use piste::export::{Depth, Encoding, Metadata, Wav};
 use piste::{Player, Song};
 
 use crate::audio::{RenderSettings, ScopeStore};
@@ -30,11 +31,9 @@ use crate::theme::{Theme, resolve_palette};
 use crate::track::TrackInfo;
 pub use frame::{Frames, Look, Painter, Scene};
 
-const RATE: u32 = 48_000;
+const RATE: u32 = piste::export::RATE;
 /// Frames the player renders at a time, as the engine does.
 const BLOCK: usize = 256;
-/// Songs that never end (or claim not to) are cut off here.
-const MAX_SECONDS: f64 = 3600.0;
 /// Share of the progress given to the soundtrack pass, in thousandths.
 const AUDIO_SHARE: u32 = 60;
 
@@ -52,9 +51,9 @@ pub struct Job {
     pub font_size: f32,
     pub options: VideoConfig,
     pub ffmpeg: PathBuf,
-    /// For the container's metadata.
-    pub title: String,
-    pub comment: String,
+    /// For the container: the module's title (or else the file's name)
+    /// and message.
+    pub metadata: Metadata,
 }
 
 impl Job {
@@ -70,11 +69,11 @@ impl Job {
         let (palette, _) = resolve_palette(config);
         // A video is sRGB whatever the window is drawn in.
         let theme = Theme::build_for(config, palette, config.ui.font.clone().into(), false);
-        let title = if track.title.trim().is_empty() {
-            track.path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default()
-        } else {
-            track.title.trim().to_string()
-        };
+        let mut metadata = Metadata::from_song(&track.song);
+        if metadata.title.is_empty() {
+            metadata.title =
+                track.path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
+        }
         Job {
             song: track.song.clone(),
             settings,
@@ -84,8 +83,7 @@ impl Job {
             font_size: config.ui.font_size,
             options: config.video.clone(),
             ffmpeg,
-            title,
-            comment: track.message.clone(),
+            metadata,
         }
     }
 }
@@ -120,54 +118,17 @@ fn new_player(job: &Job) -> Player {
     player
 }
 
-/// Renders the soundtrack to a 32-bit float stereo WAV at `path`. Returns
-/// the frames written.
+/// Renders the soundtrack to a 24-bit WAV at `path`, through piste's
+/// exporter. Returns its length in frames.
 fn soundtrack(job: &Job, path: &Path, progress: &AtomicU32, cancel: &AtomicBool) -> Result<u64, String> {
     let mut player = new_player(job);
-    let duration = (job.song.duration() / job.settings.tempo.max(0.05)).clamp(0.1, MAX_SECONDS);
-    let error = |error: std::io::Error| format!("could not write the soundtrack: {error}");
-    let mut samples = Vec::new();
-    let (mut left, mut right) = (vec![0f32; 4096], vec![0f32; 4096]);
-    let mut frames_total = 0u64;
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("cancelled".into());
-        }
-        let frames = player.render(&mut left, &mut right, None);
-        for (left, right) in left[..frames].iter().zip(&right[..frames]) {
-            samples.extend_from_slice(&left.to_le_bytes());
-            samples.extend_from_slice(&right.to_le_bytes());
-        }
-        frames_total += frames as u64;
-        let seconds = frames_total as f64 / RATE as f64;
-        progress.store(((seconds / duration).min(1.0) * AUDIO_SHARE as f64) as u32, Ordering::Relaxed);
-        if frames < left.len() || seconds >= MAX_SECONDS {
-            break;
-        }
+    let encoding = Encoding::Wav(Wav { depth: Depth::TwentyFour });
+    let mut report = |done: f32| progress.store((done.clamp(0.0, 1.0) * AUDIO_SHARE as f32) as u32, Ordering::Relaxed);
+    match piste::export::export(&mut player, path, &encoding, &Metadata::default(), &mut report, cancel) {
+        Ok(seconds) => Ok((seconds * RATE as f64).round() as u64),
+        Err(piste::export::Error::Cancelled) => Err("cancelled".into()),
+        Err(error) => Err(format!("could not render the soundtrack: {error}")),
     }
-    let data = samples.len().min(u32::MAX as usize - 50) as u32;
-    let mut header = Vec::with_capacity(58);
-    header.extend_from_slice(b"RIFF");
-    header.extend_from_slice(&(50 + data).to_le_bytes());
-    header.extend_from_slice(b"WAVEfmt ");
-    header.extend_from_slice(&18u32.to_le_bytes());
-    header.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
-    header.extend_from_slice(&2u16.to_le_bytes()); // channels
-    header.extend_from_slice(&RATE.to_le_bytes());
-    header.extend_from_slice(&(RATE * 8).to_le_bytes()); // bytes per second
-    header.extend_from_slice(&8u16.to_le_bytes()); // block align
-    header.extend_from_slice(&32u16.to_le_bytes()); // bits per sample
-    header.extend_from_slice(&0u16.to_le_bytes()); // no extension
-    header.extend_from_slice(b"fact");
-    header.extend_from_slice(&4u32.to_le_bytes());
-    header.extend_from_slice(&(frames_total.min(u32::MAX as u64) as u32).to_le_bytes());
-    header.extend_from_slice(b"data");
-    header.extend_from_slice(&data.to_le_bytes());
-    let mut file = BufWriter::new(std::fs::File::create(path).map_err(error)?);
-    file.write_all(&header).map_err(error)?;
-    file.write_all(&samples[..data as usize]).map_err(error)?;
-    file.flush().map_err(error)?;
-    Ok(frames_total)
 }
 
 /// Why encoding with one encoder stopped.
@@ -253,9 +214,19 @@ fn encode(
         .args(["-map", "0:v:0", "-map", "1:a:0", "-vf", &ffmpeg::filter(encoder)])
         .args(ffmpeg::encoder_args(encoder, options))
         .args(["-c:a", ffmpeg::audio_encoder(listed), "-b:a", "256k"])
-        .args(["-metadata", &format!("title={}", job.title)]);
-    if !job.comment.trim().is_empty() {
-        command.args(["-metadata", &format!("comment={}", job.comment.trim())]);
+        .args(["-map_metadata", "-1"]);
+    let tags = &job.metadata;
+    for (key, value) in [
+        ("title", &tags.title),
+        ("artist", &tags.artist),
+        ("album", &tags.album),
+        ("comment", &tags.comment),
+        ("date", &tags.date),
+        ("genre", &tags.genre),
+    ] {
+        if !value.trim().is_empty() {
+            command.args(["-metadata", &format!("{key}={}", value.trim())]);
+        }
     }
     let container = if options.codec == VideoCodec::Prores { "mov" } else { "mp4" };
     command.args(["-movflags", "+faststart", "-f", container]).arg(path);

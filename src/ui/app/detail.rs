@@ -198,16 +198,17 @@ impl Traqueur {
                         this.copy(path.to_string_lossy().into_owned(), "path", cx)
                     }),
                 ))
-                .child(
-                    self.chip("export wav", self.exporting.is_some(), t)
+                .child({
+                    let exporting = self.exporting.is_some();
+                    self.chip(if exporting { "stop export" } else { "export" }, exporting, t)
                         .id("export")
                         .tooltip(tip(
-                            "export to wav",
+                            "export audio",
                             Some(mod_key!("-e")),
-                            Some("render the whole song to a 16-bit 48 kHz file with the current settings"),
+                            Some("render the whole song to a file with the current settings: wav, flac, mp3, m4a (aac), ogg (vorbis) or opus, chosen by the name's extension, with the default and qualities under settings"),
                         ))
-                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.export_wav(cx))),
-                )
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.export_audio(cx)))
+                })
                 .children({
                     #[cfg(not(target_family = "wasm"))]
                     let chip = self.video_chip(t, cx);

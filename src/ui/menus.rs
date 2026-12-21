@@ -30,7 +30,7 @@ pub fn set(cx: &mut App, video: bool) {
         MenuItem::action("Add Modules...", OpenFiles),
         MenuItem::action("Add Folder...", OpenFolder),
         MenuItem::separator(),
-        MenuItem::action("Export to WAV...", ExportWav),
+        MenuItem::action("Export Audio...", ExportAudio),
     ];
     if video {
         file.push(MenuItem::action("Export Video...", ExportVideo));

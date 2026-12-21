@@ -39,6 +39,7 @@ fn main() {
     let loaded = traqueur::track::load(module.as_ref(), 1).expect("load");
     let settings = config.render_settings(1.0, 1.0);
     let job = Job::new(&loaded.info, &config, settings, Vec::new(), ffmpeg);
+    println!("{:?}, with a comment of {} lines", job.metadata.title, job.metadata.comment.lines().count());
 
     let progress = AtomicU32::new(0);
     let cancel = AtomicBool::new(false);

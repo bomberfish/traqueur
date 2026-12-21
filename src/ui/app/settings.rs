@@ -3,7 +3,7 @@
 use gpui::{Div, MouseButton};
 
 use super::*;
-use crate::config::Config;
+use crate::config::{Config, ExportFormat};
 use crate::audio::{Amiga, Interpolation};
 use crate::ui::tip::tip;
 
@@ -246,8 +246,88 @@ impl Traqueur {
         };
         #[cfg(target_family = "wasm")]
         let video: Vec<Div> = Vec::new();
+        let mut formats = chips();
+        for format in ExportFormat::ALL {
+            formats = formats.child(
+                self.chip(format.label(), config.export.format == format, t)
+                    .id(format.label())
+                    .tooltip(tip(
+                        "export format",
+                        None,
+                        Some("the format the export dialog suggests; a name ending .wav .flac .mp3 .m4a .ogg or .opus picks that format instead"),
+                    ))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.cfg.config.export.format = format;
+                            this.config_changed(cx);
+                        }),
+                    ),
+            );
+        }
 
-        div()
+        // The quality choices for the format chosen above: a few chips,
+        // each setting the config to one value.
+        let export = &config.export;
+        let choice = |label: &'static str, active: bool, t: &Theme, cx: &mut Context<Self>, apply: fn(&mut Config)| {
+            self.chip(label, active, t).id(label).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    apply(&mut this.cfg.config);
+                    this.config_changed(cx);
+                }),
+            )
+        };
+        let mut quality = chips();
+        match export.format {
+            ExportFormat::Wav | ExportFormat::Flac => {
+                quality = quality
+                    .child(choice("16-bit", export.bits < 24, t, cx, |config| config.export.bits = 16))
+                    .child(choice("24-bit", export.bits >= 24, t, cx, |config| config.export.bits = 24));
+                if export.format == ExportFormat::Flac {
+                    let level = export.flac_level.min(8).to_string();
+                    quality = quality.child(stepper("level", level, t, cx, |config, delta| {
+                        config.export.flac_level = (config.export.flac_level as i32 + delta as i32).clamp(0, 8) as u8;
+                    }));
+                }
+            }
+            ExportFormat::Mp3 => {
+                let mp3 = export.mp3.trim().to_ascii_lowercase();
+                quality = quality
+                    .child(choice("v0", mp3 == "v0", t, cx, |config| config.export.mp3 = "v0".into()))
+                    .child(choice("v2", mp3 == "v2", t, cx, |config| config.export.mp3 = "v2".into()))
+                    .child(choice("v4", mp3 == "v4", t, cx, |config| config.export.mp3 = "v4".into()))
+                    .child(choice("192k", mp3 == "192", t, cx, |config| config.export.mp3 = "192".into()))
+                    .child(choice("256k", mp3 == "256", t, cx, |config| config.export.mp3 = "256".into()))
+                    .child(choice("320k", mp3 == "320", t, cx, |config| config.export.mp3 = "320".into()));
+            }
+            ExportFormat::Aac => {
+                let kbps = export.aac_kbps;
+                quality = quality
+                    .child(choice("128k", kbps == 128, t, cx, |config| config.export.aac_kbps = 128))
+                    .child(choice("192k", kbps == 192, t, cx, |config| config.export.aac_kbps = 192))
+                    .child(choice("256k", kbps == 256, t, cx, |config| config.export.aac_kbps = 256))
+                    .child(choice("320k", kbps == 320, t, cx, |config| config.export.aac_kbps = 320));
+            }
+            ExportFormat::Vorbis => {
+                let q = export.vorbis_quality;
+                quality = quality
+                    .child(choice("q4", q == 4.0, t, cx, |config| config.export.vorbis_quality = 4.0))
+                    .child(choice("q6", q == 6.0, t, cx, |config| config.export.vorbis_quality = 6.0))
+                    .child(choice("q8", q == 8.0, t, cx, |config| config.export.vorbis_quality = 8.0))
+                    .child(choice("q10", q == 10.0, t, cx, |config| config.export.vorbis_quality = 10.0));
+            }
+            ExportFormat::Opus => {
+                let kbps = export.opus_kbps;
+                quality = quality
+                    .child(choice("96k", kbps == 96, t, cx, |config| config.export.opus_kbps = 96))
+                    .child(choice("128k", kbps == 128, t, cx, |config| config.export.opus_kbps = 128))
+                    .child(choice("160k", kbps == 160, t, cx, |config| config.export.opus_kbps = 160))
+                    .child(choice("256k", kbps == 256, t, cx, |config| config.export.opus_kbps = 256));
+            }
+        }
+
+        let panel = div()
             .absolute()
             .top(px(TITLEBAR_HEIGHT + 2.))
             .right(t.pad)
@@ -401,6 +481,14 @@ impl Traqueur {
                             cx.listener(|this, _, window, cx| this.on_open_config(&OpenConfig, window, cx)),
                         )),
                 ),
-            )
+            );
+        // The browser build cannot export.
+        if cfg!(target_family = "wasm") {
+            return panel;
+        }
+        panel
+            .child(section("export", t))
+            .child(line("format", t).child(formats))
+            .child(line("quality", t).child(quality))
     }
 }

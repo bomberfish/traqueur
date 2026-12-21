@@ -5,6 +5,8 @@
 //! channel's own signal for oscilloscopes.
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "export")]
+pub mod export;
 pub mod load;
 pub mod mixer;
 pub mod module;
