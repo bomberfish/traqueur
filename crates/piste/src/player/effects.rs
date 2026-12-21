@@ -1187,6 +1187,14 @@ impl Player {
         if module.format == Format::It {
             return self.vibrato_impulse(song, channel);
         }
+        if self.quirks.has(Quirk::ProTrackerOscillators) && !fine && module.oscillator == Oscillator::Family {
+            let state = &mut self.channels[channel];
+            let position = state.vibrato_position;
+            let size = protracker_wave(state.vibrato_wave, position, position) * state.vibrato_depth as i32 >> 7;
+            state.vibrato_delta = if position < 128 { size } else { -size } * 4;
+            state.vibrato_position = position.wrapping_add(state.vibrato_speed.wrapping_mul(4));
+            return;
+        }
         let state = &mut self.channels[channel];
         let wave = match module.oscillator {
             // DigiBooster's wave, at half as many steps.
@@ -1208,6 +1216,14 @@ impl Player {
         let module = &song.module;
         if module.format == Format::It {
             return self.tremolo_impulse(song, channel);
+        }
+        if self.quirks.has(Quirk::ProTrackerOscillators) && module.oscillator == Oscillator::Family {
+            let state = &mut self.channels[channel];
+            let position = state.tremolo_position;
+            let size = protracker_wave(state.tremolo_wave, position, state.vibrato_position) * state.tremolo_depth as i32 >> 6;
+            state.tremolo_delta = if position < 128 { size } else { -size };
+            state.tremolo_position = position.wrapping_add(state.tremolo_speed.wrapping_mul(4));
+            return;
         }
         let state = &mut self.channels[channel];
         let digibooster = module.oscillator == Oscillator::DigiBooster;
@@ -1372,6 +1388,23 @@ fn start_backwards(song: &Song, voice: &mut super::voice::Voice) {
 /// The channel's row has a tone portamento, in either column.
 fn gliding(state: &super::Channel) -> bool {
     matches!(state.fx, Fx::TonePorta(_) | Fx::TonePortaVol(_)) || state.cell.vol_cmd == VolCmd::TonePorta
+}
+
+/// ProTracker's oscillator: the size of the swing (0..=255) at `position`,
+/// its sign left to the caller. The ramp turns by `turn`, which for
+/// tremolo is the vibrato's position.
+fn protracker_wave(wave: u8, position: u8, turn: u8) -> i32 {
+    const TABLE: [u8; 32] = [
+        0x00, 0x18, 0x31, 0x4A, 0x61, 0x78, 0x8D, 0xA1, 0xB4, 0xC5, 0xD4, 0xE0, 0xEB, 0xF4, 0xFA, 0xFD, 0xFF, 0xFD,
+        0xFA, 0xF4, 0xEB, 0xE0, 0xD4, 0xC5, 0xB4, 0xA1, 0x8D, 0x78, 0x61, 0x4A, 0x31, 0x18,
+    ];
+    let step = (position >> 2) & 31;
+    match wave & 3 {
+        0 => TABLE[step as usize] as i32,
+        1 if turn < 128 => (step as i32) << 3,
+        1 => 255 - ((step as i32) << 3),
+        _ => 255,
+    }
 }
 
 /// ProTracker's glide: none without a target, and the target forgotten

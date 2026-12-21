@@ -144,10 +144,14 @@ pub enum Quirk {
     /// it was, and a glide that arrives forgets its target, so a later
     /// `3xx` goes nowhere.
     GlideTargetSticks,
+    /// ProTracker: vibrato and tremolo on its own 32-step table, worked
+    /// out in whole periods and volumes; the tremolo's ramp turns by the
+    /// vibrato's position, and the random waveform is a square.
+    ProTrackerOscillators,
 }
 
 impl Quirk {
-    pub const ALL: [Quirk; 40] = [
+    pub const ALL: [Quirk; 41] = [
         Quirk::VblankTiming,
         Quirk::VblankSuspect,
         Quirk::TempoOnSecondTick,
@@ -188,6 +192,7 @@ impl Quirk {
         Quirk::FinetuneEighths,
         Quirk::KeyOffFades,
         Quirk::GlideTargetSticks,
+        Quirk::ProTrackerOscillators,
     ];
 
     /// A short name for display.
@@ -233,6 +238,7 @@ impl Quirk {
             Quirk::FinetuneEighths => "coarse finetune",
             Quirk::KeyOffFades => "key-off fades",
             Quirk::GlideTargetSticks => "glide target sticks",
+            Quirk::ProTrackerOscillators => "ProTracker vibrato",
         }
     }
 }
@@ -261,6 +267,7 @@ impl Quirks {
                 Quirk::DelayBreakSkipsRow,
                 Quirk::LoopAfterDelaySkipsRow,
                 Quirk::GlideTargetSticks,
+                Quirk::ProTrackerOscillators,
             ],
             Format::S3m => &[Quirk::SharedEffectMemory, Quirk::OffsetWithoutInstrument, Quirk::St3PeriodLimits, Quirk::NoCombinedSlidesOnFirstTick],
             Format::Xm => &[

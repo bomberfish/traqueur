@@ -2943,6 +2943,19 @@ mod tests {
     }
 
     #[test]
+    fn protracker_vibrato_works_in_whole_periods() {
+        // 48F: ProTracker's table at step 8 is 180, times 15, shifted down
+        // by 7: 21 periods. Past the halfway point it swings the other way.
+        let cells = vec![Cell { effect: 4, param: 0x8F, ..note(61) }, effect(4, 0x8F), effect(4, 0x8F)];
+        let mut player = Player::new(Song::new(module(Format::Mod, cells)), 48_000);
+        run(&mut player, 3);
+        assert_eq!((player.channels[0].vibrato_delta, player.channels[0].vibrato_position), (21 * 4, 64));
+        run(&mut player, 7);
+        // Position 224 (step 24, in the second half).
+        assert_eq!((player.channels[0].vibrato_delta, player.channels[0].vibrato_position), (-21 * 4, 0));
+    }
+
+    #[test]
     fn digibooster_one_vibrates_on_its_own_wave_too() {
         use crate::module::Oscillator;
         // 48F on two notes, under MOD rules: DigiBooster's wave, at half
