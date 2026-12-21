@@ -106,7 +106,7 @@ impl Traqueur {
         let status = if self.loading {
             "loading".to_string()
         } else if self.playlist.is_empty() {
-            "mod  s3m  xm  it".to_string()
+            "mod  s3m  xm  it  and forty more".to_string()
         } else {
             format!("{} in the playlist", self.playlist.len())
         };

@@ -11,7 +11,9 @@ exclude = ["vendor"]
 [dependencies]
 piste = { path = "crates/piste" }
 gpui = "0.3.0"
-gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
+# Without its default "multithreaded": in a browser the app runs on the
+# page's one thread (native builds are unaffected).
+gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
 cpal = "0.18"
 anyhow = "1"
 parking_lot = "0.12"
@@ -40,6 +42,18 @@ codegen-units = 4
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
+
+# The browser build (see web/).
+[target.'cfg(target_family = "wasm")'.dependencies]
+cpal = { version = "0.18", features = ["wasm-bindgen"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-time = "1"
+web-sys = { version = "0.3", features = [
+    "DataTransfer", "Document", "DragEvent", "Element", "Event", "EventTarget", "File", "FileList",
+    "HtmlElement", "HtmlInputElement", "Window",
+] }
 
 # GPUI's macOS backend with one change: frames follow displays faster than
 # 120 Hz (see `prefers_cv_display_link` in its window.rs).

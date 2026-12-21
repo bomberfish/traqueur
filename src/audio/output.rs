@@ -56,6 +56,13 @@ impl Output {
 
         Ok(Output { producer, rate, channels, name, _stream: stream })
     }
+
+    /// Asks the device to run: a browser holds it back until the page's
+    /// user has clicked or typed.
+    #[cfg(target_family = "wasm")]
+    pub fn resume(&self) {
+        let _ = self._stream.play();
+    }
 }
 
 fn build<T>(
@@ -75,6 +82,8 @@ where
     let error_shared = shared.clone();
 
     let callback = move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+        #[cfg(target_family = "wasm")]
+        shared.pump_from_callback();
         let now = shared.epoch.elapsed().as_nanos() as u64;
         let timestamp = info.timestamp();
         let latency = timestamp.playback.duration_since(timestamp.callback).as_secs_f32();

@@ -15,12 +15,12 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use crate::time::{Duration, Instant};
 
 use futures::StreamExt;
 use gpui::{
     App, Bounds, ClipboardItem, Context, Div, DragMoveEvent, Entity, ExternalPaths, FocusHandle, Focusable,
-    Hsla, KeyBinding, MouseButton, PathPromptOptions, Pixels, ScrollStrategy, SharedString,
+    Hsla, KeyBinding, MouseButton, Pixels, ScrollStrategy, SharedString,
     UniformListScrollHandle, Window, actions, div, prelude::*, px,
 };
 
@@ -378,9 +378,23 @@ impl Traqueur {
         })
         .detach();
 
+        // In a browser, files arrive from the page: chosen or dropped.
+        #[cfg(target_family = "wasm")]
+        {
+            let mut files = crate::web::intake();
+            cx.spawn(async move |this, cx| {
+                while let Some(paths) = files.next().await {
+                    if this.update(cx, |this, cx| this.add_paths(paths, true, cx)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
         let now = Instant::now();
-        let seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let seed = crate::time::SystemTime::now()
+            .duration_since(crate::time::UNIX_EPOCH)
             .map_or(0x9e37_79b9_7f4a_7c15, |elapsed| elapsed.as_nanos() as u64 | 1);
 
         let owner = cx.entity().downgrade();
@@ -953,6 +967,8 @@ impl Traqueur {
     /// Brings the view's idea of the song position up to the audible
     /// playhead, and advances the per-frame visual state.
     fn sync(&mut self) -> u64 {
+        // In a browser this frame is the renderer's turn to work.
+        self.engine.pump();
         let measured = self.shared.playhead() as f64;
         let rate = self.shared.rate() as f64;
         let elapsed = self.visuals.borrow().last_frame.elapsed().as_secs_f64().min(0.1);
@@ -1201,8 +1217,16 @@ impl Traqueur {
         self.config_changed(cx);
     }
 
+    /// In a browser the page's own file chooser stands in; it has no
+    /// notion of choosing a folder.
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn open_dialog(&mut self, _folders: bool, _cx: &mut Context<Self>) {
+        crate::web::choose_files();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn open_dialog(&mut self, folders: bool, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
+        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: !folders,
             directories: folders,
             multiple: true,

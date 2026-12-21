@@ -22,8 +22,8 @@ pub use scope::{SCOPE_CAPACITY, ScopeStore};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::time::{Duration, Instant};
+use std::sync::mpsc::{self, Receiver, Sender};
+use crate::time::{Duration, Instant};
 
 use futures::channel::mpsc::UnboundedSender;
 use parking_lot::Mutex;
@@ -218,6 +218,10 @@ pub struct Shared {
     clock: Clock,
     pub underruns: AtomicU64,
     device_lost: AtomicBool,
+    /// In a browser there is no render thread: the sound callback asks for
+    /// more audio through this before it reads.
+    #[cfg(target_family = "wasm")]
+    pump: Mutex<Option<Box<dyn FnMut() + Send>>>,
     /// Render time divided by audio time, as f32 bits.
     load: AtomicU32,
     pub timeline: Mutex<VecDeque<Snapshot>>,
@@ -239,9 +243,22 @@ impl Shared {
             clock: Clock::default(),
             underruns: AtomicU64::new(0),
             device_lost: AtomicBool::new(false),
+            #[cfg(target_family = "wasm")]
+            pump: Mutex::new(None),
             load: AtomicU32::new(0),
             timeline: Mutex::new(VecDeque::new()),
             scopes: Mutex::new(ScopeStore::new()),
+        }
+    }
+
+    /// Renders ahead from inside the sound callback, where nothing else
+    /// would while the page is in the background.
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn pump_from_callback(&self) {
+        if let Some(mut pump) = self.pump.try_lock() {
+            if let Some(pump) = pump.as_mut() {
+                pump();
+            }
         }
     }
 
@@ -303,10 +320,15 @@ impl Shared {
 pub struct Engine {
     pub shared: Arc<Shared>,
     commands: Sender<Command>,
+    #[cfg(not(target_family = "wasm"))]
     thread: Option<std::thread::JoinHandle<()>>,
+    /// With no thread to run it, the renderer is turned by hand: see `pump`.
+    #[cfg(target_family = "wasm")]
+    renderer: Arc<Mutex<Renderer>>,
 }
 
 impl Engine {
+    #[cfg(not(target_family = "wasm"))]
     pub fn new(events: UnboundedSender<Event>) -> Engine {
         let shared = Arc::new(Shared::new());
         let (commands, receiver) = mpsc::channel();
@@ -318,11 +340,40 @@ impl Engine {
         Engine { shared, commands, thread: Some(thread) }
     }
 
+    /// A browser page has one thread. The renderer does a round of its work
+    /// whenever the interface draws a frame and whenever the sound callback
+    /// is about to read, which keeps audio going while the page is hidden.
+    #[cfg(target_family = "wasm")]
+    pub fn new(events: UnboundedSender<Event>) -> Engine {
+        let shared = Arc::new(Shared::new());
+        let (commands, receiver) = mpsc::channel();
+        let renderer = Arc::new(Mutex::new(Renderer::new(shared.clone(), receiver, events)));
+        let weak = Arc::downgrade(&renderer);
+        *shared.pump.lock() = Some(Box::new(move || {
+            let Some(renderer) = weak.upgrade() else { return };
+            // Busy means the frame loop is already at it.
+            if let Some(mut renderer) = renderer.try_lock() {
+                renderer.pump(false);
+            };
+        }));
+        Engine { shared, commands, renderer }
+    }
+
+    /// Gives the renderer a turn where it has no thread of its own; does
+    /// nothing elsewhere.
+    pub fn pump(&self) {
+        #[cfg(target_family = "wasm")]
+        if let Some(mut renderer) = self.renderer.try_lock() {
+            renderer.pump(true);
+        }
+    }
+
     pub fn send(&self, command: Command) {
         let _ = self.commands.send(command);
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Drop for Engine {
     fn drop(&mut self) {
         let _ = self.commands.send(Command::Quit);
@@ -372,6 +423,33 @@ impl Renderer {
         }
     }
 
+    /// One round of the render loop, without waiting. The sound device is
+    /// only opened or replaced when `maintain` is set: never from inside
+    /// its own callback.
+    #[cfg(target_family = "wasm")]
+    fn pump(&mut self, maintain: bool) {
+        while let Ok(command) = self.commands.try_recv() {
+            // A page may only make sound once its user has acted, so the
+            // device is nudged whenever playback is asked for.
+            if matches!(command, Command::Play | Command::Load { .. } | Command::PlayNote { .. }) {
+                if let Some(output) = &self.output {
+                    output.resume();
+                }
+            }
+            self.handle(command);
+        }
+        if maintain {
+            self.maintain_output();
+        }
+        for _ in 0..64 {
+            if !self.wants_block() {
+                break;
+            }
+            self.render_block();
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     fn run(mut self) {
         loop {
             loop {
@@ -391,9 +469,9 @@ impl Renderer {
 
             let idle = if self.shared.is_playing() { 2 } else { 15 };
             match self.commands.recv_timeout(Duration::from_millis(idle)) {
-                Ok(Command::Quit) | Err(RecvTimeoutError::Disconnected) => return,
+                Ok(Command::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 Ok(command) => self.handle(command),
-                Err(RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
         }
     }

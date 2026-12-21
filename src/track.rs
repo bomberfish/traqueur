@@ -160,9 +160,37 @@ pub struct Loaded {
     pub info: Arc<TrackInfo>,
 }
 
+/// Files that exist only in memory. A browser hands the app a file's bytes
+/// and never a path, so such files stand in the playlist under made-up
+/// paths and are read from here.
+static HELD: parking_lot::Mutex<std::collections::BTreeMap<PathBuf, Arc<[u8]>>> =
+    parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+/// Keeps a file's bytes in memory and returns the path it will answer to.
+pub fn hold(name: &str, bytes: Vec<u8>) -> PathBuf {
+    let mut held = HELD.lock();
+    // A folder per file, so two files of one name stay apart.
+    let name = Path::new(name).file_name().map_or_else(|| "module".into(), |name| name.to_os_string());
+    let path = Path::new("/held").join(held.len().to_string()).join(name);
+    held.insert(path.clone(), bytes.into());
+    path
+}
+
+fn is_held(path: &Path) -> bool {
+    HELD.lock().contains_key(path)
+}
+
+/// A file's contents, from memory if it is held there, else from disk.
+fn read(path: &Path) -> std::io::Result<Arc<[u8]>> {
+    if let Some(bytes) = HELD.lock().get(path) {
+        return Ok(bytes.clone());
+    }
+    std::fs::read(path).map(Into::into)
+}
+
 /// Loads a module from disk.
 pub fn load(path: &Path, generation: u64) -> Result<Loaded, String> {
-    let data = std::fs::read(path).map_err(|error| format!("could not read file: {error}"))?;
+    let data = read(path).map_err(|error| format!("could not read file: {error}"))?;
     let song = Song::load(&data).map_err(|error| error.to_string())?;
     let module = &song.module;
     let file_name = path
@@ -214,7 +242,7 @@ pub struct Probe {
 
 /// Reads a module to describe it in the playlist.
 pub fn probe(path: &Path) -> Option<Probe> {
-    let data = std::fs::read(path).ok()?;
+    let data = read(path).ok()?;
     let song = Song::load(&data).ok()?;
     Some(Probe {
         title: sanitize(&song.module.title),
@@ -298,7 +326,7 @@ pub fn collect_modules(paths: &[PathBuf]) -> Vec<PathBuf> {
     for path in paths {
         if path.is_dir() {
             walk(path, 0, &supported, &mut out);
-        } else if path.is_file() {
+        } else if path.is_file() || is_held(path) {
             // Explicitly chosen files are always tried, whatever their name.
             out.push(path.clone());
         }
