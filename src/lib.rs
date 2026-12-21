@@ -7,6 +7,7 @@ pub mod dsp;
 pub mod export;
 pub mod launch;
 pub mod media;
+pub mod oscilloscope;
 pub mod theme;
 pub mod time;
 pub mod track;

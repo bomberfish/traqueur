@@ -1122,7 +1122,7 @@ impl Traqueur {
             } else {
                 0.0
             };
-            *level = if target > *level { target } else { (*level - dt * 2.2).max(target) };
+            crate::oscilloscope::smooth_level(level, target, dt);
         }
         for flash in &mut visuals.flash {
             *flash = (*flash - dt * 2.5).max(0.0);

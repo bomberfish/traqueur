@@ -3,29 +3,20 @@
 //! details pane.
 
 use gpui::{
-    Bounds, DispatchPhase, HitboxBehavior, MouseButton, MouseDownEvent, PathBuilder, Pixels, Point,
+    Bounds, DispatchPhase, HitboxBehavior, MouseButton, MouseDownEvent, PathBuilder, Pixels,
     canvas, fill, point, size,
 };
 
 use super::chrome::snap;
 use super::*;
 use crate::dsp::{self, FFT_SIZE};
+use crate::oscilloscope::{
+    ChannelView, GLOW_ALPHA, GLOW_WIDTH, Style, TRACE_WIDTH, cell_edges, channel_window, faded, grid, label_color,
+    master_window, trace_points,
+};
 
-/// Seconds of signal shown in a channel scope.
-const CHANNEL_SPAN: f32 = 0.022;
-/// Seconds of signal shown in the master scope.
-const MASTER_SPAN: f32 = 0.030;
-
-fn faded(color: Hsla, alpha: f32) -> Hsla {
-    Hsla { a: color.a * alpha, ..color }
-}
-
-/// Strokes `samples` as a waveform across `bounds`, scaled by `gain`.
-///
-/// Each pixel column gets the minimum and maximum of the samples under it,
-/// so narrow scopes still show the envelope instead of aliasing. `phase` is
-/// the fraction of a sample by which the trace is nudged sideways, so that
-/// a triggered wave sits still to better than a sample.
+/// Strokes `samples` as a waveform across `bounds`, scaled by `gain` (see
+/// [`trace_points`]), with a glow under it if asked.
 fn paint_trace(
     window: &mut Window,
     bounds: Bounds<Pixels>,
@@ -35,48 +26,23 @@ fn paint_trace(
     color: Hsla,
     glow: bool,
 ) {
-    let width = bounds.size.width / px(1.);
-    if samples.len() < 2 || width < 4.0 {
+    let mut points = Vec::new();
+    trace_points(
+        [bounds.left() / px(1.), bounds.top() / px(1.)],
+        [bounds.size.width / px(1.), bounds.size.height / px(1.)],
+        samples,
+        phase,
+        gain,
+        &mut points,
+    );
+    if points.is_empty() {
         return;
     }
-    let middle = bounds.top() + bounds.size.height / 2.0;
-    let half = bounds.size.height / 2.0 - px(1.5);
-    let level = |sample: f32| middle - half * (sample * gain).clamp(-1.0, 1.0);
-
-    // One column per 1.5 px keeps the vertex count down without visibly
-    // coarsening the line.
-    let columns = ((width / 1.5) as usize).clamp(2, samples.len());
-    let mut points: Vec<Point<Pixels>> = Vec::with_capacity(columns * 2);
-    let per_column = samples.len() as f32 / columns as f32;
-    let mut last = samples[0];
-    for column in 0..columns {
-        let from = (column as f32 * per_column) as usize;
-        let to = (((column + 1) as f32 * per_column) as usize).clamp(from + 1, samples.len());
-        let x = bounds.left() + px(width * (column as f32 + 0.5) / columns as f32 - phase * width / samples.len() as f32);
-        if to - from <= 1 {
-            last = samples[from];
-            points.push(point(x, level(last)));
-            continue;
-        }
-        let (mut low, mut high) = (f32::MAX, f32::MIN);
-        for sample in &samples[from..to] {
-            low = low.min(*sample);
-            high = high.max(*sample);
-        }
-        // Visit the nearer extreme first so the line never doubles back.
-        let (first, second) = if (last - low).abs() < (last - high).abs() { (low, high) } else { (high, low) };
-        points.push(point(x, level(first)));
-        if (first - second).abs() * gain * (half / px(1.)) > 0.75 {
-            points.push(point(x, level(second)));
-        }
-        last = second;
-    }
-
     let stroke = |window: &mut Window, width: f32, color: Hsla| {
         let mut builder = PathBuilder::stroke(px(width));
-        builder.move_to(points[0]);
-        for point in &points[1..] {
-            builder.line_to(*point);
+        builder.move_to(point(px(points[0][0]), px(points[0][1])));
+        for [x, y] in &points[1..] {
+            builder.line_to(point(px(*x), px(*y)));
         }
         if let Ok(path) = builder.build() {
             window.paint_path(path, color);
@@ -84,28 +50,9 @@ fn paint_trace(
     };
     if glow {
         // A soft halo under the line, as a lit tube has.
-        stroke(window, 4.0, faded(color, 0.22));
+        stroke(window, GLOW_WIDTH, faded(color, GLOW_ALPHA));
     }
-    stroke(window, 1.25, color);
-}
-
-/// Picks a column count for `count` cells in a `width` x `height` area so
-/// that cells come out close to three times as wide as they are tall.
-fn grid(count: usize, width: f32, height: f32) -> (usize, usize) {
-    let mut best = (1, count.max(1));
-    let mut best_score = f32::MAX;
-    for columns in 1..=count.max(1) {
-        let rows = count.div_ceil(columns);
-        let aspect = (width / columns as f32) / (height / rows as f32).max(1.0);
-        // Penalise empty cells a little so full grids win ties.
-        let empty = (columns * rows - count) as f32 / count as f32;
-        let score = (aspect / 3.0).ln().abs() + empty * 0.35;
-        if score < best_score {
-            best_score = score;
-            best = (columns, rows);
-        }
-    }
-    best
+    stroke(window, TRACE_WIDTH, color);
 }
 
 impl Traqueur {
@@ -149,7 +96,7 @@ impl Traqueur {
 
                 if !tapped || !fresh {
                     // One wide scope of the mix.
-                    let window_len = (rate as f32 * MASTER_SPAN) as usize;
+                    let window_len = master_window(rate);
                     let total = window_len * 2;
                     let end = (playhead + (total / 2) as u64).min(store.end);
                     visuals.samples.resize(total, 0.0);
@@ -177,15 +124,18 @@ impl Traqueur {
                 let cell_width = bounds.size.width / columns as f32;
                 let cell_height = bounds.size.height / rows as f32;
                 let cell_bounds = |index: usize| {
-                    let (column, row) = (index % columns, index / columns);
-                    let left = snap(bounds.left() + cell_width * column as f32, scale);
-                    let top = snap(bounds.top() + cell_height * row as f32, scale);
-                    let right = snap(bounds.left() + cell_width * (column + 1) as f32, scale);
-                    let bottom = snap(bounds.top() + cell_height * (row + 1) as f32, scale);
-                    Bounds::new(point(left, top), size(right - left, bottom - top))
+                    let [left, top, right, bottom] = cell_edges(
+                        index,
+                        columns,
+                        rows,
+                        [bounds.left() / px(1.), bounds.top() / px(1.)],
+                        [bounds.size.width / px(1.), bounds.size.height / px(1.)],
+                        |value| snap(px(value), scale) / px(1.),
+                    );
+                    Bounds::new(point(px(left), px(top)), size(px(right - left), px(bottom - top)))
                 };
 
-                let window_len = ((rate as f32 * CHANNEL_SPAN) as usize).max(64);
+                let window_len = channel_window(rate);
                 let total = window_len * 2;
                 // Centre the window on what is being heard; the engine has
                 // already rendered a little past the playhead.
@@ -200,7 +150,6 @@ impl Traqueur {
                 for (index, channel) in channels.iter().copied().enumerate() {
                     let cell = cell_bounds(index);
                     let muted = mutes.get(channel).copied().unwrap_or(false);
-                    let color = t.channel(channel, coloured);
 
                     // Grid lines along the right and bottom edges.
                     window.paint_quad(fill(
@@ -214,52 +163,38 @@ impl Traqueur {
 
                     visuals.samples.resize(total, 0.0);
                     store.read_channel(channel, end, &mut visuals.samples);
-                    let (offset, phase) = dsp::trigger(
+                    let view = ChannelView::analyse(
                         &visuals.samples,
                         window_len,
                         &mut visuals.scratch,
                         &mut visuals.scope_memory[channel],
+                        &mut visuals.scope_peak[channel],
+                        playing,
+                        dt,
                     );
-                    let view = &visuals.samples[offset..offset + window_len];
-
-                    // Auto-gain: follow the peak up at once and down slowly,
-                    // so each channel fills its cell without pumping.
-                    let peak = view.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
-                    let follower = &mut visuals.scope_peak[channel];
-                    if peak > *follower {
-                        *follower = peak;
-                    } else if playing {
-                        *follower += (peak - *follower) * (dt * 0.9).min(1.0);
-                    }
-                    let gain = 0.9 / follower.max(0.02);
+                    let samples = &visuals.samples[view.offset..view.offset + window_len];
 
                     let level = visuals.vu.get(channel).copied().unwrap_or(0.0);
                     let inner = Bounds::new(
                         point(cell.left() + px(1.), cell.top() + px(1.)),
                         size(cell.size.width - px(3.), cell.size.height - px(3.)),
                     );
-                    if peak * gain < 0.01 {
-                        // Silence: a hairline, cheaper than a path.
-                        let middle = snap(inner.top() + inner.size.height / 2.0, scale);
-                        window.paint_quad(fill(
-                            Bounds::new(point(inner.left(), middle), size(inner.size.width, px(1.))),
-                            faded(if muted { t.fg_faint } else { color }, 0.35),
-                        ));
-                    } else if muted {
-                        paint_trace(window, inner, view, phase, gain, faded(t.fg_faint, 0.8), false);
-                    } else {
-                        let alpha = 0.8 + 0.2 * level.sqrt().min(1.0);
-                        paint_trace(window, inner, view, phase, gain, faded(color, alpha), glow);
+                    match Style::channel(&t, channel, coloured, muted, view.silent(), level) {
+                        Style::Hairline(color) => {
+                            // Silence: a hairline, cheaper than a path.
+                            let middle = snap(inner.top() + inner.size.height / 2.0, scale);
+                            window.paint_quad(fill(
+                                Bounds::new(point(inner.left(), middle), size(inner.size.width, px(1.))),
+                                color,
+                            ));
+                        }
+                        Style::Trace { color, glow } => {
+                            paint_trace(window, inner, samples, view.phase, view.gain, color, glow)
+                        }
                     }
 
                     let label = format!("{:02}", channel + 1);
-                    let label_color = if muted {
-                        t.fg_faint
-                    } else if level > 0.02 {
-                        t.fg_dim
-                    } else {
-                        t.fg_faint
-                    };
+                    let label_color = label_color(&t, muted, level);
                     let x = mono.paint(
                         window,
                         &label,
@@ -456,7 +391,7 @@ impl Traqueur {
                     size(vector_size, vector_size),
                 );
 
-                let window_len = ((rate as f32 * MASTER_SPAN) as usize).min(FFT_SIZE / 2);
+                let window_len = master_window(rate).min(FFT_SIZE / 2);
                 let tail = &left[FFT_SIZE - window_len * 2..];
                 let tail_right = &right[FFT_SIZE - window_len * 2..];
                 visuals.scratch.clear();
@@ -534,20 +469,5 @@ impl Traqueur {
         .w_full()
         .h(height)
         .flex_none()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn grids_fill_the_area_sensibly() {
-        assert_eq!(grid(4, 760.0, 250.0), (2, 2));
-        assert_eq!(grid(1, 760.0, 250.0), (1, 1));
-        let (columns, rows) = grid(25, 760.0, 250.0);
-        assert!(columns * rows >= 25 && columns * rows < 32, "{columns}x{rows}");
-        // One spare cell is better than squashing eight into two rows.
-        assert_eq!(grid(8, 760.0, 250.0), (3, 3));
     }
 }
