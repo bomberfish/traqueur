@@ -1388,7 +1388,10 @@ impl Player {
         state.c5_speed = c5_speed;
         state.finetune = finetune;
         state.period = period;
-        state.target_period = period;
+        // (ProTracker keeps the glide's target from before.)
+        if !self.quirks.has(Quirk::GlideTargetSticks) {
+            state.target_period = period;
+        }
         state.retrigger_count = 0;
         state.tremor_count = 0;
         state.tremor_muted = false;
@@ -2818,6 +2821,41 @@ mod tests {
         assert_eq!((player.channels[0].tremolo_delta, player.channels[0].tremolo_position), ((33 * 4 / 16 + 2) / 4, 0));
         run(&mut player, 2);
         assert_eq!((player.channels[0].tremolo_delta, player.channels[0].tremolo_position), ((96 * 4 / 16 + 2) / 4, 16));
+    }
+
+    #[test]
+    fn protracker_glides_keep_their_target_until_they_arrive() {
+        // C-5; C-6 3xx; C-5 alone; 3xx: the last glides on towards C-6.
+        let cells = vec![
+            note(61),
+            Cell { effect: 3, param: 0x01, ..note(73) },
+            note(61),
+            Cell { effect: 3, param: 0x08, ..Cell::default() },
+        ];
+        let mut player = Player::new(Song::new(module(Format::Mod, cells.clone())), 48_000);
+        run(&mut player, 18);
+        let start = player.channels[0].period;
+        run(&mut player, 6);
+        assert_eq!(player.channels[0].period, start - 5 * 8 * 4);
+        // Without ProTracker's ways the plain note took the target with it.
+        let mut player = Player::new(Song::new(module(Format::Mod, cells)), 48_000);
+        player.set_quirks(false);
+        run(&mut player, 24);
+        assert_eq!(player.channels[0].period, start);
+
+        // Once arrived, the target is gone: 3xx after a glide that got
+        // there, from a note slid away, stays put.
+        let cells = vec![
+            note(61),
+            Cell { effect: 3, param: 0xFF, ..note(73) },
+            Cell { effect: 2, param: 0x10, ..Cell::default() },
+            Cell { effect: 3, param: 0x08, ..Cell::default() },
+        ];
+        let mut player = Player::new(Song::new(module(Format::Mod, cells)), 48_000);
+        run(&mut player, 18);
+        let slid = player.channels[0].period;
+        run(&mut player, 6);
+        assert_eq!(player.channels[0].period, slid);
     }
 
     #[test]

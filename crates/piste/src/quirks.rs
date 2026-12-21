@@ -140,10 +140,14 @@ pub enum Quirk {
     /// also starts its fade, so a later volume cannot bring it back; and
     /// an instrument number on its own presses the key again.
     KeyOffFades,
+    /// ProTracker: a note without a glide leaves the glide's target where
+    /// it was, and a glide that arrives forgets its target, so a later
+    /// `3xx` goes nowhere.
+    GlideTargetSticks,
 }
 
 impl Quirk {
-    pub const ALL: [Quirk; 39] = [
+    pub const ALL: [Quirk; 40] = [
         Quirk::VblankTiming,
         Quirk::VblankSuspect,
         Quirk::TempoOnSecondTick,
@@ -183,6 +187,7 @@ impl Quirk {
         Quirk::FrequencyWraps,
         Quirk::FinetuneEighths,
         Quirk::KeyOffFades,
+        Quirk::GlideTargetSticks,
     ];
 
     /// A short name for display.
@@ -227,6 +232,7 @@ impl Quirk {
             Quirk::FrequencyWraps => "pitch wraps round",
             Quirk::FinetuneEighths => "coarse finetune",
             Quirk::KeyOffFades => "key-off fades",
+            Quirk::GlideTargetSticks => "glide target sticks",
         }
     }
 }
@@ -254,6 +260,7 @@ impl Quirks {
                 Quirk::NoSlideMemory,
                 Quirk::DelayBreakSkipsRow,
                 Quirk::LoopAfterDelaySkipsRow,
+                Quirk::GlideTargetSticks,
             ],
             Format::S3m => &[Quirk::SharedEffectMemory, Quirk::OffsetWithoutInstrument, Quirk::St3PeriodLimits, Quirk::NoCombinedSlidesOnFirstTick],
             Format::Xm => &[

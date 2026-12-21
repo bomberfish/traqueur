@@ -896,7 +896,13 @@ impl Player {
         let fast = module.fast_volume_slides && self.own_ways(module);
         let rule = self.slides(module);
         let tick = self.tick;
-        let glide = if format == Format::It { super::impulse::glide } else { tone_porta };
+        let glide = if format == Format::It {
+            super::impulse::glide
+        } else if self.quirks.has(Quirk::GlideTargetSticks) {
+            protracker_glide
+        } else {
+            tone_porta
+        };
         if format == Format::Xm {
             return self.fasttracker_tick(song, channel);
         }
@@ -1366,6 +1372,18 @@ fn start_backwards(song: &Song, voice: &mut super::voice::Voice) {
 /// The channel's row has a tone portamento, in either column.
 fn gliding(state: &super::Channel) -> bool {
     matches!(state.fx, Fx::TonePorta(_) | Fx::TonePortaVol(_)) || state.cell.vol_cmd == VolCmd::TonePorta
+}
+
+/// ProTracker's glide: none without a target, and the target forgotten
+/// once reached.
+fn protracker_glide(state: &mut super::Channel, amount: u8, rule: Slides) {
+    if state.target_period == 0 {
+        return;
+    }
+    tone_porta(state, amount, rule);
+    if state.period == state.target_period {
+        state.target_period = 0;
+    }
 }
 
 /// Moves a channel's pitch towards the note it is gliding to.
