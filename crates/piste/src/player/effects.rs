@@ -246,9 +246,14 @@ impl Player {
         state.delay = 0;
 
         let mut parameter = cell.param;
-        // Scream Tracker remembers one parameter for all of these.
-        if format == Format::S3m && quirks && matches!(cell.effect, 4..=6 | 9..=12 | 17..=19) {
-            parameter = recall(&mut state.mem_shared, parameter);
+        // Scream Tracker remembers one parameter for all of these, and
+        // takes note of any parameter byte, with an effect beside it or not.
+        if format == Format::S3m && quirks {
+            if matches!(cell.effect, 4..=6 | 9..=12 | 17..=19) {
+                parameter = recall(&mut state.mem_shared, parameter);
+            } else if parameter != 0 {
+                state.mem_shared = parameter;
+            }
         }
         if scream && cell.effect == 19 {
             parameter = recall(&mut state.mem_special, parameter);
@@ -347,7 +352,13 @@ impl Player {
             }
             Fx::Tempo(p) => {
                 if p >= 0x20 {
-                    self.tempo = p as u32;
+                    // ProTracker changes tempo one tick late, except on the
+                    // very first row, which sets the song's starting tempo.
+                    if format == Format::Mod && self.quirks && self.seconds > 0.0 {
+                        self.pending_tempo = Some(p as u32);
+                    } else {
+                        self.tempo = p as u32;
+                    }
                 }
             }
             Fx::Jump(p) => self.jump_order = Some(p as usize),

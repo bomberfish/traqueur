@@ -276,7 +276,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
 
     // Parapointers: offsets in units of 16 bytes.
     let pointers = |bytes: &[u8]| -> Vec<u16> {
-        bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect()
+        bytes.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)).collect()
     };
     let sample_pointers = pointers(reader.bytes(header.sample_count * 2)?);
     let pattern_pointers = pointers(reader.bytes(header.pattern_count * 2)?);
@@ -411,7 +411,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
                     adpcm_warned = true;
                 }
             } else {
-                sample.data = pcm.decode(source.bytes_lenient(pcm.byte_len(frames)), frames).0;
+                (sample.data, sample.right) = pcm.decode(source.bytes_lenient(pcm.byte_len(frames)), frames);
             }
         }
 
@@ -429,7 +429,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
     // written by something else under its name.
     let gus = gus_addresses > 1;
     if st3 && any_samples && gus_addresses == 0 && header.cwtv != 0x1300 {
-        tracker = String::new();
+        tracker.clear();
     } else if st3 {
         tracker += if gus { " (GUS)" } else { " (SB)" };
         // The Ultrasound driver ignores the master volume.
@@ -511,5 +511,367 @@ fn pair(source: &mut Reader) -> (u8, u8) {
     match source.bytes(2) {
         Ok(bytes) => (bytes[0], bytes[1]),
         Err(_) => (0, 0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Instrument {
+        kind: u8,
+        flags: u8,
+        length: u32,
+        loop_: (u32, u32),
+        volume: u8,
+        c5_speed: u32,
+        data: Vec<u8>,
+    }
+
+    struct File {
+        cwtv: u16,
+        ffi: u16,
+        flags: u16,
+        global_volume: u8,
+        speed: u8,
+        tempo: u8,
+        master_volume: u8,
+        /// Scream Tracker 3.20 writes 16, 24 or 32 here; its imitators
+        /// mostly leave 0.
+        ultra_clicks: u8,
+        channels: Vec<u8>,
+        orders: Vec<u8>,
+        pan_table: Option<[u8; 32]>,
+        instruments: Vec<Instrument>,
+        /// Packed pattern data; `None` for a zero pointer.
+        patterns: Vec<Option<Vec<u8>>>,
+    }
+
+    impl File {
+        fn build(&self) -> Vec<u8> {
+            let mut file = b"test song".to_vec();
+            file.resize(28, 0);
+            file.extend([0x1A, 16, 0, 0]);
+            for count in [self.orders.len(), self.instruments.len(), self.patterns.len()] {
+                file.extend((count as u16).to_le_bytes());
+            }
+            for word in [self.flags, self.cwtv, self.ffi] {
+                file.extend(word.to_le_bytes());
+            }
+            file.extend(b"SCRM");
+            file.extend([self.global_volume, self.speed, self.tempo, self.master_volume, self.ultra_clicks]);
+            file.push(if self.pan_table.is_some() { 0xFC } else { 0 });
+            file.resize(0x40, 0);
+            let mut channels = self.channels.clone();
+            channels.resize(32, 0xFF);
+            file.extend(channels);
+            file.extend(&self.orders);
+            let pointers_at = file.len();
+            file.resize(pointers_at + (self.instruments.len() + self.patterns.len()) * 2, 0);
+            if let Some(table) = self.pan_table {
+                file.extend(table);
+            }
+            let align = |file: &mut Vec<u8>| {
+                file.resize(file.len().div_ceil(16) * 16, 0);
+                file.len() / 16
+            };
+            let mut pointers = Vec::new();
+            for (index, instrument) in self.instruments.iter().enumerate() {
+                let at = align(&mut file);
+                pointers.push(at as u16);
+                // The data goes right after the header.
+                let data_at = at + 5;
+                file.push(instrument.kind);
+                file.extend(format!("SAMPLE{index}.RAW\0").as_bytes());
+                file.extend([(data_at >> 16) as u8, data_at as u8, (data_at >> 8) as u8]);
+                for value in [instrument.length, instrument.loop_.0, instrument.loop_.1] {
+                    file.extend(value.to_le_bytes());
+                }
+                file.extend([instrument.volume, 0, 0, instrument.flags]);
+                file.extend(instrument.c5_speed.to_le_bytes());
+                file.extend([0; 4]);
+                // An address in the Ultrasound's memory, as Scream Tracker
+                // itself leaves.
+                file.extend([0x34, 0x12]);
+                file.extend([0; 6]);
+                let mut name = format!("sample {index}").into_bytes();
+                name.resize(28, 0);
+                file.extend(name);
+                file.extend(if instrument.kind >= 2 { b"SCRI" } else { b"SCRS" });
+                file.extend(&instrument.data);
+            }
+            for pattern in &self.patterns {
+                match pattern {
+                    None => pointers.push(0),
+                    Some(packed) => {
+                        pointers.push(align(&mut file) as u16);
+                        file.extend((packed.len() as u16 + 2).to_le_bytes());
+                        file.extend(packed);
+                    }
+                }
+            }
+            for (index, pointer) in pointers.iter().enumerate() {
+                file[pointers_at + index * 2..pointers_at + index * 2 + 2].copy_from_slice(&pointer.to_le_bytes());
+            }
+            file
+        }
+    }
+
+    fn pattern() -> Vec<u8> {
+        let mut packed = vec![
+            // Row 0. Channel 0: C-4, instrument 1, volume 32, A06.
+            0xE0, 0x40, 1, 32, 1, 6, //
+            // Channel 1: panning in the volume column.
+            0x41, 130, //
+            // Channel 2: note cut, and a break to row 32 (in BCD).
+            0xA2, 254, 0, 3, 0x32, //
+            // Channel 9, which the file does not have: skipped over.
+            0xE9, 0x40, 1, 32, 1, 6, //
+            0,
+            // Row 1. Channel 0: an info byte with no command, kept.
+            0x80, 0, 5, //
+            // Channel 1: an unknown command, dropped. Volume too high.
+            0xC1, 99, 30, 7, //
+            // Channel 3: B-7 with no instrument.
+            0x23, 0x7B, 0, //
+            0,
+        ];
+        packed.resize(packed.len() + 62, 0);
+        packed
+    }
+
+    fn file() -> File {
+        let mut pan_table = [0; 32];
+        pan_table[1] = 0x2F;
+        pan_table[3] = 0x20;
+        File {
+            cwtv: 0x1320,
+            ffi: 2,
+            flags: 0x10,
+            global_volume: 48,
+            speed: 4,
+            tempo: 140,
+            master_volume: 0x80 | 60,
+            ultra_clicks: 16,
+            channels: vec![0, 8, 0x81, 16],
+            orders: vec![0, 254, 1, 200, 255, 255],
+            pan_table: Some(pan_table),
+            instruments: vec![
+                Instrument {
+                    kind: 1,
+                    flags: 1,
+                    length: 6,
+                    loop_: (2, 6),
+                    volume: 50,
+                    c5_speed: 22050,
+                    data: vec![0x80, 0x81, 0xFF, 0x00, 0x7F, 0x90],
+                },
+                Instrument { kind: 2, flags: 0, length: 0x1234, loop_: (7, 8), volume: 64, c5_speed: 8363, data: vec![] },
+                Instrument { kind: 3, flags: 0, length: 0, loop_: (0, 0), volume: 70, c5_speed: 0, data: vec![] },
+                // 16-bit stereo: three frames of left, then of right.
+                Instrument {
+                    kind: 1,
+                    flags: 2 | 4,
+                    length: 3,
+                    loop_: (0, 0),
+                    volume: 64,
+                    c5_speed: 500,
+                    data: [0x8000u16, 0x8100, 0x7F00, 0x8000, 0x8300, 0x7D00].iter().flat_map(|v| v.to_le_bytes()).collect(),
+                },
+            ],
+            patterns: vec![Some(pattern()), None],
+        }
+    }
+
+    #[test]
+    fn loads_a_file() {
+        let module = load(&file().build()).unwrap();
+        assert_eq!(module.format, Format::S3m);
+        assert_eq!(module.format_name, "Scream Tracker 3");
+        assert_eq!(module.tracker, "Scream Tracker 3.20 - 3.21 (GUS)");
+        assert_eq!(module.title, "test song");
+        assert_eq!(module.orders, [0, ORDER_SKIP, 1, 200]);
+        assert_eq!(module.restart, 0);
+        assert_eq!((module.initial_speed, module.initial_tempo, module.global_volume), (4, 140, 96));
+        // The Ultrasound driver ignores the master volume.
+        assert_eq!(module.mix_volume, 48);
+        assert!(module.amiga_limits && !module.fast_volume_slides);
+
+        assert_eq!(module.channels, 4);
+        let channels = &module.channel_settings;
+        assert_eq!(channels.iter().map(|channel| channel.pan).collect::<Vec<_>>(), [51, 255, 51, 128]);
+        assert_eq!(channels.iter().map(|channel| channel.muted).collect::<Vec<_>>(), [false, false, true, false]);
+
+        assert_eq!(module.patterns.len(), 2);
+        assert!(module.patterns.iter().all(|pattern| pattern.rows == 64 && pattern.cells.len() == 256));
+        let cell = |row, channel| *module.cell(0, row, channel).unwrap();
+        assert_eq!(cell(0, 0), Cell { note: 61, instrument: 1, vol_cmd: VolCmd::Volume, vol: 32, effect: 1, param: 6 });
+        assert_eq!(cell(0, 1), Cell { vol_cmd: VolCmd::Panning, vol: 2, ..Cell::default() });
+        assert_eq!(cell(0, 2), Cell { note: NOTE_CUT, effect: 3, param: 0x32, ..Cell::default() });
+        assert_eq!(cell(0, 3), Cell::default());
+        assert_eq!(cell(1, 0), Cell { effect: 0, param: 5, ..Cell::default() });
+        assert_eq!(cell(1, 1), Cell { vol_cmd: VolCmd::Volume, vol: 64, ..Cell::default() });
+        assert_eq!(cell(1, 3), Cell { note: 108, ..Cell::default() });
+        assert_eq!(module.patterns[0].cells.iter().filter(|cell| !cell.is_empty()).count(), 6);
+        assert!(module.patterns[1].cells.iter().all(Cell::is_empty));
+
+        assert_eq!(module.samples.len(), 4);
+        let sample = &module.samples[0];
+        assert_eq!((sample.name.as_str(), sample.filename.as_str()), ("sample 0", "SAMPLE0.RAW"));
+        assert_eq!(sample.data, [0, 0x100, 0x7F00, -0x8000, -0x100, 0x1000]);
+        assert_eq!(sample.loop_, Loop { kind: LoopKind::Forward, start: 2, end: 6 });
+        assert_eq!((sample.volume, sample.global_volume, sample.c5_speed), (50, 64, 22050));
+        assert!(!sample.sustain.is_active());
+        // AdLib instruments are kept as empty samples, with one warning.
+        for adlib in &module.samples[1..3] {
+            assert!(adlib.data.is_empty() && !adlib.loop_.is_active());
+        }
+        assert_eq!(module.samples[1].name, "sample 1");
+        assert_eq!((module.samples[2].volume, module.samples[2].c5_speed), (64, 8363));
+        assert_eq!(module.warnings, ["AdLib instruments are not supported and will be silent"]);
+        // Stereo keeps both channels; very low speeds are raised.
+        assert_eq!(module.samples[3].data, [0, 0x100, -0x100]);
+        assert_eq!(module.samples[3].right, [0, 0x300, -0x300]);
+        assert_eq!(module.samples[3].c5_speed, 1024);
+        assert!(module.samples[..3].iter().all(|sample| sample.right.is_empty()));
+    }
+
+    #[test]
+    fn header_variants() {
+        let load_with = |change: &dyn Fn(&mut File)| {
+            let mut file = file();
+            change(&mut file);
+            load(&file.build()).unwrap()
+        };
+        // Signed samples in the old format.
+        let module = load_with(&|file| file.ffi = 1);
+        assert_eq!(module.samples[0].data, [-0x8000, -0x7F00, -0x100, 0, 0x7F00, -0x7000]);
+        // Mono: every channel in the centre, and a quieter mix.
+        let module = load_with(&|file| {
+            file.master_volume = 60;
+            file.pan_table = None;
+            file.instruments.clear();
+        });
+        assert!(module.channel_settings.iter().all(|channel| channel.pan == 128));
+        assert_eq!(module.mix_volume, 44);
+        assert_eq!(module.tracker, "Scream Tracker 3.20 - 3.21 (SB)");
+        // Scream Tracker's loading quirks.
+        let module = load_with(&|file| (file.speed, file.tempo, file.global_volume) = (255, 32, 0));
+        assert_eq!((module.initial_speed, module.initial_tempo, module.global_volume), (6, 125, 0));
+        let module = load_with(&|file| (file.cwtv, file.speed, file.tempo, file.global_volume) = (0x3214, 255, 32, 0));
+        assert_eq!((module.initial_speed, module.initial_tempo, module.global_volume), (255, 32, 0));
+        assert_eq!(module.tracker, "Impulse Tracker 2.14");
+        // Scream Tracker 3.00 always slides volumes fast.
+        let module = load_with(&|file| (file.cwtv, file.flags, file.global_volume) = (0x1300, 0, 0));
+        assert!(module.fast_volume_slides && !module.amiga_limits);
+        assert_eq!(module.global_volume, 128);
+        assert_eq!(module.tracker, "Scream Tracker 3.00 (GUS)");
+        assert!(load_with(&|file| file.flags = 0x40).fast_volume_slides);
+        // The channel count runs to the last channel mentioned, disabled or not.
+        assert_eq!(load_with(&|file| file.channels = vec![0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x85]).channels, 6);
+        assert_eq!(load_with(&|file| file.channels = vec![1]).channels, 1);
+        for (cwtv, ultra_clicks, tracker) in [
+            (0x2100, 16, "Imago Orpheus 1.00"),
+            (0x4100, 16, "BeRoTracker"),
+            (0x4050, 16, "Schism Tracker"),
+            (0x5129, 8, "OpenMPT 1.29"),
+            (0x5129, 16, "Liquid Tracker 1.29"),
+            (0x9999, 16, "Unknown"),
+            // Scream Tracker's id, but not its habits.
+            (0x1320, 0, "Schism Tracker"),
+        ] {
+            assert_eq!(load_with(&|file| (file.cwtv, file.ultra_clicks) = (cwtv, ultra_clicks)).tracker, tracker);
+        }
+    }
+
+    #[test]
+    fn truncated_files() {
+        let whole = file().build();
+        // Sample data cut short: silence in its place.
+        let cut = file();
+        let first_data = whole.windows(6).position(|window| window == cut.instruments[0].data).unwrap();
+        let module = load(&whole[..first_data + 3]).unwrap();
+        assert_eq!(module.samples[0].data, [0, 0x100, 0x7F00, 0, 0, 0]);
+        assert_eq!(module.samples[0].loop_.end, 6);
+        // Later instruments, whose headers are gone, are empty; so are
+        // the patterns.
+        assert_eq!(module.samples.len(), 4);
+        assert!(module.samples[3].data.is_empty() && module.samples[3].right.is_empty());
+        // A stereo sample that stops inside its right channel's block:
+        // both channels keep their full length.
+        let stereo_data = whole.windows(4).position(|window| window == [0x00, 0x80, 0x00, 0x81]).unwrap();
+        let module = load(&whole[..stereo_data + 9]).unwrap();
+        assert_eq!(module.samples[3].data, [0, 0x100, -0x100]);
+        assert_eq!(module.samples[3].right, [0, 0, 0]);
+        let module = load(&whole[..stereo_data + 10]).unwrap();
+        assert_eq!(module.samples[3].right, [0, 0x300, 0]);
+        assert_eq!(module.patterns.len(), 2);
+        assert!(module.patterns.iter().all(|pattern| pattern.cells.len() == 256 && pattern.cells.iter().all(Cell::is_empty)));
+        // The header itself cut short.
+        for length in 0..0x60 {
+            assert_eq!(load(&whole[..length]).unwrap_err(), LoadError::NotThisFormat, "{length}");
+        }
+        // The order list and pointers cut short.
+        for length in 0x60..0x60 + 6 + 12 {
+            assert_eq!(load(&whole[..length]).unwrap_err(), LoadError::Truncated, "{length}");
+        }
+        // Anything longer loads.
+        for length in 0x60 + 6 + 12..whole.len() {
+            let module = load(&whole[..length]).unwrap();
+            assert_eq!((module.channels, module.samples.len(), module.patterns.len()), (4, 4, 2), "{length}");
+        }
+    }
+
+    #[test]
+    fn a_pattern_without_an_end() {
+        let mut file = file();
+        // A note on every row and then nothing: the file ends mid-pattern.
+        file.patterns = vec![Some([0x20, 0x40, 1, 0].repeat(10)), Some(vec![0x20, 0x40])];
+        let bytes = file.build();
+        let module = load(&bytes[..bytes.len() - 1]).unwrap();
+        assert_eq!(module.patterns[0].cells.iter().filter(|cell| cell.note == 61).count(), 10);
+        assert!(module.patterns[1].cells.iter().all(|cell| cell.instrument == 0));
+    }
+
+    #[test]
+    fn absurd_sample_lengths_are_bounded() {
+        let mut file = file();
+        for instrument in &mut file.instruments {
+            instrument.length = u32::MAX;
+            instrument.loop_ = (0, u32::MAX);
+        }
+        let module = load(&file.build()).unwrap();
+        let frames: usize = module.samples.iter().map(|sample| sample.data.len()).sum();
+        assert!(frames <= MAX_PADDING + 1024, "{frames}");
+        for sample in &module.samples {
+            assert!(sample.loop_.end as usize <= sample.data.len());
+            assert!(sample.right.is_empty() || sample.right.len() == sample.data.len());
+        }
+    }
+
+    #[test]
+    fn garbage_is_rejected() {
+        assert_eq!(load(&[]).unwrap_err(), LoadError::NotThisFormat);
+        assert_eq!(load(&[0; 4000]).unwrap_err(), LoadError::NotThisFormat);
+        assert_eq!(load(b"SCRM").unwrap_err(), LoadError::NotThisFormat);
+        let mut seed = 1u32;
+        let mut noise: Vec<u8> = (0..4000)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        assert_eq!(load(&noise).unwrap_err(), LoadError::NotThisFormat);
+        // The signature alone is not enough...
+        noise[0x2C..0x30].copy_from_slice(b"SCRM");
+        assert_eq!(load(&noise).unwrap_err(), LoadError::NotThisFormat);
+        // ...and with the type bytes right, the counts are still nonsense.
+        noise[0x1D] = 16;
+        noise[0x2A..0x2C].copy_from_slice(&[2, 0]);
+        assert!(load(&noise).is_err());
+        // A song with nothing in its order list.
+        let mut empty = file();
+        empty.orders = vec![255, 255];
+        assert_eq!(load(&empty.build()).unwrap_err(), LoadError::Invalid("the order list is empty"));
     }
 }

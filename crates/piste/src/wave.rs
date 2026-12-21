@@ -72,7 +72,12 @@ impl Wave {
         let body = &frames[start as usize..end as usize];
         let mut unrolled: Vec<i16> = body.to_vec();
         if loop_.kind == LoopKind::PingPong {
-            unrolled.extend(body.iter().rev());
+            // The way back mirrors the position about the loop's end: the
+            // frame at the end itself (held from the last one), then back
+            // down to the frame after the start, where the forward run
+            // resumes. A cycle is exactly twice the loop.
+            unrolled.push(body[body.len() - 1]);
+            unrolled.extend(body[1..].iter().rev());
         }
         let loop_len = unrolled.len();
 
@@ -131,9 +136,10 @@ impl Prepared {
         let original = if position < end || end <= start {
             position
         } else {
-            // In the mirrored half of an unrolled ping-pong loop.
+            // In the mirrored half of an unrolled ping-pong loop, where
+            // position `end + n` holds frame `end - n`.
             let into = (position - end) % (end - start);
-            end - 1 - into
+            (end - into).min(end - 1)
         };
         if self.main.loops() && original >= self.main.loop_end {
             let length = self.main.loop_end - self.main.loop_start;
@@ -177,7 +183,7 @@ mod tests {
         let wave = Wave::build(&frames(), Loop { kind: LoopKind::PingPong, start: 2, end: 5 });
         assert_eq!((wave.loop_start, wave.loop_end), (2, 8));
         let playable = &wave.data[GUARD_BEFORE..];
-        assert_eq!(&playable[..8], &[0, 1, 2, 3, 4, 4, 3, 2]);
+        assert_eq!(&playable[..8], &[0, 1, 2, 3, 4, 4, 4, 3]);
         assert_eq!(&playable[8..11], &[2, 3, 4]);
     }
 
@@ -199,8 +205,8 @@ mod tests {
         assert!(prepared.main.is_stereo());
         assert_eq!(prepared.main.right.len(), prepared.main.data.len());
         let (left, right) = (&prepared.main.data[GUARD_BEFORE..], &prepared.main.right[GUARD_BEFORE..]);
-        assert_eq!(&left[..8], &[0, 1, 2, 3, 4, 4, 3, 2]);
-        assert_eq!(&right[..8], &[0, -1, -2, -3, -4, -4, -3, -2]);
+        assert_eq!(&left[..8], &[0, 1, 2, 3, 4, 4, 4, 3]);
+        assert_eq!(&right[..8], &[0, -1, -2, -3, -4, -4, -4, -3]);
     }
 
     #[test]
@@ -216,6 +222,7 @@ mod tests {
         assert_eq!(prepared.release_position(3), 3);
         // Position 5 in the sustain wave is the mirrored frame 4.
         assert_eq!(prepared.release_position(5), 4);
-        assert_eq!(prepared.release_position(7), 2);
+        assert_eq!(prepared.release_position(6), 4);
+        assert_eq!(prepared.release_position(7), 3);
     }
 }

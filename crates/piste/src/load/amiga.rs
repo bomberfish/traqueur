@@ -65,10 +65,8 @@ fn period_to_note(period: u16) -> u8 {
 }
 
 /// One four-byte pattern entry, effect untranslated.
-fn decode_cell(raw: &[u8]) -> Cell {
-    let [b0, b1, b2, b3] = *raw else {
-        return Cell::default();
-    };
+fn decode_cell(raw: [u8; 4]) -> Cell {
+    let [b0, b1, b2, b3] = raw;
     Cell {
         note: period_to_note((b0 as u16 & 0x0F) << 8 | b1 as u16),
         instrument: (b2 >> 4) | (b0 & 0x10),
@@ -251,7 +249,7 @@ fn pattern_is_plausible(file: &Reader, offset: usize, threshold: u32, extended: 
 fn malformed_bytes(pattern: &[u8], extended: bool) -> u32 {
     let mask = if extended { 0xE0 } else { 0xF0 };
     let mut malformed = 0;
-    for raw in pattern.chunks_exact(4) {
+    for raw in pattern.as_chunks::<4>().0 {
         if raw[0] & mask != 0 {
             malformed += 1;
         }
@@ -267,6 +265,19 @@ fn malformed_bytes(pattern: &[u8], extended: bool) -> u32 {
     malformed
 }
 
+/// What [`count_patterns`] needs to know about the file.
+struct Layout {
+    song_length: usize,
+    channels: usize,
+    pattern_offset: usize,
+    /// All samples' bytes, as the loader will read them.
+    total_sample_len: usize,
+    /// The same counted as Mod's Grave does; 0 if the file cannot be one.
+    wow_sample_len: usize,
+    /// Always check patterns only referenced past the song's end.
+    validate_hidden: bool,
+}
+
 struct PatternCount {
     patterns: usize,
     /// Orders 0xFE and 0xFF are skip and end markers, as in S3M.
@@ -279,16 +290,8 @@ struct PatternCount {
 /// order table, with checks against the file size for the files that
 /// reference patterns they do not contain (or contain ones they do not
 /// reference).
-fn count_patterns(
-    file: &Reader,
-    order_table: &[u8],
-    song_length: usize,
-    mut channels: usize,
-    pattern_offset: usize,
-    total_sample_len: usize,
-    wow_sample_len: usize,
-    validate_hidden: bool,
-) -> PatternCount {
+fn count_patterns(file: &Reader, order_table: &[u8], layout: Layout) -> PatternCount {
+    let Layout { song_length, mut channels, pattern_offset, total_sample_len, wow_sample_len, validate_hidden } = layout;
     let mut patterns = 0;
     // Those met within the song's stated length.
     let mut official = 0;
@@ -395,12 +398,14 @@ fn load_signed(data: &[u8]) -> Result<Module> {
     let count = count_patterns(
         &file,
         order_table,
-        song_length,
-        signature.channels,
-        signature.pattern_offset,
-        total_sample_len,
-        wow_sample_len,
-        false,
+        Layout {
+            song_length,
+            channels: signature.channels,
+            pattern_offset: signature.pattern_offset,
+            total_sample_len,
+            wow_sample_len,
+            validate_hidden: false,
+        },
     );
     let channels = if count.wow { 8 } else { signature.channels };
     // Startrekker stores an eight-channel pattern as two four-channel
@@ -443,8 +448,8 @@ fn load_signed(data: &[u8]) -> Result<Module> {
         let bytes = reader.bytes_lenient(ROWS * read_channels * 4);
         let (target, first_channel) = if flt8 { (file_pattern / 2, file_pattern % 2 * 4) } else { (file_pattern, 0) };
         let Some(pattern) = patterns.get_mut(target) else { continue };
-        for (index, raw) in bytes.chunks_exact(4).enumerate() {
-            let cell = decode_cell(raw);
+        for (index, raw) in bytes.as_chunks::<4>().0.iter().enumerate() {
+            let cell = decode_cell(*raw);
             if cell.note != 0 && !AMIGA_NOTES.contains(&cell.note) {
                 only_amiga_notes = false;
             }
@@ -652,7 +657,18 @@ fn load_soundtracker(data: &[u8]) -> Result<Module> {
     }
     let total_sample_len: usize = shapes.iter().map(|shape| shape.length as usize).sum();
 
-    let count = count_patterns(&file, order_table, song_length, 4, HEADER_BYTES, total_sample_len, 0, true);
+    let count = count_patterns(
+        &file,
+        order_table,
+        Layout {
+            song_length,
+            channels: 4,
+            pattern_offset: HEADER_BYTES,
+            total_sample_len,
+            wow_sample_len: 0,
+            validate_hidden: true,
+        },
+    );
     let pattern_count = count.patterns;
     // Most likely a file that starts with a lot of zeros.
     if tempo_byte == 0 && song_length == 0 && pattern_count <= 1 {
@@ -719,11 +735,11 @@ fn load_soundtracker(data: &[u8]) -> Result<Module> {
             }
         }
         let (mut breaks, mut auto_slides, mut empty_run) = (0u32, 0u32, 0u32);
-        for (index, raw) in pattern.chunks_exact(4).enumerate() {
+        for (index, raw) in pattern.as_chunks::<4>().0.iter().enumerate() {
             let (effect, param) = (raw[2] & 0x0F, raw[3]);
             // A long stretch of nothing after a Dxx: it was a pattern
             // break, not a volume slide.
-            if empty_run != 0 && raw == [0, 0, 0, 0] {
+            if empty_run != 0 && *raw == [0, 0, 0, 0] {
                 empty_run += 1;
                 if empty_run > 32 {
                     version = Soundtracker::St2_00;
@@ -781,8 +797,8 @@ fn load_soundtracker(data: &[u8]) -> Result<Module> {
     for index in 0..pattern_count {
         let raw_pattern = pattern_at(index);
         let mut cells = Vec::with_capacity(ROWS * 4);
-        for raw in raw_pattern.chunks_exact(4) {
-            let mut cell = decode_cell(raw);
+        for raw in raw_pattern.as_chunks::<4>().0 {
+            let mut cell = decode_cell(*raw);
             let (mut effect, mut param) = (cell.effect, cell.param);
             if effect != 0 || param != 0 {
                 let mut auto_slide = false;
@@ -856,4 +872,405 @@ fn load_soundtracker(data: &[u8]) -> Result<Module> {
     module.amiga_limits = true;
     module.warnings = warnings;
     Ok(module)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A sample header: length and loop in words.
+    fn header(name: &str, length: u16, finetune: u8, volume: u8, loop_start: u16, loop_length: u16) -> Vec<u8> {
+        let mut bytes = name.as_bytes().to_vec();
+        bytes.resize(22, 0);
+        bytes.extend(length.to_be_bytes());
+        bytes.extend([finetune, volume]);
+        bytes.extend(loop_start.to_be_bytes());
+        bytes.extend(loop_length.to_be_bytes());
+        bytes
+    }
+
+    fn cell(period: u16, instrument: u8, effect: u8, param: u8) -> [u8; 4] {
+        [(instrument & 0x10) | (period >> 8) as u8, period as u8, (instrument & 0x0F) << 4 | effect, param]
+    }
+
+    /// A file with `samples` sample slots (the first one given, the rest
+    /// empty), the given orders and patterns of `channels` channels, each
+    /// a list of (row, channel, cell).
+    fn build(
+        samples: usize,
+        signature: &[u8],
+        first_sample: (Vec<u8>, Vec<u8>),
+        song: (u8, u8, &[u8]),
+        channels: usize,
+        patterns: &[&[(usize, usize, [u8; 4])]],
+    ) -> Vec<u8> {
+        let mut file = b"test song".to_vec();
+        file.resize(20, 0);
+        file.extend(&first_sample.0);
+        for _ in 1..samples {
+            file.extend(header("", 0, 0, 0, 0, 1));
+        }
+        file.extend([song.0, song.1]);
+        let mut orders = song.2.to_vec();
+        orders.resize(128, 0);
+        file.extend(orders);
+        file.extend(signature);
+        for cells in patterns {
+            let mut pattern = vec![0u8; ROWS * channels * 4];
+            for (row, channel, bytes) in cells.iter() {
+                let at = (row * channels + channel) * 4;
+                pattern[at..at + 4].copy_from_slice(bytes);
+            }
+            file.extend(pattern);
+        }
+        file.extend(&first_sample.1);
+        file
+    }
+
+    fn protracker() -> Vec<u8> {
+        build(
+            31,
+            b"M.K.",
+            (header("bass", 4, 0x0F, 40, 1, 2), vec![1, 2, 3, 4, 0x7F, 0x80, 0xFF, 0]),
+            (2, 127, &[1, 0]),
+            4,
+            &[&[(0, 0, cell(428, 1, 0xC, 0x20)), (5, 2, cell(0, 0, 0, 0x37))], &[(63, 3, cell(0, 31, 0xD, 0x32))]],
+        )
+    }
+
+    /// Deterministic noise.
+    fn garbage(count: usize, mut seed: u32) -> Vec<u8> {
+        (0..count)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn periods_map_to_notes() {
+        assert_eq!(period_to_note(428), 61);
+        assert_eq!(period_to_note(856), 49);
+        assert_eq!(period_to_note(113), 84);
+        assert_eq!(period_to_note(1712), 37);
+        assert_eq!(period_to_note(3424), 25);
+        assert_eq!(period_to_note(4000), 25);
+        assert_eq!(period_to_note(28), 108);
+        assert_eq!(period_to_note(5), 108);
+        assert_eq!(period_to_note(0), 0);
+        assert_eq!(period_to_note(0xFFF), 0);
+        // Detuned periods go to the nearest entry: 428 and 404 are C-5, C#5.
+        assert_eq!(period_to_note(429), 61);
+        assert_eq!(period_to_note(427), 61);
+        assert_eq!(period_to_note(417), 61);
+        assert_eq!(period_to_note(416), 62);
+        assert_eq!(period_to_note(415), 62);
+        for (index, period) in PERIODS.iter().enumerate() {
+            assert_eq!(period_to_note(*period) as usize, index + 25);
+        }
+    }
+
+    #[test]
+    fn finetune_table_matches_its_formula() {
+        for (nibble, hz) in FINETUNE_HZ.iter().enumerate() {
+            let finetune = if nibble >= 8 { nibble as f64 - 16.0 } else { nibble as f64 };
+            assert_eq!(*hz, (8363.0 * 2f64.powf(finetune / 96.0)).round() as u32);
+        }
+    }
+
+    #[test]
+    fn loads_a_protracker_file() {
+        let module = load(&protracker()).unwrap();
+        assert_eq!(module.format, Format::Mod);
+        assert_eq!(module.format_name, "ProTracker MOD (M.K.)");
+        assert_eq!(module.tracker, "ProTracker or compatible");
+        assert_eq!(module.title, "test song");
+        assert_eq!(module.message, "");
+        assert_eq!(module.channels, 4);
+        assert_eq!(module.channel_settings.iter().map(|channel| channel.pan).collect::<Vec<_>>(), [64, 192, 192, 64]);
+        assert_eq!(module.orders, [1, 0]);
+        // 127 is filler, not a restart position.
+        assert_eq!(module.restart, 0);
+        assert_eq!((module.initial_speed, module.initial_tempo, module.global_volume), (6, 125, 128));
+        assert!(module.amiga_limits);
+        assert!(module.warnings.is_empty());
+        assert!(module.instruments.is_empty() && !module.use_instruments);
+
+        assert_eq!(module.patterns.len(), 2);
+        assert!(module.patterns.iter().all(|pattern| pattern.rows == 64 && pattern.cells.len() == 256));
+        let first = *module.cell(0, 0, 0).unwrap();
+        assert_eq!((first.note, first.instrument, first.effect, first.param), (61, 1, 0xC, 0x20));
+        assert_eq!(first.vol_cmd, crate::module::VolCmd::None);
+        // An arpeggio is effect 0 with a parameter.
+        let arpeggio = *module.cell(0, 5, 2).unwrap();
+        assert_eq!((arpeggio.note, arpeggio.effect, arpeggio.param), (0, 0, 0x37));
+        // The pattern break keeps the file's binary-coded decimal.
+        let last = *module.cell(1, 63, 3).unwrap();
+        assert_eq!((last.note, last.instrument, last.effect, last.param), (0, 31, 0xD, 0x32));
+        assert_eq!(module.patterns.iter().flat_map(|pattern| &pattern.cells).filter(|cell| !cell.is_empty()).count(), 3);
+
+        assert_eq!(module.samples.len(), 31);
+        let sample = &module.samples[0];
+        assert_eq!(sample.name, "bass");
+        assert_eq!(sample.data, [0x100, 0x200, 0x300, 0x400, 0x7F00, -0x8000, -0x100, 0]);
+        assert_eq!(sample.loop_, Loop { kind: LoopKind::Forward, start: 2, end: 6 });
+        assert_eq!((sample.volume, sample.global_volume, sample.finetune, sample.c5_speed), (40, 64, -1, 8303));
+        assert!(!sample.sustain.is_active());
+        assert!(module.samples.iter().all(|sample| sample.right.is_empty()));
+        assert!(module.samples[1].data.is_empty() && !module.samples[1].loop_.is_active());
+    }
+
+    #[test]
+    fn notes_beyond_the_amiga_lift_its_limits() {
+        let file = build(
+            31,
+            b"M.K.",
+            (header("", 0, 0, 0, 0, 1), vec![]),
+            (1, 0, &[0]),
+            4,
+            &[&[(0, 0, cell(107, 1, 0, 0))]],
+        );
+        let module = load(&file).unwrap();
+        assert_eq!(module.cell(0, 0, 0).unwrap().note, 85);
+        assert!(!module.amiga_limits);
+    }
+
+    #[test]
+    fn sample_loops() {
+        let shape = |length, start, loop_length, four| header("", length, 0, 64, start, loop_length).as_slice().pipe(four);
+        trait Pipe {
+            fn pipe(&self, four: bool) -> (u32, u32, u32, bool);
+        }
+        impl Pipe for [u8] {
+            fn pipe(&self, four: bool) -> (u32, u32, u32, bool) {
+                let header = Header::read(&mut Reader::new(self)).unwrap();
+                let mut shape = header.shape(four);
+                shape.sanitize();
+                (shape.length, shape.loop_start, shape.loop_end, shape.looped)
+            }
+        }
+        // No loop: a length of one word, or none.
+        assert_eq!(shape(100, 0, 1, true), (200, 0, 0, false));
+        assert_eq!(shape(100, 0, 0, true), (200, 0, 0, false));
+        // The whole sample, and a part of it.
+        assert_eq!(shape(100, 0, 100, true), (200, 0, 200, true));
+        assert_eq!(shape(100, 10, 20, true), (200, 20, 60, true));
+        // Running past the end, however the start is read: clamped.
+        assert_eq!(shape(100, 90, 60, true), (200, 180, 200, true));
+        // A start that only fits the sample when read as bytes.
+        assert_eq!(shape(100, 150, 25, true), (200, 150, 200, true));
+        assert_eq!(shape(100, 90, 20, true), (200, 90, 130, true));
+        // A tiny loop at the start is dropped with four channels only.
+        assert_eq!(shape(100, 0, 2, true), (200, 0, 0, false));
+        assert_eq!(shape(100, 0, 2, false), (200, 0, 4, true));
+        // One word of data is no sample.
+        assert_eq!(shape(1, 0, 1, true), (0, 0, 0, false));
+    }
+
+    #[test]
+    fn channel_counts_follow_the_signature() {
+        for (signature, channels, limits) in
+            [(&b"6CHN"[..], 6, false), (b"8CHN", 8, false), (b"12CH", 12, false), (b"32CN", 32, false), (b"CD81", 8, false),
+             (b"OKTA", 8, false), (b"TDZ3", 3, false), (b"M!K!", 4, true), (b"N.T.", 4, true), (b"FLT4", 4, true), (b"4CHN", 4, false)]
+        {
+            let file = build(
+                31,
+                signature,
+                (header("x", 2, 0, 64, 0, 1), vec![5, 6, 7, 8]),
+                (1, 0, &[0]),
+                channels,
+                &[&[(1, channels - 1, cell(428, 1, 0xF, 3))]],
+            );
+            let module = load(&file).unwrap();
+            assert_eq!(module.channels, channels, "{signature:?}");
+            assert_eq!(module.channel_settings.len(), channels);
+            assert_eq!(module.amiga_limits, limits, "{signature:?}");
+            assert_eq!(module.patterns.len(), 1);
+            assert_eq!(module.patterns[0].cells.len(), 64 * channels);
+            assert_eq!(module.cell(0, 1, channels - 1).unwrap().param, 3);
+            assert_eq!(module.samples[0].data, [0x500, 0x600, 0x700, 0x800]);
+        }
+        for signature in [&b"33CH"[..], b"0CHN", b"XXXX", b"FLT5"] {
+            let file = build(31, signature, (header("x", 2, 0, 64, 0, 1), vec![5, 6, 7, 8]), (1, 0, &[0]), 4, &[&[]]);
+            assert_eq!(load(&file).unwrap_err(), LoadError::NotThisFormat, "{signature:?}");
+        }
+    }
+
+    #[test]
+    fn startrekker_eight_channel_patterns_come_in_pairs() {
+        // Orders count in twos; each pattern is two four-channel halves.
+        let file = build(
+            31,
+            b"FLT8",
+            (header("", 0, 0, 0, 0, 1), vec![]),
+            (2, 0, &[2, 0]),
+            4,
+            &[
+                &[(0, 1, cell(428, 1, 0, 0))],
+                &[(0, 1, cell(404, 2, 0, 0))],
+                &[(9, 0, cell(381, 3, 0, 0))],
+                &[(9, 3, cell(360, 4, 0, 0))],
+            ],
+        );
+        let module = load(&file).unwrap();
+        assert_eq!(module.channels, 8);
+        assert_eq!(module.orders, [1, 0]);
+        assert_eq!(module.patterns.len(), 2);
+        assert_eq!(module.patterns[0].cells.len(), 64 * 8);
+        assert_eq!(module.cell(0, 0, 1).unwrap().instrument, 1);
+        assert_eq!(module.cell(0, 0, 5).unwrap().instrument, 2);
+        assert_eq!(module.cell(1, 9, 0).unwrap().instrument, 3);
+        assert_eq!(module.cell(1, 9, 7).unwrap().instrument, 4);
+    }
+
+    #[test]
+    fn pattern_count_comes_from_the_whole_order_table() {
+        // Song length 1, but the table goes on to mention pattern 2: the
+        // samples start after three patterns.
+        let file = build(
+            31,
+            b"M.K.",
+            (header("x", 2, 0, 64, 0, 1), vec![9, 9, 9, 9]),
+            (1, 0, &[0, 2]),
+            4,
+            &[&[], &[], &[(0, 0, cell(428, 1, 0, 0))]],
+        );
+        let module = load(&file).unwrap();
+        assert_eq!(module.orders, [0]);
+        assert_eq!(module.patterns.len(), 3);
+        assert_eq!(module.samples[0].data, [0x900; 4]);
+    }
+
+    #[test]
+    fn restart_position() {
+        let with_restart = |restart, signature: &[u8], channels| {
+            let file = build(31, signature, (header("", 0, 0, 0, 0, 1), vec![]), (3, restart, &[0, 0, 0]), channels, &[&[]]);
+            load(&file).unwrap().restart
+        };
+        assert_eq!(with_restart(2, b"8CHN", 8), 2);
+        assert_eq!(with_restart(1, b"M.K.", 4), 1);
+        assert_eq!(with_restart(3, b"8CHN", 8), 0);
+        assert_eq!(with_restart(127, b"8CHN", 8), 0);
+        assert_eq!(with_restart(120, b"M.K.", 4), 0);
+    }
+
+    #[test]
+    fn truncated_files_still_load() {
+        let whole = protracker();
+        // Inside the sample data: the rest is silence.
+        let module = load(&whole[..whole.len() - 5]).unwrap();
+        assert_eq!(module.samples[0].data, [0x100, 0x200, 0x300, 0, 0, 0, 0, 0]);
+        assert_eq!(module.samples[0].loop_, Loop { kind: LoopKind::Forward, start: 2, end: 6 });
+        // Inside the second pattern: what is missing is empty.
+        let module = load(&whole[..1084 + 1024 + 100]).unwrap();
+        assert_eq!(module.patterns.len(), 2);
+        assert_eq!(module.patterns[1].cells.len(), 256);
+        assert!(module.patterns[1].cells.iter().all(Cell::is_empty));
+        assert_eq!(module.cell(0, 0, 0).unwrap().note, 61);
+        assert_eq!(module.samples[0].data, [0; 8]);
+        // Right after the signature.
+        let module = load(&whole[..1084]).unwrap();
+        assert_eq!(module.patterns.len(), 2);
+        // Every length there is must do something sensible.
+        for length in 0..whole.len() {
+            match load(&whole[..length]) {
+                Ok(module) => assert!(length >= 1084 && module.patterns.iter().all(|pattern| pattern.cells.len() == 256)),
+                Err(error) => assert!(length < 1084 && error == LoadError::NotThisFormat, "{length}: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn garbage_is_rejected() {
+        assert_eq!(load(&[]).unwrap_err(), LoadError::NotThisFormat);
+        assert_eq!(load(b"M.K.").unwrap_err(), LoadError::NotThisFormat);
+        assert_eq!(load(&[0; 4000]).unwrap_err(), LoadError::NotThisFormat);
+        assert_eq!(load(&[0xFF; 4000]).unwrap_err(), LoadError::NotThisFormat);
+        for seed in 0..200 {
+            assert_eq!(load(&garbage(3000, seed)).unwrap_err(), LoadError::NotThisFormat);
+        }
+        // The right signature over nonsense sample headers.
+        for seed in 0..50 {
+            let mut noise = garbage(3000, seed);
+            noise[1080..1084].copy_from_slice(b"M.K.");
+            assert_eq!(load(&noise).unwrap_err(), LoadError::NotThisFormat);
+        }
+        // Text that happens to be long enough.
+        assert_eq!(load("module example.com/thing\n".repeat(80).as_bytes()).unwrap_err(), LoadError::NotThisFormat);
+    }
+
+    fn soundtracker() -> Vec<u8> {
+        build(
+            15,
+            b"",
+            // The loop start is in bytes here: 4..8.
+            (header("st-01:strings", 4, 0, 64, 4, 2), vec![1, 2, 3, 4, 5, 6, 7, 8]),
+            (2, 0x78, &[0, 1]),
+            4,
+            &[
+                &[(0, 0, cell(428, 1, 1, 0x37)), (1, 0, cell(0, 0, 2, 0x03)), (2, 0, cell(0, 0, 2, 0x30))],
+                &[(0, 1, cell(214, 1, 0, 0))],
+            ],
+        )
+    }
+
+    #[test]
+    fn loads_a_soundtracker_file() {
+        let module = load(&soundtracker()).unwrap();
+        assert_eq!(module.format, Format::Mod);
+        assert_eq!(module.format_name, "Soundtracker");
+        assert_eq!(module.tracker, "Ultimate Soundtracker 1.0-1.21");
+        assert_eq!(module.channels, 4);
+        assert_eq!(module.channel_settings.len(), 4);
+        assert_eq!(module.samples.len(), 15);
+        assert_eq!(module.orders, [0, 1]);
+        assert_eq!(module.patterns.len(), 2);
+        assert_eq!((module.initial_speed, module.initial_tempo), (6, 125));
+        assert!(module.amiga_limits);
+        // Ultimate Soundtracker's effects, as ProTracker would write them:
+        // 1xy is the arpeggio, 2xy a slide up by y or down by x.
+        let effect = |row| module.cell(0, row, 0).map(|cell| (cell.effect, cell.param)).unwrap();
+        assert_eq!(module.cell(0, 0, 0).unwrap().note, 61);
+        assert_eq!(effect(0), (0, 0x37));
+        assert_eq!(effect(1), (1, 0x03));
+        assert_eq!(effect(2), (2, 0x03));
+        assert_eq!(module.cell(1, 0, 1).unwrap().note, 73);
+        // What precedes the loop is never played, and is dropped.
+        let sample = &module.samples[0];
+        assert_eq!(sample.name, "st-01:strings");
+        assert_eq!(sample.data, [0x500, 0x600, 0x700, 0x800]);
+        assert_eq!(sample.loop_, Loop { kind: LoopKind::Forward, start: 0, end: 4 });
+        assert_eq!((sample.finetune, sample.c5_speed, sample.volume), (0, 8363, 64));
+    }
+
+    #[test]
+    fn soundtracker_tempo() {
+        let mut file = soundtracker();
+        file[471] = 200;
+        // (709379 * 125 / 50) / ((240 - 200) * 122) = 363.4
+        assert_eq!(load(&file).unwrap().initial_tempo, 363);
+    }
+
+    #[test]
+    fn soundtracker_detection_is_strict() {
+        let whole = soundtracker();
+        assert!(load(&whole).is_ok());
+        // Without a signature, a file missing most of its data is not
+        // taken for a module.
+        for length in 0..600 + 1024 {
+            assert_eq!(load(&whole[..length]).unwrap_err(), LoadError::NotThisFormat, "{length}");
+        }
+        // Not a single sample, a sample louder than the maximum, a
+        // pattern number out of range, periods no tracker writes.
+        let broken = |change: &dyn Fn(&mut Vec<u8>)| {
+            let mut file = soundtracker();
+            change(&mut file);
+            load(&file).unwrap_err()
+        };
+        assert_eq!(broken(&|file| file[42..44].fill(0)), LoadError::NotThisFormat);
+        assert_eq!(broken(&|file| file[45] = 65), LoadError::NotThisFormat);
+        assert_eq!(broken(&|file| file[472] = 64), LoadError::NotThisFormat);
+        assert_eq!(broken(&|file| file[600..1624].fill(0x55)), LoadError::NotThisFormat);
+    }
 }

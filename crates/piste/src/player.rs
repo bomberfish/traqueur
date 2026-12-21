@@ -139,6 +139,8 @@ pub struct Player {
     speed: u32,
     tempo: u32,
     global_volume: i32,
+    /// A tempo waiting for the next tick (ProTracker).
+    pending_tempo: Option<u32>,
     /// Rows the current row is to be repeated (`EEx`, `SEx`).
     pattern_delay: u32,
     /// Extra ticks on the current row (`S6x`).
@@ -187,6 +189,7 @@ impl Player {
             speed: 6,
             tempo: 125,
             global_volume: 128,
+            pending_tempo: None,
             pattern_delay: 0,
             fine_delay: 0,
             jump_order: None,
@@ -344,6 +347,7 @@ impl Player {
         self.speed = module.initial_speed;
         self.tempo = module.initial_tempo;
         self.global_volume = module.global_volume as i32;
+        self.pending_tempo = None;
         self.tick = 0;
         self.pattern_delay = 0;
         self.fine_delay = 0;
@@ -517,11 +521,20 @@ impl Player {
         let song = self.song.clone();
         let module = &song.module;
 
+        // ProTracker's tempo changes take hold on the tick after the one
+        // that asked for them.
+        if let Some(tempo) = self.pending_tempo.take() {
+            self.tempo = tempo;
+        }
+
         if std::mem::take(&mut self.row_done) {
             self.finish_row(module);
         }
         if !self.row_started {
+            let last = (self.order, self.row, self.pattern);
             if !self.begin_row(module) {
+                // Stay on the last row played rather than point past the end.
+                (self.order, self.row, self.pattern) = last;
                 self.ended = true;
                 return 0;
             }
@@ -682,7 +695,11 @@ impl Player {
     fn frequency(&self, module: &Module, period: f64, c5_speed: u32) -> f64 {
         match module.format {
             Format::Xm if module.linear_slides => 8363.0 * 2f64.powf((4608.0 - period) / 768.0),
-            Format::It if module.linear_slides => c5_speed as f64 * 2f64.powf((3840.0 - period) / 768.0),
+            Format::It if module.linear_slides => {
+                let frequency = c5_speed as f64 * 2f64.powf((3840.0 - period) / 768.0);
+                // Impulse Tracker's pitch is a whole number of hertz.
+                if self.quirks { frequency.floor() } else { frequency }
+            }
             _ if period <= 0.0 => 0.0,
             Format::Mod => PAL_CLOCK / period,
             _ => PERIOD_CLOCK / period,
@@ -1039,7 +1056,11 @@ impl Player {
     fn update_voices(&mut self, song: &Song) {
         let module = &song.module;
         let linear = self.linear(module);
-        let master = module.mix_volume as f32 / 128.0 * master_gain(module.format);
+        let master = match module.format {
+            // MOD files carry no mixing level: fewer channels play louder.
+            Format::Mod => (256 / module.channels.max(1)).clamp(32, 128) as f32 / 128.0,
+            _ => module.mix_volume as f32 / 128.0,
+        };
         let ramp_normal = if self.ramping { (self.rate / 700).max(1) } else { 0 };
         let ramp_fresh = if self.ramping { (self.rate / 2500).max(1) } else { 0 };
 
@@ -1237,16 +1258,6 @@ impl Player {
         }
         self.voices[slot] = voice;
         self.audition = Some(slot);
-    }
-}
-
-/// How loud each format's mix is before the module's own mixing volume.
-fn master_gain(format: Format) -> f32 {
-    match format {
-        Format::Mod => 4.0 / 3.0,
-        Format::S3m => 1.0,
-        Format::Xm => 1.0,
-        Format::It => 1.0,
     }
 }
 

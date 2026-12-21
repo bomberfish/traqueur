@@ -64,7 +64,7 @@ fn sanitise(module: &mut Module) {
         module.restart = 0;
     }
     module.initial_speed = module.initial_speed.clamp(1, 255);
-    module.initial_tempo = module.initial_tempo.clamp(32, 255);
+    module.initial_tempo = module.initial_tempo.clamp(1, 1000);
     module.global_volume = module.global_volume.min(128);
     module.mix_volume = module.mix_volume.min(128);
     module.pan_separation = module.pan_separation.min(128);
