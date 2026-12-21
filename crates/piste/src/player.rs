@@ -1070,6 +1070,9 @@ impl Player {
         if let Some((lowest, highest)) = module.period_limits {
             return period.clamp(lowest.clamp(1, 1 << 24) as i32, highest.clamp(lowest.max(1), 1 << 24) as i32);
         }
+        if module.format == Format::S3m && !module.amiga_limits && self.quirks.has(Quirk::St3PeriodLimits) {
+            return period.clamp(1, 32767);
+        }
         if self.own_ways(module) && module.amiga_limits {
             // The Amiga's hardware range, in quarter periods.
             match module.format {
@@ -1713,6 +1716,12 @@ impl Player {
                 period = if module.format == Format::Xm { period + vibrato } else { self.transpose(module, period, -vibrato / 64.0) };
             }
             let period = if linear || self.hertz(module) { period } else { period.max(1.0) };
+            // Scream Tracker limits only the pitch heard, not the channel's.
+            let period = if module.format == Format::S3m && self.quirks.has(Quirk::St3PeriodLimits) {
+                period.max(64.0)
+            } else {
+                period
+            };
             let frequency = self.frequency(module, period, voice.c5_speed) * self.pitch_factor;
             let step = (frequency / self.rate as f64).clamp(0.0, 1024.0);
             voice.cursor.increment = (step * (1u64 << FRAC_BITS) as f64) as u64;

@@ -437,6 +437,11 @@ pub fn load(data: &[u8]) -> Result<Module> {
             mix_volume = 48;
         }
     }
+    // Scream Tracker's period limits are kept for files Scream Tracker
+    // saved; other trackers played S3M files without them.
+    if !st3 {
+        module.quirks.unset(crate::quirks::Quirk::St3PeriodLimits);
+    }
     module.tracker = if tracker.is_empty() { "Unknown".to_string() } else { tracker };
     module.mix_volume = mix_volume.min(128) as u8;
 

@@ -117,10 +117,13 @@ pub enum Quirk {
     /// Scream Tracker: a note without an instrument number starts from the
     /// last sample offset the channel used.
     OffsetWithoutInstrument,
+    /// Scream Tracker: the pitch heard never goes above period 64, though
+    /// the channel's own period may, and slides stop at period 32767.
+    St3PeriodLimits,
 }
 
 impl Quirk {
-    pub const ALL: [Quirk; 32] = [
+    pub const ALL: [Quirk; 33] = [
         Quirk::VblankTiming,
         Quirk::VblankSuspect,
         Quirk::TempoOnSecondTick,
@@ -153,6 +156,7 @@ impl Quirk {
         Quirk::RetriggerWithoutNote,
         Quirk::StackedOffset,
         Quirk::OffsetWithoutInstrument,
+        Quirk::St3PeriodLimits,
     ];
 
     /// A short name for display.
@@ -190,6 +194,7 @@ impl Quirk {
             Quirk::RetriggerWithoutNote => "E9x on the first tick",
             Quirk::StackedOffset => "9xx stacks",
             Quirk::OffsetWithoutInstrument => "offset without instrument",
+            Quirk::St3PeriodLimits => "ST3 period limits",
         }
     }
 }
@@ -217,7 +222,7 @@ impl Quirks {
                 Quirk::DelayBreakSkipsRow,
                 Quirk::LoopAfterDelaySkipsRow,
             ],
-            Format::S3m => &[Quirk::SharedEffectMemory, Quirk::OffsetWithoutInstrument],
+            Format::S3m => &[Quirk::SharedEffectMemory, Quirk::OffsetWithoutInstrument, Quirk::St3PeriodLimits],
             Format::Xm => &[
                 Quirk::LoopAfterDelaySkipsRow,
                 Quirk::LoopRestartsNextPattern,
