@@ -134,6 +134,9 @@ struct Channel {
     tremolo_delta: i32,
     panbrello_delta: i32,
     arpeggio_semitones: i32,
+    /// Scream Tracker: the channel's own period while an arpeggio plays
+    /// over it, put back by a row with no effect.
+    st3_original: Option<i32>,
 
     /// The tick a delayed note waits for; 0 when the row has none.
     delay: u32,
@@ -300,7 +303,7 @@ fn swap_in(song: &Song, voice: &mut Voice, past: u64) {
 
 /// Scream Tracker's arpeggio: the period of the note so many above the
 /// channel's last, from its table at the sample's speed.
-fn st3_arpeggio(state: &Channel) -> Option<i32> {
+pub(super) fn st3_arpeggio(state: &Channel) -> Option<i32> {
     let key = state.note as i32 - 1 + state.arpeggio_semitones;
     if state.note == 0 || !(0..120).contains(&key) {
         return None;
@@ -3125,6 +3128,26 @@ mod tests {
             let voice = &player.voices[0];
             assert!(voice.active && voice.key_off && !voice.in_sustain, "{format:?}");
         }
+    }
+
+    #[test]
+    fn scream_tracker_slides_on_from_an_arpeggio_and_otherwise_returns() {
+        // C-5 with J0C (an octave up on the third tick of each three), then
+        // a row of F04 or an empty one.
+        let periods = |next: Cell| {
+            let cells = vec![Cell { effect: 10, param: 0xCC, ..note(61) }, next, Cell::default()];
+            let mut player = Player::new(Song::new(module(Format::S3m, cells)), 48_000);
+            (0..18).map(|_| { player.next_tick(); player.channels[0].period }).collect::<Vec<_>>()
+        };
+        let slid = periods(effect(6, 0x04));
+        let (base, octave) = (slid[0], slid[1]);
+        assert_eq!(octave * 2, base);
+        // The slide starts from the octave the arpeggio left, and stays.
+        assert_eq!(&slid[6..12], &[octave, octave - 16, octave - 32, octave - 48, octave - 64, octave - 80]);
+        assert_eq!(slid[17], octave - 80);
+        // A row with no effect puts the channel's own period back.
+        let back = periods(Cell::default());
+        assert!(back[6..].iter().all(|&period| period == base));
     }
 
     #[test]

@@ -337,6 +337,22 @@ impl Player {
             parameter = recall(&mut state.mem_special, parameter);
         }
         let fx = decode(format, cell.effect, parameter);
+        // Scream Tracker's arpeggio plays over the channel's period without
+        // changing it. A row with no effect (or a volume slide, a vibrato or
+        // a tone portamento, which work from that period) puts it back; a
+        // slide carries on from what the arpeggio left.
+        if let Some(original) = state.st3_original {
+            match cell.effect {
+                0 | 4 | 7 | 8 | 11 | 12 | 21 => {
+                    state.period = original;
+                    state.st3_original = None;
+                }
+                // (A new note sets the period afresh.)
+                5 | 6 => state.st3_original = None,
+                _ if (1..=120).contains(&cell.note) => state.st3_original = None,
+                _ => {}
+            }
+        }
 
         // Each effect's own memory.
         let classic_no_memory = quirks.has(Quirk::NoSlideMemory);
@@ -559,6 +575,14 @@ impl Player {
             }
             Fx::MegaArpeggio(p) => state.mega_arpeggio(p),
             Fx::Arpeggio(p) if p != 0 && format == Format::Mod => state.mega_position = p,
+            // Scream Tracker's arpeggio plays the note itself on the first
+            // tick, whatever a slide had done.
+            Fx::Arpeggio(_) if format == Format::S3m && module.arpeggio == Arpeggio::Family && self.quirks.has(Quirk::St3PeriodLimits) => {
+                if let Some(period) = super::st3_arpeggio(state) {
+                    state.st3_original.get_or_insert(state.period);
+                    state.period = period;
+                }
+            }
             // Impulse Tracker ignores a global volume above the maximum.
             Fx::GlobalVolume(p) if p <= 128 => self.global_volume = p as i32,
             Fx::ChannelVolume(p) => {
@@ -1070,6 +1094,16 @@ impl Player {
                     2 => (p & 15) as i32,
                     _ => 0,
                 };
+                if format == Format::S3m && self.quirks.has(Quirk::St3PeriodLimits) {
+                    // Scream Tracker sets the period outright from the
+                    // note, base ticks too, and leaves it there for a slide
+                    // to carry on from.
+                    if let Some(period) = super::st3_arpeggio(state) {
+                        state.st3_original.get_or_insert(state.period);
+                        state.period = period;
+                        state.arpeggio_semitones = 0;
+                    }
+                }
             }
             Fx::NoteCut(at) => {
                 // Impulse Tracker treats a cut on tick 0 as one on tick 1,
