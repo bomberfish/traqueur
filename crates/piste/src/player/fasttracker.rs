@@ -1070,3 +1070,78 @@ fn slide_volume(state: &mut super::Channel, parameter: u8, first: bool) {
         state.volume = (state.volume + step).clamp(0, 64);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::module::{Loop, LoopKind, PanLaw, Pattern, Sample};
+    use crate::player::Amiga;
+
+    /// A one-channel XM song: instrument 1 plays a looped sine (sample 1)
+    /// on every key, down a single pattern of `cells`.
+    fn song(cells: Vec<Cell>) -> Module {
+        let mut module = Module::new(Format::Xm);
+        module.channels = 1;
+        module.channel_settings = vec![Default::default()];
+        module.use_instruments = true;
+        module.linear_slides = true;
+        let sine: Vec<i16> =
+            (0..64).map(|i| ((i as f64 / 64.0 * std::f64::consts::TAU).sin() * 20000.0) as i16).collect();
+        module.samples.push(Sample {
+            data: sine,
+            loop_: Loop { kind: LoopKind::Forward, start: 0, end: 64 },
+            c5_speed: 8363,
+            volume: 64,
+            global_volume: 64,
+            panning: Some(128),
+            ..Sample::default()
+        });
+        let mut instrument = Instrument::default();
+        for (index, entry) in instrument.keymap.iter_mut().enumerate() {
+            *entry = (index as u8 + 1, 1);
+        }
+        module.instruments.push(instrument);
+        module.patterns.push(Pattern { rows: cells.len(), cells });
+        module.orders = vec![0];
+        module
+    }
+
+    fn player(module: Module) -> Player {
+        let mut player = Player::new(Song::new(module), 48_000);
+        player.set_amiga(Amiga::Off);
+        player
+    }
+
+    /// The loudest sample on each side over `frames`.
+    fn peaks(player: &mut Player, frames: usize) -> (f32, f32) {
+        let (mut left, mut right) = (vec![0.0; frames], vec![0.0; frames]);
+        player.render(&mut left, &mut right, None);
+        let peak = |side: &[f32]| side.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        (peak(&left), peak(&right))
+    }
+
+    fn cell(note: u8, instrument: u8) -> Cell {
+        Cell { note, instrument, ..Cell::default() }
+    }
+
+    #[test]
+    fn balance_keeps_the_near_side_whole() {
+        // OpenMPT 1.17's levels: in the centre both sides are whole; panned
+        // a quarter of the way left, the left stays whole and the right
+        // drops to half.
+        let level = |pan: u8, law: PanLaw| {
+            let mut cells = vec![Cell { vol_cmd: VolCmd::Panning, vol: pan, ..cell(61, 1) }];
+            cells.resize(8, Cell::default());
+            let mut module = song(cells);
+            module.pan_law = law;
+            let mut player = player(module);
+            peaks(&mut player, 4_000)
+        };
+        let (left, right) = level(32, PanLaw::Balance);
+        let (linear, _) = level(32, PanLaw::Linear);
+        assert!((left - right).abs() < 0.01 * left, "{left} {right}");
+        assert!((left - 2.0 * linear).abs() < 0.02 * left, "{left} {linear}");
+        let (left, right) = level(16, PanLaw::Balance);
+        assert!((right / left - 0.5).abs() < 0.03, "{left} {right}");
+    }
+}

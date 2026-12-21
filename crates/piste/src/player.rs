@@ -1598,11 +1598,11 @@ impl Player {
                 pan = (pan + envelope_pan * room / 32).clamp(0, 255);
             }
             let position = (0.5 + (pan as f32 - 128.0) / 256.0 * separation).clamp(0.0, 1.0);
-            let (pan_left, pan_right) = if module.pan_law == PanLaw::EqualPower {
+            let (pan_left, pan_right) = match module.pan_law {
                 // FastTracker keeps power constant across the field.
-                ((1.0 - position).sqrt(), position.sqrt())
-            } else {
-                (1.0 - position, position)
+                PanLaw::EqualPower => ((1.0 - position).sqrt(), position.sqrt()),
+                PanLaw::Balance => ((2.0 - 2.0 * position).min(1.0), (2.0 * position).min(1.0)),
+                PanLaw::Linear => (1.0 - position, position),
             };
             let amplitude = level * master / 32768.0;
             let (mut left, mut right) = (amplitude * pan_left, amplitude * pan_right);
