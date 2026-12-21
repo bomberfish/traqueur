@@ -255,8 +255,15 @@ impl Channel {
                 self.step_to(value, ago, table);
                 boundary += one;
             }
-            self.increment = if boundary - one > start { cursor.increment } else { self.increment };
+            let last = boundary - one;
             cursor.position = end;
+            if last > start && cursor.increment != self.increment && self.increment > 0 {
+                // Paula's period counter starts over at the fetch: the
+                // time since it runs at the new period.
+                let since = (end - last) as u128 * cursor.increment as u128 / self.increment as u128;
+                cursor.position = last + since as u64;
+                self.increment = cursor.increment;
+            }
             if looping && cursor.position >= limit {
                 cursor.position = loop_start + (cursor.position - loop_start) % (limit - loop_start).max(one);
             }
@@ -380,6 +387,29 @@ mod tests {
             ..Sample::default()
         };
         Prepared::take(&mut sample).main
+    }
+
+    #[test]
+    fn a_new_period_counts_from_the_fetch() {
+        // At period 65536 Paula fetches every 18.5 ms. Switched to it at
+        // 20 ms and back to 113 at 60 ms, the 113 is taken up at the third
+        // fetch, at about 75.4 ms; no part of the last fast step counts
+        // towards the slow one.
+        let wave = square();
+        let mut channel = Channel::default();
+        let increment = |period: f64| ((3_546_895.0 / period / 48_000.0) * (1u64 << FRAC_BITS) as f64) as u64;
+        let mut cursor = Cursor { position: 0, increment: increment(113.0) };
+        let mut out = vec![0.0; 960];
+        let mut resumed = None;
+        for tick in 0..4 {
+            cursor.increment = increment(if tick % 3 == 0 { 113.0 } else { 65536.0 });
+            channel.render(&wave, &mut cursor, 1.0, &mut out);
+            if tick == 3 {
+                resumed = out.windows(2).position(|pair| (pair[1] - pair[0]).abs() > 100.0);
+            }
+        }
+        let at = 60.0 + resumed.unwrap() as f64 / 48.0;
+        assert!((75.0..76.0).contains(&at), "{at}");
     }
 
     #[test]
