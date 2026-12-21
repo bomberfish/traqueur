@@ -148,10 +148,14 @@ pub enum Quirk {
     /// out in whole periods and volumes; the tremolo's ramp turns by the
     /// vibrato's position, and the random waveform is a square.
     ProTrackerOscillators,
+    /// ProTracker: finetune belongs to the channel. `E5x` sets it on any
+    /// row, an instrument number puts back its sample's, and a note with
+    /// no instrument number plays at whatever it is.
+    ChannelFinetune,
 }
 
 impl Quirk {
-    pub const ALL: [Quirk; 41] = [
+    pub const ALL: [Quirk; 42] = [
         Quirk::VblankTiming,
         Quirk::VblankSuspect,
         Quirk::TempoOnSecondTick,
@@ -193,6 +197,7 @@ impl Quirk {
         Quirk::KeyOffFades,
         Quirk::GlideTargetSticks,
         Quirk::ProTrackerOscillators,
+        Quirk::ChannelFinetune,
     ];
 
     /// A short name for display.
@@ -239,6 +244,7 @@ impl Quirk {
             Quirk::KeyOffFades => "key-off fades",
             Quirk::GlideTargetSticks => "glide target sticks",
             Quirk::ProTrackerOscillators => "ProTracker vibrato",
+            Quirk::ChannelFinetune => "finetune per channel",
         }
     }
 }
@@ -268,6 +274,7 @@ impl Quirks {
                 Quirk::LoopAfterDelaySkipsRow,
                 Quirk::GlideTargetSticks,
                 Quirk::ProTrackerOscillators,
+                Quirk::ChannelFinetune,
             ],
             Format::S3m => &[Quirk::SharedEffectMemory, Quirk::OffsetWithoutInstrument, Quirk::St3PeriodLimits, Quirk::NoCombinedSlidesOnFirstTick],
             Format::Xm => &[

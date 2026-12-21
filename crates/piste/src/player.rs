@@ -1338,6 +1338,11 @@ impl Player {
                 ((8363.0 * 2f64.powf(finetune as f64 / 96.0)).round() as u32, finetune)
             }
             (Format::Xm, Fx::SetFinetune(value)) => (sample.c5_speed, (value as i8 - 8) * 16),
+            // ProTracker: a note with no instrument number plays at the
+            // channel's finetune.
+            (Format::Mod, _) if self.quirks.has(Quirk::ChannelFinetune) && state.cell.instrument == 0 => {
+                ((8363.0 * 2f64.powf(state.finetune as f64 / 96.0)).round() as u32, state.finetune)
+            }
             _ => (sample.c5_speed, sample.finetune),
         };
         let Some(period) = self.note_period(module, note, sample, c5_speed, finetune) else { return };
@@ -1618,6 +1623,9 @@ impl Player {
                 let sample = &module.samples[sample_index];
                 let state = &mut self.channels[channel];
                 state.volume = sample.volume as i32;
+                if self.quirks.has(Quirk::ChannelFinetune) && module.format == Format::Mod {
+                    state.finetune = sample.finetune;
+                }
                 if let Some(pan) = sample.panning {
                     state.pan = pan as i32;
                     state.surround = false;
@@ -2940,6 +2948,24 @@ mod tests {
         let slid = player.channels[0].period;
         run(&mut player, 6);
         assert_eq!(player.channels[0].period, slid);
+    }
+
+    #[test]
+    fn protracker_finetune_belongs_to_the_channel() {
+        // E52 on a row of its own, then a bare note: played at finetune 2.
+        // An instrument number alone then puts the sample's back.
+        let cells = vec![
+            note(61),
+            effect(0xE, 0x52),
+            Cell { note: 61, ..Cell::default() },
+            Cell { instrument: 1, ..Cell::default() },
+            Cell { note: 61, ..Cell::default() },
+        ];
+        let mut player = Player::new(Song::new(module(Format::Mod, cells)), 48_000);
+        run(&mut player, 13);
+        assert_eq!(player.channels[0].period, protracker_period(60, 2, true));
+        run(&mut player, 12);
+        assert_eq!(player.channels[0].period, protracker_period(60, 0, true));
     }
 
     #[test]

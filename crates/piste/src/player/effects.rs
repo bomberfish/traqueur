@@ -523,6 +523,9 @@ impl Player {
             }
             Fx::Surround(on) => state.surround = on,
             Fx::LedFilter(on) => self.led_filter = on,
+            Fx::SetFinetune(value) if format == Format::Mod && self.quirks.has(Quirk::ChannelFinetune) => {
+                state.finetune = if value > 7 { value as i8 - 16 } else { value as i8 };
+            }
             Fx::MegaArpeggio(p) => state.mega_arpeggio(p),
             Fx::Arpeggio(p) if p != 0 && format == Format::Mod => state.mega_position = p,
             // Impulse Tracker ignores a global volume above the maximum.
