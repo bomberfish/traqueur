@@ -111,15 +111,15 @@ pub fn load(data: &[u8]) -> Result<Module> {
     let speed = r.u16le()?;
     let tempo = r.u16le()?;
 
-    if version < 0x0104 {
-        return Err(LoadError::Unsupported("XM version older than 1.04"));
+    if version < 0x0102 {
+        return Err(LoadError::Unsupported("XM version older than 1.02"));
     }
     if channels == 0 || channels > MAX_CHANNELS {
         return Err(LoadError::Invalid("XM channel count out of range"));
     }
 
     module.format_name = format!("FastTracker 2 v{}.{:02x}", version >> 8, version & 0xFF);
-    if version != 0x0104 {
+    if version > 0x0104 {
         module.warnings.push(format!("Unknown XM version {version:#06x}, read as 1.04."));
     }
     module.use_instruments = true;
@@ -144,7 +144,17 @@ pub fn load(data: &[u8]) -> Result<Module> {
     }
     seek_lenient(&mut r, HEADER_SIZE_OFFSET.saturating_add(header_size));
 
-    read_patterns(&mut r, pattern_count, channels, &mut module);
+    // Before version 1.04 the file is laid out the other way round:
+    // instruments first, then the patterns, then all the sample data.
+    let old_layout = version < 0x0104;
+    let mut deferred = Vec::new();
+    if old_layout {
+        read_instruments(&mut r, instrument_count, &mut module, Some(&mut deferred))?;
+    }
+    read_patterns(&mut r, pattern_count, channels, version, &mut module);
+    if old_layout {
+        read_deferred_samples(&mut r, deferred, &mut module);
+    }
 
     module.orders = table
         .iter()
@@ -159,7 +169,9 @@ pub fn load(data: &[u8]) -> Result<Module> {
     }
     module.restart = if restart < module.orders.len() { restart } else { 0 };
 
-    read_instruments(&mut r, instrument_count, &mut module)?;
+    if !old_layout {
+        read_instruments(&mut r, instrument_count, &mut module, None)?;
+    }
     read_message(&mut r, &mut module);
 
     Ok(module)
@@ -179,7 +191,7 @@ fn seek_lenient(r: &mut Reader, pos: usize) {
     let _ = r.seek(pos.min(r.len()));
 }
 
-fn read_patterns(r: &mut Reader, count: usize, channels: usize, module: &mut Module) {
+fn read_patterns(r: &mut Reader, count: usize, channels: usize, version: u16, module: &mut Module) {
     let mut long_rows = false;
     for index in 0..count {
         let start = r.pos();
@@ -195,7 +207,8 @@ fn read_patterns(r: &mut Reader, count: usize, channels: usize, module: &mut Mod
             }
         };
         let _packing = r.u8().unwrap_or(0);
-        let rows = r.u16le().unwrap_or(0) as usize;
+        // Version 1.02 kept the row count, less one, in a single byte.
+        let rows = if version == 0x0102 { r.u8().unwrap_or(0) as usize + 1 } else { r.u16le().unwrap_or(0) as usize };
         let packed_size = r.u16le().unwrap_or(0) as usize;
         seek_lenient(r, start.saturating_add(header_len));
         let packed = r.bytes_lenient(packed_size);
@@ -312,7 +325,38 @@ impl SampleHeader {
     }
 }
 
-fn read_instruments(r: &mut Reader, count: usize, module: &mut Module) -> Result<()> {
+/// A sample whose data comes later in the file, after the patterns.
+struct Deferred {
+    header: SampleHeader,
+    /// Index into the module's samples.
+    slot: usize,
+    vibrato: AutoVibrato,
+}
+
+/// Reads the sample data an old-layout file keeps after its patterns.
+fn read_deferred_samples(r: &mut Reader, deferred: Vec<Deferred>, module: &mut Module) {
+    let mut pad_budget = PAD_BUDGET;
+    let mut truncated = false;
+    for Deferred { header, slot, vibrato } in deferred {
+        let data_len = header.data_len();
+        let stored = r.bytes_lenient(data_len);
+        truncated |= stored.len() < data_len;
+        if slot < module.samples.len() {
+            let sample = convert_sample(&header, stored, vibrato, slot + 1, &mut pad_budget, &mut module.warnings);
+            module.samples[slot] = sample;
+        }
+    }
+    if truncated {
+        module.warnings.push("The file is cut short; some samples are missing or incomplete.".to_string());
+    }
+}
+
+fn read_instruments(
+    r: &mut Reader,
+    count: usize,
+    module: &mut Module,
+    mut deferred: Option<&mut Vec<Deferred>>,
+) -> Result<()> {
     if count > MAX_INSTRUMENTS {
         module.warnings.push(format!("{count} instruments; only the first {MAX_INSTRUMENTS} are kept."));
     }
@@ -394,19 +438,31 @@ fn read_instruments(r: &mut Reader, count: usize, module: &mut Module) -> Result
                 dropped_samples = true;
             }
         }
-        for (index, data_len) in data_lens.into_iter().enumerate() {
-            let stored = r.bytes_lenient(data_len);
-            truncated |= stored.len() < data_len;
-            if let Some(header) = kept.get(index) {
-                let number = module.samples.len() + 1;
-                let sample = convert_sample(header, stored, vibrato, number, &mut pad_budget, &mut module.warnings);
-                module.samples.push(sample);
+        let kept_count = kept.len();
+        if let Some(deferred) = deferred.as_deref_mut() {
+            // The data comes after the patterns: hold a place for it.
+            // (Samples dropped for want of room are few enough to ignore:
+            // their data would shift what follows, as it does in FT2.)
+            for header in kept {
+                deferred.push(Deferred { header, slot: module.samples.len(), vibrato });
+                module.samples.push(Sample::default());
+            }
+        } else {
+            for (index, data_len) in data_lens.into_iter().enumerate() {
+                let stored = r.bytes_lenient(data_len);
+                truncated |= stored.len() < data_len;
+                if let Some(header) = kept.get(index) {
+                    let number = module.samples.len() + 1;
+                    let sample =
+                        convert_sample(header, stored, vibrato, number, &mut pad_budget, &mut module.warnings);
+                    module.samples.push(sample);
+                }
             }
         }
 
         // File note `key + 1` is unified note `key + 1 + NOTE_OFFSET`.
         for (key, &sample) in sample_map.iter().enumerate() {
-            if (sample as usize) < kept.len() {
+            if (sample as usize) < kept_count {
                 let global = (first_sample + sample as usize + 1) as u8;
                 if let Some(entry) = instrument.keymap.get_mut(key + NOTE_OFFSET as usize) {
                     entry.1 = global;
@@ -1020,9 +1076,9 @@ mod tests {
         assert_eq!(load(&[0xFF; 4096]).unwrap_err(), LoadError::NotThisFormat);
         assert_eq!(load(b"Extended Module: short").unwrap_err(), LoadError::Truncated);
 
-        let old = song(0x0103, 2, &[0], 0, &[], &[]);
+        let old = song(0x0101, 2, &[0], 0, &[], &[]);
         assert_eq!(old.len(), 336);
-        assert_eq!(load(&old).unwrap_err(), LoadError::Unsupported("XM version older than 1.04"));
+        assert_eq!(load(&old).unwrap_err(), LoadError::Unsupported("XM version older than 1.02"));
         for channels in [0, 128, 0xFFFF] {
             assert!(matches!(load(&song(0x0104, channels, &[0], 0, &[], &[])), Err(LoadError::Invalid(_))));
         }
