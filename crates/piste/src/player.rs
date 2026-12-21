@@ -2302,7 +2302,6 @@ impl Player {
             if !voice.dying {
                 voice.final_volume = (level * 128.0).clamp(0.0, 128.0) as u8;
             }
-            if std::env::var_os("PTRACE").is_some() && (voice.foreground || std::env::var_os("PALL").is_some()) { eprintln!("V {}{} {} t{} {}", voice.channel, if voice.foreground {""} else {"b"}, (level * 256.0) as i32, self.tick, voice.period); }
             let silenced = voice.dying
                 || muted.get(voice.channel).copied().unwrap_or(false)
                 || module.channel_settings.get(voice.channel).is_some_and(|setting| setting.muted);
