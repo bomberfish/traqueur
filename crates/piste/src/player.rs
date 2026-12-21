@@ -1301,16 +1301,26 @@ impl Player {
         if voice.active && !voice.dying {
             voice.swap = (voice.sample != sample).then_some(sample);
         } else if !has_note && song.waves.get(sample).is_some_and(|wave| wave.main.loops()) {
-            let state = &self.channels[channel];
-            let (period, target, note, pattern_note) = (state.period, state.target_period, state.note, state.pattern_note);
-            if note == 0 || period == 0 {
-                return;
-            }
-            self.start_note(song, channel, sample, note, pattern_note);
-            let state = &mut self.channels[channel];
-            state.period = period;
-            state.target_period = target;
+            self.channels[channel].sample = sample;
+            self.restart_stopped(song, channel);
         }
+    }
+
+    /// Starts the channel's sample again from the top at the pitch the
+    /// channel was left at, as when it last played.
+    fn restart_stopped(&mut self, song: &Song, channel: usize) {
+        let state = &self.channels[channel];
+        let (sample, period, target, note, pattern_note) =
+            (state.sample, state.period, state.target_period, state.note, state.pattern_note);
+        if note == 0 || period == 0 || sample >= song.module.samples.len() {
+            return;
+        }
+        let volume = state.volume;
+        self.start_note(song, channel, sample, note, pattern_note);
+        let state = &mut self.channels[channel];
+        state.period = period;
+        state.target_period = target;
+        state.volume = volume;
     }
 
     /// Frames until the first pending ProTracker sample swap falls due,

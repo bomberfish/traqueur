@@ -107,10 +107,13 @@ pub enum Quirk {
     /// sample only when the playing one reaches the end of its loop, and
     /// brings a stopped channel's looped sample back to life.
     SampleSwap,
+    /// ProTracker: `E9x` also retriggers on a row's first tick when the
+    /// row has no note, and brings back a sample that has stopped.
+    RetriggerWithoutNote,
 }
 
 impl Quirk {
-    pub const ALL: [Quirk; 29] = [
+    pub const ALL: [Quirk; 30] = [
         Quirk::VblankTiming,
         Quirk::VblankSuspect,
         Quirk::TempoOnSecondTick,
@@ -140,6 +143,7 @@ impl Quirk {
         Quirk::GlideArrivesFromBelow,
         Quirk::RetriggerFirstTick,
         Quirk::SampleSwap,
+        Quirk::RetriggerWithoutNote,
     ];
 
     /// A short name for display.
@@ -174,6 +178,7 @@ impl Quirk {
             Quirk::GlideArrivesFromBelow => "glide sticks above",
             Quirk::RetriggerFirstTick => "Rxy first-tick rules",
             Quirk::SampleSwap => "sample swap at loop end",
+            Quirk::RetriggerWithoutNote => "E9x on the first tick",
         }
     }
 }
@@ -195,6 +200,7 @@ impl Quirks {
             Format::Mod => &[
                 Quirk::TempoOnSecondTick,
                 Quirk::SampleSwap,
+                Quirk::RetriggerWithoutNote,
                 Quirk::NoSlideMemory,
                 Quirk::DelayBreakSkipsRow,
                 Quirk::LoopAfterDelaySkipsRow,

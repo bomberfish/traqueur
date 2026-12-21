@@ -592,6 +592,13 @@ impl Player {
         // Effects that need more than the channel's own state.
         match fx {
             Fx::KeyOff(0) => self.key_off(song, channel),
+            Fx::Retrigger(every)
+                if every != 0
+                    && self.quirks.has(Quirk::RetriggerWithoutNote)
+                    && !(1..=120).contains(&self.channels[channel].cell.note) =>
+            {
+                self.retrigger(song, channel)
+            }
             Fx::EnvelopePosition(p) => {
                 let voice = &mut self.voices[channel];
                 voice.volume_envelope.tick = p as u16;
@@ -932,6 +939,19 @@ impl Player {
 
     /// Starts the channel's sample again from the top.
     fn retrigger(&mut self, song: &Song, channel: usize) {
+        // ProTracker: a retrigger beside a lone instrument number makes the
+        // pending sample swap at once.
+        if self.quirks.has(Quirk::SampleSwap) && self.channels[channel].cell.instrument != 0 {
+            if let Some(next) = self.voices[channel].swap.take() {
+                self.voices[channel].sample = next;
+                self.channels[channel].sample = next;
+            }
+        }
+        if !self.voices[channel].active && self.quirks.has(Quirk::RetriggerWithoutNote) {
+            // ProTracker plays a stopped sample again from the top.
+            self.restart_stopped(song, channel);
+            return;
+        }
         let voice = &mut self.voices[channel];
         if !voice.active {
             return;
