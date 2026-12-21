@@ -1281,7 +1281,8 @@ impl Player {
             return period.clamp(lowest.clamp(1, 1 << 24) as i32, highest.clamp(lowest.max(1), 1 << 24) as i32);
         }
         if module.format == Format::S3m && !module.amiga_limits && self.quirks.has(Quirk::St3PeriodLimits) {
-            return period.clamp(1, 32767);
+            // (A note slid up to 0 stops: see `st3_stopped`.)
+            return period.clamp(0, 32767);
         }
         if self.own_ways(module) && module.amiga_limits {
             // The Amiga's hardware range, in quarter periods.
@@ -2106,7 +2107,13 @@ impl Player {
             let period = if linear || self.hertz(module) { period } else { period.max(1.0) };
             // Scream Tracker limits only the pitch heard, not the channel's.
             let period = if module.format == Format::S3m && self.quirks.has(Quirk::St3PeriodLimits) {
-                period.max(64.0)
+                // As a sixteen-bit speed: 0 stops the note, and below 0 is
+                // read as far beyond the top.
+                match voice.period {
+                    0 => 0.0,
+                    ..0 => 32767.0,
+                    _ => period.clamp(64.0, 32767.0),
+                }
             } else {
                 period
             };
@@ -2141,7 +2148,9 @@ impl Player {
             let silenced = voice.dying
                 || muted.get(voice.channel).copied().unwrap_or(false)
                 || module.channel_settings.get(voice.channel).is_some_and(|setting| setting.muted);
-            let level = if silenced { 0.0 } else { level };
+            // (A Scream Tracker note slid up to a period of 0 stops.)
+            let stopped = module.format == Format::S3m && self.quirks.has(Quirk::St3PeriodLimits) && voice.period == 0;
+            let level = if silenced || stopped { 0.0 } else { level };
 
             // Panning, with the envelope pulling towards either side.
             let mut pan = (voice.pan + voice.pan_offset).clamp(0, 255);
@@ -3211,6 +3220,23 @@ mod tests {
         assert_eq!((wave.end, wave.loop_start, wave.loop_end), (96, 64, 96));
         assert_eq!(song.sample_frames(0), 64);
         assert_eq!(song.module.samples[0].loop_.end, 32);
+    }
+
+    #[test]
+    fn scream_tracker_notes_slid_up_to_nothing_stop() {
+        // A high note slid up past a period of 0, then slid back down.
+        let up = Cell { effect: 6, param: 0x7F, ..Cell::default() };
+        let down = Cell { effect: 5, param: 0x10, ..Cell::default() };
+        let mut module = module(Format::S3m, vec![note(100), up, up, up, down]);
+        module.samples[0].c5_speed = 65535;
+        let mut player = Player::new(Song::new(module), 48_000);
+        let speed = player.speed as usize;
+        render(&mut player, 960 * speed * 4);
+        assert_eq!(player.channels[0].period, 0);
+        // The slide down finds nothing to move.
+        let (audio, _) = render(&mut player, 960 * speed);
+        assert_eq!(player.channels[0].period, 0);
+        assert!(audio.iter().all(|value| value.abs() < 1e-6));
     }
 
     #[test]

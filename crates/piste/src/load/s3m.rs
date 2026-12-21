@@ -462,7 +462,8 @@ pub fn load(data: &[u8]) -> Result<Module> {
     }
     // Scream Tracker's period limits are kept for files Scream Tracker
     // saved; other trackers played S3M files without them.
-    if !st3 {
+    // (OpenMPT plays S3M files with them too.)
+    if !st3 && !tracker.starts_with("OpenMPT") {
         module.quirks.unset(crate::quirks::Quirk::St3PeriodLimits);
     }
     module.tracker = if tracker.is_empty() { "Unknown".to_string() } else { tracker };

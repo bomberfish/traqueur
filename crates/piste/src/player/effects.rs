@@ -489,6 +489,7 @@ impl Player {
         let rule = self.slides(module);
         let row = self.row;
         let fx = self.channels[channel].fx;
+        let stopped = self.st3_stopped(module, channel);
         let state = &mut self.channels[channel];
 
         match fx {
@@ -570,6 +571,7 @@ impl Player {
             Fx::FinePortaDown(p) => state.period = bend(state.period, -(p as i32 * 4), rule),
             Fx::ExtraFinePortaUp(p) => state.period = bend(state.period, p as i32, rule),
             Fx::ExtraFinePortaDown(p) => state.period = bend(state.period, -(p as i32), rule),
+            Fx::PortaUp(_) | Fx::PortaDown(_) if stopped => {}
             Fx::PortaUp(p) if scream => match p >> 4 {
                 0xF => state.period = bend(state.period, (p & 15) as i32 * 4, rule),
                 0xE => state.period = bend(state.period, (p & 15) as i32, rule),
@@ -820,6 +822,15 @@ impl Player {
         self.channels[channel].period = period;
     }
 
+    /// Whether a Scream Tracker note has been slid up to a period of 0,
+    /// where it stops sounding and slides no longer move it.
+    pub(super) fn st3_stopped(&self, module: &crate::module::Module, channel: usize) -> bool {
+        module.format == Format::S3m
+            && !module.amiga_limits
+            && self.quirks.has(Quirk::St3PeriodLimits)
+            && self.channels[channel].period == 0
+    }
+
     /// The first tick of a row in a song whose portamentos run on it as
     /// on any other: what the later ticks do, once more.
     fn first_tick_portamento(&mut self, module: &crate::module::Module, channel: usize) {
@@ -1011,8 +1022,11 @@ impl Player {
             self.vibrato(song, channel, false);
         }
 
+        // Scream Tracker's note slid down to nothing stays there.
+        let stopped = self.st3_stopped(module, channel);
         let state = &mut self.channels[channel];
         match fx {
+            Fx::PortaUp(_) | Fx::PortaDown(_) if stopped => {}
             Fx::PortaUp(p) => {
                 if !scream || p < 0xE0 {
                     state.period = bend(state.period, p as i32 * 4, rule);
