@@ -20,6 +20,26 @@ pub fn install(cx: &mut App) {
         KeyBinding::new("cmd-m", Minimize, None),
         KeyBinding::new("ctrl-cmd-f", ToggleFullscreen, None),
     ]);
+    set(cx, false);
+}
+
+/// Sets the menus, with "Export Video..." when there is an `ffmpeg` to
+/// export with.
+pub fn set(cx: &mut App, video: bool) {
+    let mut file = vec![
+        MenuItem::action("Add Modules...", OpenFiles),
+        MenuItem::action("Add Folder...", OpenFolder),
+        MenuItem::separator(),
+        MenuItem::action("Export to WAV...", ExportWav),
+    ];
+    if video {
+        file.push(MenuItem::action("Export Video...", ExportVideo));
+    }
+    file.extend([
+        MenuItem::action("Reveal Module", RevealFile),
+        MenuItem::separator(),
+        MenuItem::action("Clear Playlist", ClearPlaylist),
+    ]);
 
     cx.set_menus([
         Menu::new("traqueur").items([
@@ -34,15 +54,7 @@ pub fn install(cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action("Quit traqueur", Quit),
         ]),
-        Menu::new("File").items([
-            MenuItem::action("Add Modules...", OpenFiles),
-            MenuItem::action("Add Folder...", OpenFolder),
-            MenuItem::separator(),
-            MenuItem::action("Export to WAV...", ExportWav),
-            MenuItem::action("Reveal Module", RevealFile),
-            MenuItem::separator(),
-            MenuItem::action("Clear Playlist", ClearPlaylist),
-        ]),
+        Menu::new("File").items(file),
         Menu::new("Playback").items([
             MenuItem::action("Play / Pause", PlayPause),
             MenuItem::action("Stop", Stop),

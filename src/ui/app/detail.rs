@@ -207,7 +207,14 @@ impl Traqueur {
                             Some("render the whole song to a 16-bit 48 kHz file with the current settings"),
                         ))
                         .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.export_wav(cx))),
-                ),
+                )
+                .children({
+                    #[cfg(not(target_family = "wasm"))]
+                    let chip = self.video_chip(t, cx);
+                    #[cfg(target_family = "wasm")]
+                    let chip: Option<Div> = None;
+                    chip
+                }),
         );
 
         if !track.warnings.is_empty() {
