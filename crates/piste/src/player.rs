@@ -202,6 +202,8 @@ pub struct Player {
     tempo: u32,
     /// What the tempo has beyond its whole number, in ten-thousandths.
     tempo_fraction: u32,
+    /// The part of a frame ProTracker's timer has run past the last tick.
+    tick_carry: f64,
     global_volume: i32,
     /// A tempo waiting for the next tick (ProTracker).
     pending_tempo: Option<u32>,
@@ -316,6 +318,7 @@ impl Player {
             speed: 6,
             tempo: 125,
             tempo_fraction: 0,
+            tick_carry: 0.0,
             global_volume: 128,
             pending_tempo: None,
             pattern_delay: 0,
@@ -776,8 +779,18 @@ impl Player {
         self.update_voices(&song);
 
         // Tempo is beats per minute at 24 ticks per beat. A tick is a whole
-        // number of frames, as it is in the trackers themselves.
-        let frames = self.tick_frames() as f64;
+        // number of frames, as it is in the trackers themselves; an Amiga's
+        // timer runs on its own clock, the part frames left over carried
+        // into the next tick.
+        let frames = match self.amiga_tick() {
+            Some(exact) => {
+                let total = exact + self.tick_carry;
+                let whole = total.floor().max(1.0);
+                self.tick_carry = total - whole;
+                whole
+            }
+            None => self.tick_frames() as f64,
+        };
         self.seconds += frames / self.rate as f64 * self.tempo_factor;
 
         self.tick += 1;
@@ -791,8 +804,30 @@ impl Player {
         frames as u32
     }
 
+    /// ProTracker's tick in frames, fractions and all: its CIA timer counts
+    /// 709379 Hz down from 1773447 / tempo (truncated) and fires on the
+    /// count after zero; with VBlank timing it is the PAL screen's 49.92 Hz.
+    fn amiga_tick(&self) -> Option<f64> {
+        let module = &self.song.module;
+        // (ProTracker's own files: the ones its tempo habits apply to.)
+        let protracker = module.format == Format::Mod && module.pitch == Pitch::Family;
+        if !protracker || self.tempo_fraction != 0 || !(self.quirks.has(Quirk::TempoOnSecondTick) || self.quirks.has(Quirk::VblankTiming)) {
+            return None;
+        }
+        const CIA_CLOCK: f64 = 28_375_160.0 / 40.0;
+        let hertz = if self.quirks.has(Quirk::VblankTiming) {
+            28_375_160.0 / 8.0 / (313.0 * 227.0)
+        } else {
+            CIA_CLOCK / ((1_773_447 / self.tempo.max(1)) + 1) as f64
+        };
+        Some(self.rate as f64 / (hertz * self.tempo_factor))
+    }
+
     /// How many frames the coming tick lasts.
     fn tick_frames(&self) -> u32 {
+        if let Some(exact) = self.amiga_tick() {
+            return exact.floor().max(1.0) as u32;
+        }
         let tempo = (self.tempo as f64 + self.tempo_fraction as f64 / TEMPO_UNIT as f64).max(1.0 / TEMPO_UNIT as f64);
         let tempo = tempo * self.tempo_factor;
         (self.rate as f64 * 2.5 / tempo).floor().max(1.0) as u32
