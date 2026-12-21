@@ -65,7 +65,7 @@ actions!(
         PitchDown,
         ResetTempoPitch,
         UnmuteAll,
-        ExportWav,
+        ExportAudio,
         RevealFile,
         OpenConfig,
         Dismiss,
@@ -126,7 +126,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("-", PitchDown, root),
         KeyBinding::new("backspace", ResetTempoPitch, root),
         KeyBinding::new("u", UnmuteAll, root),
-        KeyBinding::new(mod_key!("-e"), ExportWav, root),
+        KeyBinding::new(mod_key!("-e"), ExportAudio, root),
         KeyBinding::new(mod_key!("-shift-r"), RevealFile, root),
         KeyBinding::new("escape", Dismiss, root),
         KeyBinding::new(mod_key!("-q"), Quit, None),
@@ -327,7 +327,8 @@ pub struct Traqueur {
     seek_preview: Option<f64>,
     bar_drag: bool,
     device: SharedString,
-    exporting: Option<Arc<std::sync::atomic::AtomicU32>>,
+    /// The export running, if one is: what it makes and how far it is.
+    exporting: Option<(&'static str, Arc<crate::export::Progress>)>,
     frames: FrameMeter,
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     debug_at: Option<Instant>,
@@ -1456,47 +1457,76 @@ impl Traqueur {
         }
     }
 
-    fn on_export_wav(&mut self, _: &ExportWav, _: &mut Window, cx: &mut Context<Self>) {
-        self.export_wav(cx);
+    fn on_export_audio(&mut self, _: &ExportAudio, _: &mut Window, cx: &mut Context<Self>) {
+        self.export_audio(cx);
     }
 
-    fn export_wav(&mut self, cx: &mut Context<Self>) {
-        let Some(track) = self.track.clone() else { return };
-        if self.exporting.is_some() {
+    /// Asks where to export the current song, then renders it there in the
+    /// background. The name's extension picks the format (the dialog
+    /// suggests the one in the settings); while an export runs, this stops
+    /// it instead.
+    pub(crate) fn export_audio(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, progress)) = &self.exporting {
+            progress.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             return;
         }
+        #[cfg(target_family = "wasm")]
+        {
+            self.error("export is not available in the browser");
+            cx.notify();
+        }
+        #[cfg(not(target_family = "wasm"))]
+        self.start_export(cx);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn start_export(&mut self, cx: &mut Context<Self>) {
+        let Some(track) = self.track.clone() else { return };
         let stem = track
             .path
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_else(|| "export".into());
         let directory = track.path.parent().map(PathBuf::from).unwrap_or_default();
-        let receiver = cx.prompt_for_new_path(&directory, Some(&format!("{stem}.wav")));
+        let export = self.cfg.config.export.clone();
+        let suggested = format!("{stem}.{}", export.format.extension());
+        let receiver = cx.prompt_for_new_path(&directory, Some(&suggested));
         let settings = self.cfg.config.render_settings(self.tempo, 2f64.powf(self.pitch_semitones as f64 / 12.0));
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(path))) = receiver.await else { return };
-            let progress = Arc::new(std::sync::atomic::AtomicU32::new(0));
-            this.update(cx, |this, cx| {
-                this.exporting = Some(progress.clone());
+            let (path, encoding) = export.encoding_for(&path);
+            let progress = Arc::new(crate::export::Progress::default());
+            let Ok(started) = this.update(cx, |this, cx| {
+                // Another export may have begun while the dialog was open.
+                if this.exporting.is_some() {
+                    return false;
+                }
+                this.exporting = Some((encoding.kind().label(), progress.clone()));
                 this.wake_until = Instant::now() + Duration::from_secs(3600);
                 cx.notify();
-            })
-            .ok();
+                true
+            }) else {
+                return;
+            };
+            if !started {
+                return;
+            }
             let target = path.clone();
             let song = track.song.clone();
+            let watched = progress.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { crate::export::wav(&song, &target, settings, &progress) })
+                .spawn(async move { crate::export::render(&song, &target, settings, encoding, &watched) })
                 .await;
             this.update(cx, |this, cx| {
                 this.exporting = None;
                 this.wake_until = Instant::now();
+                let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
                 match result {
-                    Ok(seconds) => this.info(format!(
-                        "exported {} ({})",
-                        path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(),
-                        format_time(seconds)
-                    )),
+                    Ok(seconds) => this.info(format!("exported {name} ({})", format_time(seconds))),
+                    Err(_) if progress.cancel.load(std::sync::atomic::Ordering::Relaxed) => {
+                        this.info("export cancelled")
+                    }
                     Err(error) => this.error(format!("export failed: {error}")),
                 }
                 this.wake(cx);
@@ -1778,7 +1808,7 @@ impl Render for Traqueur {
             .on_action(cx.listener(Self::on_pitch_down))
             .on_action(cx.listener(Self::on_reset_tempo_pitch))
             .on_action(cx.listener(Self::on_unmute_all))
-            .on_action(cx.listener(Self::on_export_wav))
+            .on_action(cx.listener(Self::on_export_audio))
             .on_action(cx.listener(Self::on_reveal_file))
             .on_action(cx.listener(Self::on_open_config))
             .on_action(cx.listener(Self::on_minimize))

@@ -38,7 +38,7 @@ pub fn install(cx: &mut App) {
             MenuItem::action("Add Modules...", OpenFiles),
             MenuItem::action("Add Folder...", OpenFolder),
             MenuItem::separator(),
-            MenuItem::action("Export to WAV...", ExportWav),
+            MenuItem::action("Export Audio...", ExportAudio),
             MenuItem::action("Reveal Module", RevealFile),
             MenuItem::separator(),
             MenuItem::action("Clear Playlist", ClearPlaylist),

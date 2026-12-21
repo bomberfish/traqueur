@@ -47,6 +47,9 @@ objc2 = "0.6"
 # The system's media keys and now-playing display (MPRIS over pure-Rust
 # D-Bus on Linux, the transport controls on Windows, MediaPlayer on macOS).
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+# Exporting songs to audio files: the encoders are native code, so not in
+# the browser build.
+piste = { path = "crates/piste", features = ["export"] }
 souvlaki = { version = "0.9.3", default-features = false, features = ["use_zbus"] }
 
 # The browser build (see web/).

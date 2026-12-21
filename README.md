@@ -28,10 +28,12 @@ The same app, drawn with WebGPU. Files come from the page: drop them on
 it, or use "open modules". A page has one thread and no file system, so
 the audio is rendered from the sound callback and the frame loop rather
 than a thread of its own, settings are kept in the page's storage, and
-opening folders, revealing files and WAV export are not there yet.
+opening folders, revealing files and audio export are not there.
 
-There is nothing to install besides a Rust toolchain: no C libraries, no
-build script. On Linux the usual GPUI packages are needed (Vulkan, a font
+There is nothing to install besides a Rust toolchain, a C compiler and
+CMake: no system libraries. The audio encoders used for export (LAME,
+FDK AAC, libvorbis, libopus) are built from sources bundled in their
+crates. On Linux the usual GPUI packages are needed (Vulkan, a font
 stack, ALSA headers for audio).
 
 ## What it plays
@@ -102,7 +104,7 @@ level. Click a sample or instrument in the details pane to hear it.
 | `v` | channel oscilloscopes |
 | `cmd-b` `cmd-i` | playlist pane, details pane |
 | `cmd-o` `cmd-shift-o` | open files, open a folder |
-| `cmd-e` | export the song as a WAV file |
+| `cmd-e` | export the song as WAV, FLAC, MP3, AAC, Vorbis or Opus (again to stop) |
 | `cmd-t` `cmd-shift-t` | next / previous theme |
 | `cmd-=` `cmd--` | text size |
 | `cmd-,` | settings |
@@ -144,6 +146,16 @@ amiga = "a1200"          # a500, a1200, off
 repeat = "off"           # off, all, one
 shuffle = false
 restore_session = true
+
+[export]
+format = "wav"           # suggested in the save dialog: wav, flac, mp3, aac, vorbis, opus;
+                         # a name ending .wav .flac .mp3 .m4a .ogg or .opus picks that instead
+bits = 16                # wav and flac: 16 (dithered) or 24
+flac_level = 5           # 0 (fastest) to 8 (smallest)
+mp3 = "v0"               # v0 to v9 (variable bitrate), or kbit/s such as "320"
+aac_kbps = 256
+vorbis_quality = 6.0     # -2 to 10
+opus_kbps = 160
 
 [colors]                 # override single colours of the current theme
 accent = "#ff8800"
@@ -218,4 +230,7 @@ sRGB).
 ## Licence
 
 MIT; see [LICENCE](LICENCE). The vendored copy of GPUI's macOS backend in
-`vendor/gpui_platform_macos` keeps its own Apache 2.0 licence.
+`vendor/gpui_platform_macos` keeps its own Apache 2.0 licence. The audio
+encoders have licences of their own, summarised in
+[crates/piste/EXPORT-LICENCES.md](crates/piste/EXPORT-LICENCES.md); AAC
+in particular comes with no patent licence.

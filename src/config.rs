@@ -161,12 +161,152 @@ pub struct PlaybackConfig {
     pub restore_session: bool,
 }
 
+/// The kinds of file an export can make.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExportFormat {
+    #[default]
+    Wav,
+    Flac,
+    Mp3,
+    /// AAC in an .m4a file.
+    Aac,
+    /// Ogg Vorbis.
+    Vorbis,
+    Opus,
+}
+
+impl ExportFormat {
+    pub const ALL: [ExportFormat; 6] = [
+        ExportFormat::Wav,
+        ExportFormat::Flac,
+        ExportFormat::Mp3,
+        ExportFormat::Aac,
+        ExportFormat::Vorbis,
+        ExportFormat::Opus,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ExportFormat::Wav => "wav",
+            ExportFormat::Flac => "flac",
+            ExportFormat::Mp3 => "mp3",
+            ExportFormat::Aac => "aac",
+            ExportFormat::Vorbis => "vorbis",
+            ExportFormat::Opus => "opus",
+        }
+    }
+
+    /// The file extension the save dialog suggests.
+    pub fn extension(self) -> &'static str {
+        match self {
+            ExportFormat::Wav => "wav",
+            ExportFormat::Flac => "flac",
+            ExportFormat::Mp3 => "mp3",
+            ExportFormat::Aac => "m4a",
+            ExportFormat::Vorbis => "ogg",
+            ExportFormat::Opus => "opus",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExportConfig {
+    /// The format the save dialog suggests: `wav`, `flac`, `mp3`, `aac`,
+    /// `vorbis` or `opus`. Typing a name with another of their extensions
+    /// (.wav .flac .mp3 .m4a .ogg .opus) exports that format instead.
+    pub format: ExportFormat,
+    /// WAV and FLAC: 16 (dithered) or 24 bits.
+    pub bits: u32,
+    /// FLAC: 0 (fastest) to 8 (smallest); all lossless.
+    pub flac_level: u8,
+    /// MP3: `v0` (best) to `v9` for LAME's variable bitrate, or a constant
+    /// bitrate in kbit/s such as `320`.
+    pub mp3: String,
+    /// AAC: kbit/s.
+    pub aac_kbps: u32,
+    /// Ogg Vorbis: quality from -2 to 10.
+    pub vorbis_quality: f32,
+    /// Opus: kbit/s.
+    pub opus_kbps: u32,
+}
+
+impl Default for ExportConfig {
+    fn default() -> Self {
+        ExportConfig {
+            format: ExportFormat::Wav,
+            bits: 16,
+            flac_level: 5,
+            mp3: "v0".into(),
+            aac_kbps: 256,
+            vorbis_quality: 6.0,
+            opus_kbps: 160,
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl ExportConfig {
+    /// The encoding for a file name: its extension picks the format, the
+    /// settings above its quality. A name with no known extension gets the
+    /// default format, and its extension added.
+    pub fn encoding_for(&self, path: &std::path::Path) -> (std::path::PathBuf, crate::export::Encoding) {
+        use crate::export::Kind;
+        match Kind::from_path(path) {
+            Some(kind) => (path.to_path_buf(), self.encoding(kind)),
+            None => {
+                let mut name = path.as_os_str().to_owned();
+                name.push(".");
+                name.push(self.format.extension());
+                let kind = self.kind(self.format);
+                (name.into(), self.encoding(kind))
+            }
+        }
+    }
+
+    fn kind(&self, format: ExportFormat) -> crate::export::Kind {
+        use crate::export::Kind;
+        match format {
+            ExportFormat::Wav => Kind::Wav,
+            ExportFormat::Flac => Kind::Flac,
+            ExportFormat::Mp3 => Kind::Mp3,
+            ExportFormat::Aac => Kind::Aac,
+            ExportFormat::Vorbis => Kind::Vorbis,
+            ExportFormat::Opus => Kind::Opus,
+        }
+    }
+
+    /// A kind of file with the quality set here.
+    pub fn encoding(&self, kind: crate::export::Kind) -> crate::export::Encoding {
+        use piste::export::{Aac, Depth, Encoding, Flac, Kind, Mp3, Opus, Vorbis, Wav};
+        let depth = if self.bits >= 24 { Depth::TwentyFour } else { Depth::Sixteen };
+        match kind {
+            Kind::Wav => Encoding::Wav(Wav { depth }),
+            Kind::Flac => Encoding::Flac(Flac { depth, level: self.flac_level.min(8) }),
+            Kind::Mp3 => {
+                let text = self.mp3.trim().to_ascii_lowercase();
+                let quality = match (text.strip_prefix('v'), text.trim_end_matches('k').parse::<u32>()) {
+                    (Some(level), _) => level.parse().map(|level: u8| Mp3::Vbr(level.min(9))).unwrap_or_default(),
+                    (None, Ok(kbps)) => Mp3::Cbr(kbps),
+                    _ => Mp3::default(),
+                };
+                Encoding::Mp3(quality)
+            }
+            Kind::Aac => Encoding::Aac(Aac::Bitrate(self.aac_kbps.clamp(32, 512))),
+            Kind::Vorbis => Encoding::Vorbis(Vorbis { quality: self.vorbis_quality.clamp(-2.0, 10.0) }),
+            Kind::Opus => Encoding::Opus(Opus { bitrate: self.opus_kbps.clamp(6, 510) }),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub ui: UiConfig,
     pub audio: AudioConfig,
     pub playback: PlaybackConfig,
+    pub export: ExportConfig,
     /// Color overrides applied on top of the selected theme.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub colors: BTreeMap<String, String>,
@@ -386,5 +526,23 @@ mod tests {
         config.colors.insert("accent".into(), "#ff00ff".into());
         let text = toml::to_string_pretty(&config).unwrap();
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn export_encodings_follow_the_extension() {
+        use piste::export::{Depth, Encoding, Flac, Mp3, Opus};
+        let mut export: ExportConfig = toml::from_str("format = \"opus\"\nbits = 24\nmp3 = \"320\"").unwrap();
+        let (path, encoding) = export.encoding_for(std::path::Path::new("/tmp/song.flac"));
+        assert_eq!(path, std::path::Path::new("/tmp/song.flac"));
+        assert_eq!(encoding, Encoding::Flac(Flac { depth: Depth::TwentyFour, level: 5 }));
+        let (_, encoding) = export.encoding_for(std::path::Path::new("song.MP3"));
+        assert_eq!(encoding, Encoding::Mp3(Mp3::Cbr(320)));
+        // No extension it knows: the default format, added on.
+        let (path, encoding) = export.encoding_for(std::path::Path::new("song.final"));
+        assert_eq!(path, std::path::Path::new("song.final.opus"));
+        assert_eq!(encoding, Encoding::Opus(Opus { bitrate: 160 }));
+        export.mp3 = "V2".into();
+        assert_eq!(export.encoding_for(std::path::Path::new("a.mp3")).1, Encoding::Mp3(Mp3::Vbr(2)));
     }
 }

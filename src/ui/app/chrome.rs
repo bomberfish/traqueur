@@ -443,9 +443,9 @@ impl Traqueur {
 
     pub(super) fn render_status_bar(&self, t: &Theme) -> Div {
         let (text, color): (SharedString, Hsla) = match (&self.notice, &self.exporting) {
-            (_, Some(progress)) => {
-                let done = progress.load(std::sync::atomic::Ordering::Relaxed) as f32 / 10.0;
-                (format!("exporting wav {done:.0}%").into(), t.yellow)
+            (_, Some((format, progress))) => {
+                let done = progress.done.load(std::sync::atomic::Ordering::Relaxed) as f32 / 10.0;
+                (format!("exporting {format} {done:.0}%").into(), t.yellow)
             }
             (Some(notice), None) => (
                 notice.text.clone(),
@@ -532,7 +532,7 @@ impl Traqueur {
             (format!("{m}-o"), "add modules"),
             (format!("{m}-shift-o"), "add a folder"),
             (format!("{m}-backspace"), "clear the playlist"),
-            (format!("{m}-e"), "export to wav"),
+            (format!("{m}-e"), "export audio"),
             (format!("{m}-shift-r"), "reveal the module on disk"),
             (format!("{m}-b"), "playlist"),
             ("v".into(), "oscilloscopes"),
