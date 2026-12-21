@@ -67,9 +67,8 @@ at Scream Tracker's own Sound Blaster rate. So long notes stay in phase
 with the original players instead of drifting ahead. Schism Tracker's IT
 files play as Impulse Tracker plays them, whichever release saved them.
 
-Rendered with SB16 MMX, the IT files that use the filter score 0.870 on
-spectra and 0.817 on correlation with piste, against 0.791 and 0.699 with
-libopenmpt.
+On the 32 of those other files that render, piste scores 0.871 on spectra
+and 0.832 on correlation, against libopenmpt's 0.840 and 0.746.
 
 Both players are rendered with the same settings: linear interpolation
 with volume ramping for XM, nearest-neighbour for S3M, and linear without
