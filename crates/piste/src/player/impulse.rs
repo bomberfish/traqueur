@@ -457,15 +457,9 @@ impl Player {
         // one if a note is sounding.
         state.sample_number = sample;
         state.sample = sample - 1;
-        if state.c5_speed != data.c5_speed {
-            if voice.active && module.linear_slides && !self.quirks.has(Quirk::ModPlugPeriods) {
-                // The pitch in hertz stays where it was; only notes played
-                // from now on follow the new sample's tuning.
-                let ratio = data.c5_speed.max(1) as f64 / state.c5_speed.max(1) as f64;
-                state.period += (768.0 * ratio.log2()).round() as i32;
-            }
-            state.c5_speed = data.c5_speed;
-        }
+        // The pitch stays where it was; only notes played from now on
+        // follow the new sample's tuning.
+        state.c5_speed = data.c5_speed;
         state.has_target = false;
         voice.vibrato_position = 0;
         voice.vibrato_depth = 0;
@@ -781,7 +775,6 @@ impl Player {
     pub(super) fn vibrato_impulse(&mut self, song: &Song, channel: usize) {
         let module = &song.module;
         let first_tick = self.tick == 0;
-        let linear = self.linear(module);
         let state = &mut self.channels[channel];
         if self.quirks.has(Quirk::ModPlugOscillators) {
             // ModPlug's own: read, then moved on, and upside down.
@@ -799,11 +792,7 @@ impl Player {
         let wave = impulse_waveform(state.vibrato_wave, state.vibrato_position, &mut self.random);
         let depth = state.vibrato_depth as i32;
         // How far the pitch rises, in the units slides use.
-        let mut amount = if module.old_effects { -(wave * depth) / 32 } else { wave * depth / 64 };
-        if linear && amount.abs() >= 16 {
-            // Past a quarter of a semitone only whole sixteenths count.
-            amount = amount / 4 * 4;
-        }
+        let amount = if module.old_effects { -(wave * depth) / 32 } else { wave * depth / 64 };
         state.vibrato_delta = -amount;
     }
 
@@ -900,5 +889,61 @@ pub(super) fn glide(state: &mut super::Channel, amount: u8, rule: super::effects
     super::effects::tone_porta(state, amount, rule);
     if state.period == state.target_period {
         state.has_target = false;
+    }
+}
+
+/// Settles a row's portamento memories and returns its effect with the
+/// parameter it will use.
+///
+/// Impulse Tracker keeps one memory for `Exx` and `Fxx` and, unless the
+/// song asks for "compatible Gxx", shares it with `Gxx`; the volume
+/// column's `ex`, `fx` and `gx` use the same memories. The effect
+/// column's tone portamento is looked at first, then the volume column's,
+/// then the volume column's slide, then the effect column's: whichever
+/// comes last has the last word, and a slide in one column then moves by
+/// what the other left in the memory.
+pub(super) fn slide_memories(state: &mut super::Channel, fx: Fx, compatible_gxx: bool) -> Fx {
+    let shares = !compatible_gxx;
+    let cell = state.cell;
+    let effect_glide = matches!(fx, Fx::TonePorta(_) | Fx::TonePortaVol(_));
+    let start_glide = |state: &mut super::Channel, mut parameter: u8| {
+        if shares {
+            if parameter == 0 {
+                parameter = state.mem_porta_up;
+            }
+            state.mem_porta_up = parameter;
+        }
+        if parameter != 0 {
+            state.mem_tone_porta = parameter;
+        }
+    };
+    match fx {
+        Fx::TonePorta(parameter) => start_glide(state, parameter),
+        Fx::TonePortaVol(_) => start_glide(state, 0),
+        _ => {}
+    }
+    match cell.vol_cmd {
+        VolCmd::TonePorta => start_glide(state, crate::tables::IT_VOLUME_PORTA[(cell.vol as usize).min(9)]),
+        VolCmd::PortaUp | VolCmd::PortaDown if cell.vol != 0 => {
+            state.mem_porta_up = cell.vol.saturating_mul(4);
+            if !effect_glide && shares {
+                state.mem_tone_porta = state.mem_porta_up;
+            }
+        }
+        _ => {}
+    }
+    if let Fx::PortaUp(parameter) | Fx::PortaDown(parameter) = fx {
+        if parameter != 0 {
+            state.mem_porta_up = parameter;
+            if shares {
+                state.mem_tone_porta = parameter;
+            }
+        }
+    }
+    match fx {
+        Fx::PortaUp(_) => Fx::PortaUp(state.mem_porta_up),
+        Fx::PortaDown(_) => Fx::PortaDown(state.mem_porta_up),
+        Fx::TonePorta(_) => Fx::TonePorta(state.mem_tone_porta),
+        other => other,
     }
 }

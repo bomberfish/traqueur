@@ -863,8 +863,11 @@ impl Player {
 
     // ---- pitch ---------------------------------------------------------------------------
 
+    /// Pitch is in the linear periods that count sixty-fourths of a
+    /// semitone: FastTracker's linear table. (Impulse Tracker's linear
+    /// slides work on hertz, ModPlug Tracker's on Amiga periods.)
     fn linear(&self, module: &Module) -> bool {
-        module.linear_slides && matches!(module.format, Format::Xm | Format::It) && !self.modplug_periods(module)
+        module.linear_slides && module.format == Format::Xm
     }
 
     /// ModPlug Tracker's way with a linear-slide Impulse Tracker song is in
@@ -874,18 +877,19 @@ impl Player {
         module.format == Format::It && module.linear_slides && self.quirks.has(Quirk::ModPlugPeriods)
     }
 
-    /// Impulse Tracker's own way with a song that has Amiga slides is in
-    /// force: pitch is a whole number of hertz, kept negated in the
-    /// channels' periods. (ModPlug Tracker used Scream Tracker's periods.)
+    /// Impulse Tracker's own way with pitch is in force: a whole number of
+    /// hertz, kept negated in the channels' periods so that larger is
+    /// still lower. (ModPlug Tracker used periods: Scream Tracker's for a
+    /// song with Amiga slides, its own for linear ones.)
     fn hertz(&self, module: &Module) -> bool {
-        module.format == Format::It && !module.linear_slides && !self.quirks.has(Quirk::ModPlugPeriods)
+        module.format == Format::It && !self.quirks.has(Quirk::ModPlugPeriods)
     }
 
     fn slides(&self, module: &Module) -> Slides {
         if self.modplug_periods(module) {
             Slides::ModPlug
         } else if self.hertz(module) {
-            Slides::Hertz
+            if module.linear_slides { Slides::HertzLinear } else { Slides::Hertz }
         } else {
             Slides::Periods
         }
@@ -912,7 +916,6 @@ impl Player {
             Format::It if self.modplug_periods(module) => {
                 Some((((OCTAVE_PERIODS[(key % 12) as usize] << 5) >> (key / 12)) as i32).max(1))
             }
-            Format::It if module.linear_slides => Some(7680 - key * 64),
             Format::It if self.hertz(module) => Some(-hertz_note(key, c5_speed)),
             Format::Mod => {
                 // ProTracker's own tables: the plain one where it reaches,
@@ -939,11 +942,6 @@ impl Player {
             Format::Xm if module.linear_slides => 8363.0 * 2f64.powf((4608.0 - period) / 768.0),
             Format::It if self.modplug_periods(module) => {
                 if period <= 0.0 { 0.0 } else { c5_speed as f64 * 1712.0 / period }
-            }
-            Format::It if module.linear_slides => {
-                let frequency = c5_speed as f64 * 2f64.powf((3840.0 - period) / 768.0);
-                // Impulse Tracker's pitch is a whole number of hertz.
-                if self.quirks.has(Quirk::WholeHertz) { frequency.floor() } else { frequency }
             }
             Format::It if self.hertz(module) => {
                 let frequency = (-period).max(0.0);
@@ -1449,7 +1447,7 @@ impl Player {
             if vibrato != 0.0 {
                 period = self.transpose(module, period, -vibrato / 64.0);
             }
-            let period = if linear || rule == Slides::Hertz { period } else { period.max(1.0) };
+            let period = if linear || self.hertz(module) { period } else { period.max(1.0) };
             let frequency = self.frequency(module, period, voice.c5_speed) * self.pitch_factor;
             let step = (frequency / self.rate as f64).clamp(0.0, 1024.0);
             voice.cursor.increment = (step * (1u64 << FRAC_BITS) as f64) as u64;
@@ -1960,9 +1958,9 @@ mod tests {
                 })
                 .collect::<Vec<i32>>()
         };
-        assert_eq!(play(false), [20, 40, 52, 60, 52]);
+        assert_eq!(play(false), [22, 42, 55, 60, 55]);
         // "Old effects": still on the first tick, twice as deep, inverted.
-        assert_eq!(play(true), [0, -44, -84, -108, -120]);
+        assert_eq!(play(true), [0, -45, -84, -110, -120]);
 
         // ModPlug Tracker's own vibrato starts at the bottom of its swing.
         let mut module = module(Format::It, cells.clone());
@@ -1999,8 +1997,8 @@ mod tests {
         };
         // Impulse Tracker plays the new note at its own pitch; without
         // that habit it sounds too, but glides there from the old one.
-        assert_eq!(play(true), (1, 7680 - 72 * 64));
-        assert_eq!(play(false), (1, 7680 - 60 * 64 - 4));
+        assert_eq!(play(true), (1, -16726));
+        assert_eq!(play(false), (1, -8393));
     }
 
     #[test]
@@ -2065,6 +2063,30 @@ mod tests {
         run(&mut player, 8);
         assert_eq!(player.voices[0].volume_envelope.tick, position);
         assert_eq!(player.voices[0].gains.target_left, level);
+    }
+
+    #[test]
+    fn impulse_tracker_slides_in_both_columns_share_a_memory() {
+        // A slide down of 9 in the volume column beside E02: the effect
+        // column has the last word, and both columns slide by its 2.
+        let both = Cell { vol_cmd: VolCmd::PortaDown, vol: 9, effect: 5, param: 2, ..Cell::default() };
+        // Then G00 alone glides by that same 2 (the memory is shared).
+        let mut cells = vec![note(61), both, Cell { effect: 7, ..note(49) }];
+        cells.resize(4, Cell::default());
+        let mut module = module(Format::It, cells);
+        module.linear_slides = true;
+        let mut player = Player::new(Song::new(module), 48_000);
+        run(&mut player, 12);
+        let mut expected = -8363;
+        for _ in 0..10 {
+            expected = crate::tables::hertz_linear_slide(expected, -8);
+        }
+        assert_eq!(player.channels[0].period, expected);
+        run(&mut player, 6);
+        for _ in 0..5 {
+            expected = crate::tables::hertz_linear_slide(expected, -8);
+        }
+        assert_eq!(player.channels[0].period, expected);
     }
 
     #[test]

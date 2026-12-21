@@ -5,7 +5,7 @@ use super::{Player, recall};
 use crate::module::{Format, NewNoteAction, VolCmd};
 use crate::quirks::Quirk;
 use crate::song::Song;
-use crate::tables::{IT_VOLUME_PORTA, hertz_slide, modplug_slide, retrigger_volume, waveform};
+use crate::tables::{IT_VOLUME_PORTA, hertz_linear_slide, hertz_slide, modplug_slide, retrigger_volume, waveform};
 
 /// An effect, whichever format wrote it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -268,17 +268,14 @@ impl Player {
         // Each effect's own memory.
         let classic_no_memory = quirks.has(Quirk::NoSlideMemory);
         let fx = match fx {
+            // Impulse Tracker's portamentos share memories across both
+            // columns, in an order of their own.
+            Fx::PortaUp(_) | Fx::PortaDown(_) | Fx::TonePorta(_) | Fx::TonePortaVol(_) if format == Format::It => {
+                super::impulse::slide_memories(state, fx, module.compatible_gxx)
+            }
             Fx::PortaUp(p) if !classic_no_memory => Fx::PortaUp(recall(&mut state.mem_porta_up, p)),
-            Fx::PortaDown(p) if !classic_no_memory => {
-                // Impulse Tracker's E and F share a memory.
-                let memory = if format == Format::It { &mut state.mem_porta_up } else { &mut state.mem_porta_down };
-                Fx::PortaDown(recall(memory, p))
-            }
-            Fx::TonePorta(p) => {
-                let shared = format == Format::It && !module.compatible_gxx;
-                let memory = if shared { &mut state.mem_porta_up } else { &mut state.mem_tone_porta };
-                Fx::TonePorta(recall(memory, p))
-            }
+            Fx::PortaDown(p) if !classic_no_memory => Fx::PortaDown(recall(&mut state.mem_porta_down, p)),
+            Fx::TonePorta(p) => Fx::TonePorta(recall(&mut state.mem_tone_porta, p)),
             Fx::Vibrato(p) | Fx::FineVibrato(p) => {
                 if p >> 4 != 0 {
                     state.vibrato_speed = p >> 4;
@@ -325,6 +322,15 @@ impl Player {
             Fx::Tempo(p) if format == Format::It => Fx::Tempo(recall(&mut state.mem_tempo, p)),
             other => other,
         };
+        let fx = match fx {
+            // The volume slide half of Impulse Tracker's `Lxy`, whose
+            // portamento half was seen to above.
+            Fx::TonePortaVol(p) if format == Format::It => Fx::TonePortaVol(recall(&mut state.mem_vol_slide, p)),
+            other => other,
+        };
+        if format == Format::It && !matches!(fx, Fx::PortaUp(_) | Fx::PortaDown(_) | Fx::TonePorta(_) | Fx::TonePortaVol(_)) {
+            super::impulse::slide_memories(state, fx, module.compatible_gxx);
+        }
         if let (Format::It, Fx::Vibrato(p)) = (format, fx) {
             // Impulse Tracker keeps one depth for `Hxy` and the four times
             // finer `Uxy`.
@@ -645,19 +651,24 @@ impl Player {
             VolCmd::PanSlideLeft => state.pan = (state.pan - cell.vol as i32).max(0),
             VolCmd::PanSlideRight => state.pan = (state.pan + cell.vol as i32).min(255),
             VolCmd::PortaUp | VolCmd::PortaDown => {
-                let amount = recall(&mut state.mem_porta_up, cell.vol.saturating_mul(4)) as i32 * 4;
+                // Impulse Tracker settled the row's slide memory at its
+                // start, and both columns slide by what it settled on.
+                let amount = if format == Format::It {
+                    state.mem_porta_up as i32 * 4
+                } else {
+                    recall(&mut state.mem_porta_up, cell.vol.saturating_mul(4)) as i32 * 4
+                };
                 let amount = if cell.vol_cmd == VolCmd::PortaUp { amount } else { -amount };
                 state.period = bend(state.period, amount, rule);
             }
+            VolCmd::TonePorta if format == Format::It => glide(state, state.mem_tone_porta, rule),
             VolCmd::TonePorta => {
                 let amount = if format == Format::Xm {
                     cell.vol.saturating_mul(16)
                 } else {
                     IT_VOLUME_PORTA[(cell.vol as usize).min(9)]
                 };
-                let shared = format == Format::It && !module.compatible_gxx;
-                let memory = if shared { &mut state.mem_porta_up } else { &mut state.mem_tone_porta };
-                let amount = recall(memory, amount);
+                let amount = recall(&mut state.mem_tone_porta, amount);
                 glide(state, amount, rule);
             }
             _ => {}
@@ -680,11 +691,7 @@ impl Player {
             }
             Fx::TonePorta(p) => glide(state, p, rule),
             Fx::TonePortaVol(p) => {
-                let amount = if format == Format::It && !module.compatible_gxx {
-                    state.mem_porta_up
-                } else {
-                    state.mem_tone_porta
-                };
+                let amount = state.mem_tone_porta;
                 glide(state, amount, rule);
                 state.volume = (state.volume + slide(p, false, scream, fast)).clamp(0, 64);
             }
@@ -855,6 +862,8 @@ pub(super) enum Slides {
     /// Impulse Tracker's Amiga slides on a whole number of hertz, held as
     /// minus the frequency so that, as with periods, larger is lower.
     Hertz,
+    /// Impulse Tracker's linear slides, on hertz held the same way.
+    HertzLinear,
 }
 
 /// A period after a pitch slide of `amount` (positive raises the pitch).
@@ -863,6 +872,7 @@ pub(super) fn bend(period: i32, amount: i32, rule: Slides) -> i32 {
         Slides::Periods => period - amount,
         Slides::ModPlug => modplug_slide(period, amount),
         Slides::Hertz => hertz_slide(period, amount),
+        Slides::HertzLinear => hertz_linear_slide(period, amount),
     }
 }
 

@@ -167,35 +167,60 @@ pub(crate) fn retrigger_volume(kind: u8, volume: i32) -> i32 {
     .clamp(0, 64)
 }
 
+/// Scales `value` by a linear slide of `amount` sixty-fourths of a
+/// semitone, as Impulse Tracker does: a multiplication by a sixteen-bit
+/// factor, rounded to a whole number. Slides under a quarter of a semitone
+/// take one fine step; larger ones drop their odd sixty-fourths and go in
+/// steps of at most 255 sixteenths. A slide that rounding would swallow
+/// still moves the value by one.
+fn linear_slide(value: i64, amount: i32) -> i64 {
+    // The tracker's table of fine factors is off in two of its downward
+    // entries, and its slides with it.
+    let fine = |sixty_fourths: i32| match sixty_fourths {
+        -11 => 64888,
+        -15 => 64645,
+        _ => (65536.0 * 2f64.powf(sixty_fourths as f64 / 768.0)).round() as i64,
+    };
+    let coarse = |sixteenths: i32| (65536.0 * 2f64.powf(sixteenths as f64 / 192.0)).round() as i64;
+    let scale = |value: i64, factor: i64| (value * factor + 32768) >> 16;
+    let direction = amount.signum();
+    let mut size = amount.abs();
+    let mut slid = value;
+    if size < 16 {
+        slid = scale(slid, fine(direction * size));
+    } else {
+        size /= 4;
+        while size > 0 {
+            let step = size.min(255);
+            slid = scale(slid, coarse(direction * step));
+            size -= step;
+        }
+    }
+    if slid == value {
+        slid += direction as i64;
+    }
+    slid
+}
+
 /// A period after a linear slide of `amount` sixty-fourths of a semitone
-/// (positive raises the pitch), the way ModPlug Tracker worked it out: a
-/// multiplication by a sixteen-bit factor, rounded to a whole period, in
-/// steps of at most 255 quarter-units; and a slide that rounding would
-/// swallow still moves the period by one.
+/// (positive raises the pitch), the way ModPlug Tracker worked it out:
+/// Impulse Tracker's arithmetic, on a whole Amiga period.
 pub(crate) fn modplug_slide(period: i32, amount: i32) -> i32 {
     if period <= 0 || amount == 0 {
         return period;
     }
-    let factor = |sixty_fourths: f64| (65536.0 * 2f64.powf(sixty_fourths / 768.0)).round() as i64;
-    let scale = |period: i64, factor: i64| (period * factor + 32768) >> 16;
-    let direction = if amount > 0 { -1.0 } else { 1.0 };
-    let mut size = amount.unsigned_abs();
-    let mut slid = period as i64;
-    if size < 16 {
-        slid = scale(slid, factor(direction * size as f64));
-    } else {
-        // Coarse slides drop the odd sixty-fourths.
-        size /= 4;
-        while size > 0 {
-            let step = size.min(255);
-            slid = scale(slid, factor(direction * step as f64 * 4.0));
-            size -= step;
-        }
+    linear_slide(period as i64, -amount).clamp(1, i32::MAX as i64) as i32
+}
+
+/// A pitch after one of Impulse Tracker's linear slides of `amount`
+/// sixty-fourths of a semitone (positive raises the pitch). The pitch is
+/// minus a whole number of hertz.
+pub(crate) fn hertz_linear_slide(pitch: i32, amount: i32) -> i32 {
+    let frequency = -(pitch as i64);
+    if frequency <= 0 || amount == 0 {
+        return pitch;
     }
-    if slid == period as i64 {
-        slid += if amount > 0 { -1 } else { 1 };
-    }
-    slid.clamp(1, i32::MAX as i64) as i32
+    -(linear_slide(frequency, amount).clamp(1, i32::MAX as i64) as i32)
 }
 
 /// The clock Impulse Tracker's Amiga slides divide: 8363 Hz at period 1712.
@@ -341,6 +366,21 @@ mod tests {
         // High up, a slide too fine to show still moves by one.
         assert_eq!(modplug_slide(214, 1), 213);
         assert_eq!(modplug_slide(214, -1), 215);
+    }
+
+    #[test]
+    fn impulse_tracker_linear_slides_multiply_whole_hertz() {
+        // A quarter of a semitone up, five times, from 11158 Hz.
+        let mut pitch = -11158;
+        for _ in 0..5 {
+            pitch = hertz_linear_slide(pitch, 16);
+        }
+        assert_eq!(pitch, -11993);
+        // The tracker's table is a little out fifteen fine steps down.
+        assert_eq!(hertz_linear_slide(-100_000, -15), -98_640);
+        assert_eq!(hertz_linear_slide(-100_000, -14), -98_744);
+        // Too fine to show, it still moves.
+        assert_eq!(hertz_linear_slide(-100, 1), -101);
     }
 
     #[test]
