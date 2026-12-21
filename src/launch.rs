@@ -14,7 +14,7 @@ use crate::ui;
 use crate::ui::app::Traqueur;
 
 /// The default UI font, embedded so the app looks the same everywhere.
-static BUNDLED_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/Berkeley.ttf");
+pub(crate) static BUNDLED_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/Berkeley.ttf");
 
 /// Runs the player in `app`, opening `paths` straight away.
 pub fn run(app: Application, cfg: ConfigFile, paths: Vec<PathBuf>) {

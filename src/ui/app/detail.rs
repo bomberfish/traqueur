@@ -208,6 +208,13 @@ impl Traqueur {
                             Some("render the whole song to a file with the current settings: wav, flac, mp3, m4a (aac), ogg (vorbis) or opus, chosen by the name's extension, with the default and qualities under settings"),
                         ))
                         .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.export_audio(cx)))
+                })
+                .children({
+                    #[cfg(not(target_family = "wasm"))]
+                    let chip = self.video_chip(t, cx);
+                    #[cfg(target_family = "wasm")]
+                    let chip: Option<Div> = None;
+                    chip
                 }),
         );
 

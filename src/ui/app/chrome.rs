@@ -453,6 +453,11 @@ impl Traqueur {
             ),
             (None, None) => (self.device.clone(), t.fg_faint),
         };
+        #[cfg(not(target_family = "wasm"))]
+        let (text, color) = match &self.video_export {
+            Some(export) => (format!("exporting video {:.0}%", export.percent()).into(), t.yellow),
+            None => (text, color),
+        };
 
         let mut right = div().flex().flex_none().items_center().gap(t.ch * 1.5);
         if let Some(track) = &self.track {
@@ -533,6 +538,8 @@ impl Traqueur {
             (format!("{m}-shift-o"), "add a folder"),
             (format!("{m}-backspace"), "clear the playlist"),
             (format!("{m}-e"), "export audio"),
+            #[cfg(not(target_family = "wasm"))]
+            (format!("{m}-shift-e"), "export the scopes as a video"),
             (format!("{m}-shift-r"), "reveal the module on disk"),
             (format!("{m}-b"), "playlist"),
             ("v".into(), "oscilloscopes"),

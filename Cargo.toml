@@ -57,6 +57,11 @@ objc2 = "0.6"
 # the browser build.
 piste = { path = "crates/piste", features = ["export"] }
 souvlaki = { version = "0.9.3", default-features = false, features = ["use_zbus"] }
+# Video export: frames drawn with tiny-skia, the channel labels with
+# ab_glyph, piped into an `ffmpeg` executable found at run time.
+ffmpeg-sidecar = { version = "2.7", default-features = false }
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+ab_glyph = "0.2"
 
 # The browser build (see web/).
 [target.'cfg(target_family = "wasm")'.dependencies]

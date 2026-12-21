@@ -24,7 +24,7 @@ impl ScopeStore {
     }
 
     /// Starts over for a new module with `channels` tapped channels.
-    pub(super) fn reset(&mut self, generation: u64, channels: usize) {
+    pub fn reset(&mut self, generation: u64, channels: usize) {
         self.generation = generation;
         self.channels.resize_with(channels, ring);
         for ring in &mut self.channels {
@@ -34,7 +34,7 @@ impl ScopeStore {
 
     /// Appends a block. `taps` holds one plane of `stride` frames per
     /// channel, of which the first `left.len()` are valid.
-    pub(super) fn write(&mut self, frame: u64, left: &[f32], right: &[f32], taps: &[f32], stride: usize) {
+    pub fn write(&mut self, frame: u64, left: &[f32], right: &[f32], taps: &[f32], stride: usize) {
         let frames = left.len();
         let start = frame as usize & MASK;
         copy_in(&mut self.master[0], start, left);

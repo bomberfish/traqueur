@@ -36,6 +36,12 @@ FDK AAC, libvorbis, libopus) are built from sources bundled in their
 crates. On Linux the usual GPUI packages are needed (Vulkan, a font
 stack, ALSA headers for audio).
 
+Exporting the oscilloscopes as a video needs an `ffmpeg` executable at
+run time, not to build: the one set under settings, else one next to
+traqueur, else the first on the `PATH`. Without one the export is not
+offered. The best encoder it has is used: VideoToolbox on macOS, NVENC,
+Quick Sync or VA-API elsewhere, else OpenH264 or x264.
+
 ## What it plays
 
 The replayer is `piste`, a crate in this repository (`crates/piste`): no
@@ -105,6 +111,7 @@ level. Click a sample or instrument in the details pane to hear it.
 | `cmd-b` `cmd-i` | playlist pane, details pane |
 | `cmd-o` `cmd-shift-o` | open files, open a folder |
 | `cmd-e` | export the song as WAV, FLAC, MP3, AAC, Vorbis or Opus (again to stop) |
+| `cmd-shift-e` | export the oscilloscopes as a video with the song (again to stop) |
 | `cmd-t` `cmd-shift-t` | next / previous theme |
 | `cmd-=` `cmd--` | text size |
 | `cmd-,` | settings |
@@ -159,6 +166,14 @@ aac_kbps = 256
 vorbis_quality = 6.0     # -2 to 10
 opus_kbps = 160
 
+[video]                  # exporting the oscilloscopes as a video
+ffmpeg = ""              # the ffmpeg to use; empty looks next to traqueur, then on the PATH
+width = 1920
+height = 1080
+fps = 60
+codec = "h264"           # h264 or hevc in .mp4, prores in .mov
+quality = "standard"     # low, standard, high
+
 [colors]                 # override single colours of the current theme
 accent = "#ff8800"
 ```
@@ -176,6 +191,7 @@ under `[themes.<name>]` with the same keys as `[colors]`.
 crates/piste     the replayer: loaders, sequencer, mixer
 src/audio        the engine: a render thread feeding the sound card
 src/ui           the window: pattern, oscilloscopes, panes
+src/video        the oscilloscopes drawn offline and piped into ffmpeg
 ```
 
 A render thread runs `piste` a little ahead of the sound card and pushes
@@ -227,7 +243,8 @@ vivid than sRGB can show (`ui.wide_gamut = false` keeps them within
 sRGB).
 
 `cargo run --release --example probe -- song.mod` measures how fast
-`piste` renders a file.
+`piste` renders a file; `cargo run --release --example video -- song.mod
+out.mp4 [h264|hevc|prores] [WxH] [fps]` exports a video without the app.
 
 ## Licence
 

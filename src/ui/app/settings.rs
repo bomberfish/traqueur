@@ -148,6 +148,104 @@ impl Traqueur {
             );
         }
 
+        // Video export, where there can be an ffmpeg to do it.
+        #[cfg(not(target_family = "wasm"))]
+        let video = {
+            use super::video::Ffmpeg;
+            use crate::config::{VideoCodec, VideoQuality};
+            let video = &config.video;
+
+            let automatic = video.ffmpeg.is_empty();
+            let (found, found_color): (String, _) = match &self.ffmpeg {
+                Ffmpeg::Looking => ("looking...".into(), t.fg_faint),
+                Ffmpeg::Found(path, version) => (
+                    format!("{} at {}", version.as_deref().unwrap_or("ffmpeg"), path.display()),
+                    t.fg_dim,
+                ),
+                Ffmpeg::Missing if automatic => ("not found: install FFmpeg, or choose its executable".into(), t.red),
+                Ffmpeg::Missing => (format!("not usable: {}", video.ffmpeg), t.red),
+            };
+            let ffmpeg = chips()
+                .child(
+                    self.chip("automatic", automatic, t)
+                        .id("ffmpeg automatic")
+                        .tooltip(tip("ffmpeg", None, Some("use the ffmpeg next to traqueur, else the first on the PATH")))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.set_ffmpeg(String::new(), cx)),
+                        ),
+                )
+                .child(
+                    self.chip("choose...", !automatic, t)
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.choose_ffmpeg(cx))),
+                );
+
+            let mut sizes = chips();
+            for (width, height, label) in [(1280, 720, "720p"), (1920, 1080, "1080p"), (3840, 2160, "2160p")] {
+                let active = video.width == width && video.height == height;
+                sizes = sizes.child(self.chip(label, active, t).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        (this.cfg.config.video.width, this.cfg.config.video.height) = (width, height);
+                        this.config_changed(cx);
+                    }),
+                ));
+            }
+            for fps in [30, 60] {
+                sizes = sizes.child(self.chip(format!("{fps} fps"), video.fps == fps, t).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.cfg.config.video.fps = fps;
+                        this.config_changed(cx);
+                    }),
+                ));
+            }
+
+            let mut codecs = chips();
+            for codec in VideoCodec::ALL {
+                codecs = codecs.child(
+                    self.chip(codec.label(), video.codec == codec, t)
+                        .id(codec.label())
+                        .tooltip(tip(
+                            "codec",
+                            None,
+                            Some(match codec {
+                                VideoCodec::H264 => "h.264 in mp4: plays everywhere",
+                                VideoCodec::Hevc => "hevc (h.265) in mp4: smaller files, for newer players",
+                                VideoCodec::Prores => "prores 422 in mov: large files, for editing",
+                            }),
+                        ))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.cfg.config.video.codec = codec;
+                                this.config_changed(cx);
+                            }),
+                        ),
+                );
+            }
+            for quality in VideoQuality::ALL {
+                codecs = codecs.child(self.chip(quality.label(), video.quality == quality, t).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.cfg.config.video.quality = quality;
+                        this.config_changed(cx);
+                    }),
+                ));
+            }
+
+            vec![
+                section("video", t),
+                line("ffmpeg", t).child(ffmpeg),
+                line("", t).child(
+                    div().flex_1().min_w_0().truncate().whitespace_nowrap().text_color(found_color).child(found),
+                ),
+                line("size", t).child(sizes),
+                line("codec", t).child(codecs),
+            ]
+        };
+        #[cfg(target_family = "wasm")]
+        let video: Vec<Div> = Vec::new();
         let mut formats = chips();
         for format in ExportFormat::ALL {
             formats = formats.child(
@@ -388,6 +486,7 @@ impl Traqueur {
                         },
                     )),
             )
+            .children(video)
             .child(section("session", t))
             .child(
                 line("on launch", t).child(

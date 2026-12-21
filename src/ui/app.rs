@@ -10,6 +10,8 @@ mod pattern;
 mod playlist;
 mod scopes;
 mod settings;
+#[cfg(not(target_family = "wasm"))]
+mod video;
 mod welcome;
 
 use std::cell::RefCell;
@@ -67,6 +69,7 @@ actions!(
         ResetTempoPitch,
         UnmuteAll,
         ExportAudio,
+        ExportVideo,
         RevealFile,
         OpenConfig,
         Dismiss,
@@ -128,6 +131,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("backspace", ResetTempoPitch, root),
         KeyBinding::new("u", UnmuteAll, root),
         KeyBinding::new(mod_key!("-e"), ExportAudio, root),
+        #[cfg(not(target_family = "wasm"))]
+        KeyBinding::new(mod_key!("-shift-e"), ExportVideo, root),
         KeyBinding::new(mod_key!("-shift-r"), RevealFile, root),
         KeyBinding::new("escape", Dismiss, root),
         KeyBinding::new(mod_key!("-q"), Quit, None),
@@ -332,6 +337,11 @@ pub struct Traqueur {
     device: SharedString,
     /// The export running, if one is: what it makes and how far it is.
     exporting: Option<(&'static str, Arc<crate::export::Progress>)>,
+    #[cfg(not(target_family = "wasm"))]
+    video_export: Option<video::VideoExport>,
+    /// The `ffmpeg` a video export would use.
+    #[cfg(not(target_family = "wasm"))]
+    ffmpeg: video::Ffmpeg,
     frames: FrameMeter,
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     debug_at: Option<Instant>,
@@ -494,6 +504,10 @@ impl Traqueur {
             bar_drag: false,
             device: "".into(),
             exporting: None,
+            #[cfg(not(target_family = "wasm"))]
+            video_export: None,
+            #[cfg(not(target_family = "wasm"))]
+            ffmpeg: video::Ffmpeg::default(),
             frames: FrameMeter::default(),
             debug_at: None,
             sidebar_view,
@@ -504,6 +518,8 @@ impl Traqueur {
         };
 
         this.apply_config(cx);
+        #[cfg(not(target_family = "wasm"))]
+        this.find_ffmpeg(cx);
         if let Some(note) = this.cfg.note.take() {
             this.error(format!("config.toml: {note}"));
         }
@@ -1140,7 +1156,7 @@ impl Traqueur {
             } else {
                 0.0
             };
-            *level = if target > *level { target } else { (*level - dt * 2.2).max(target) };
+            crate::oscilloscope::smooth_level(level, target, dt);
         }
         for flash in &mut visuals.flash {
             *flash = (*flash - dt * 2.5).max(0.0);
@@ -1218,6 +1234,8 @@ impl Traqueur {
             self.pitch_semitones.hash(hasher);
             self.mutes.hash(hasher);
             self.exporting.is_some().hash(hasher);
+            #[cfg(not(target_family = "wasm"))]
+            (self.video_export.is_some(), self.ffmpeg.found()).hash(hasher);
             // The name lists light up as notes trigger: follow the flashes
             // coarsely, and only while one of those lists is showing.
             if matches!(self.tab, DetailTab::Samples | DetailTab::Instruments) {
@@ -1826,6 +1844,12 @@ impl Render for Traqueur {
             .on_action(cx.listener(Self::on_reset_tempo_pitch))
             .on_action(cx.listener(Self::on_unmute_all))
             .on_action(cx.listener(Self::on_export_audio))
+            .on_action(cx.listener(|this, action: &ExportVideo, window, cx| {
+                #[cfg(not(target_family = "wasm"))]
+                this.on_export_video(action, window, cx);
+                #[cfg(target_family = "wasm")]
+                let _ = (this, action, window, cx);
+            }))
             .on_action(cx.listener(Self::on_reveal_file))
             .on_action(cx.listener(Self::on_open_config))
             .on_action(cx.listener(Self::on_minimize))
