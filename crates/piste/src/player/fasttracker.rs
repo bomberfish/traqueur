@@ -677,7 +677,7 @@ impl Player {
             self.channels[channel].volume = 0;
             note = 0;
             restart = false;
-            if first {
+            if first && quirks.has(Quirk::KeyOffFades) {
                 self.voices[channel].fading = true;
             }
         } else if !first && quirks.has(Quirk::DelayedNoteRetriggers) {
@@ -716,7 +716,9 @@ impl Player {
             voice.restart_auto_vibrato();
             voice.fading = false;
             voice.fade = 65536;
-            voice.key_off = false;
+            if quirks.has(Quirk::KeyOffFades) {
+                voice.key_off = false;
+            }
             // The number waits for a note to take it up.
             if !keep {
                 number = 0;
@@ -1280,6 +1282,24 @@ mod tests {
         module.quirks.unset(Quirk::FinetuneEighths);
         let mut fine = player(module);
         assert_eq!(periods(&mut fine, 1), vec![4608 - 6]);
+    }
+
+    #[test]
+    fn a_key_off_without_envelope_fades() {
+        // A key-off cuts a note with no volume envelope; FastTracker also
+        // starts its fade, so the slide up after it brings nothing back.
+        let slide = Cell { effect: 0xA, param: 0xF0, ..Cell::default() };
+        let mut cells = vec![cell(61, 1), Cell { note: NOTE_OFF, ..Cell::default() }, slide, slide];
+        cells.resize(8, Cell::default());
+        let mut module = song(cells);
+        module.instruments[0].fadeout = 65536;
+        let mut ft2 = player(module.clone());
+        peaks(&mut ft2, 960 * 12);
+        assert!(peaks(&mut ft2, 960 * 12).0 < 1e-4);
+        module.quirks.unset(Quirk::KeyOffFades);
+        let mut other = player(module);
+        peaks(&mut other, 960 * 12);
+        assert!(peaks(&mut other, 960 * 12).0 > 0.05);
     }
 
     #[test]

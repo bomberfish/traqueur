@@ -1008,6 +1008,7 @@ impl Origin {
                 (Quirk::LoopRestartsNextPattern, 63, before(mpt_version(1, 0x18, 2, 1))),
                 (Quirk::FrequencyWraps, 73, before(mpt_version(1, 0x22, 3, 1))),
                 (Quirk::FinetuneEighths, 76, before(mpt_version(1, 0x22, 7, 0x19))),
+                (Quirk::KeyOffFades, 85, after(mpt_version(1, 0x27, 0, 0x27))),
                 (Quirk::TremoloRampFollowsVibrato, 88, after(mpt_version(1, 0x27, 0, 0x37))),
                 (Quirk::PanEnvelopeSticks, 92, after(mpt_version(1, 0x28, 0, 9))),
                 (Quirk::GlideArrivesFromBelow, 111, after(mpt_version(1, 0x30, 0, 0x40))),

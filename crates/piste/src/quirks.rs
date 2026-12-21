@@ -113,10 +113,14 @@ pub enum Quirk {
     /// FastTracker: a sample's finetune counts only in eighths of its
     /// steps, sixteen to the semitone.
     FinetuneEighths,
+    /// FastTracker: a key-off cutting a note that has no volume envelope
+    /// also starts its fade, so a later volume cannot bring it back; and
+    /// an instrument number on its own presses the key again.
+    KeyOffFades,
 }
 
 impl Quirk {
-    pub const ALL: [Quirk; 31] = [
+    pub const ALL: [Quirk; 32] = [
         Quirk::VblankTiming,
         Quirk::VblankSuspect,
         Quirk::TempoOnSecondTick,
@@ -148,6 +152,7 @@ impl Quirk {
         Quirk::ArpeggioCountsDown,
         Quirk::FrequencyWraps,
         Quirk::FinetuneEighths,
+        Quirk::KeyOffFades,
     ];
 
     /// A short name for display.
@@ -184,6 +189,7 @@ impl Quirk {
             Quirk::ArpeggioCountsDown => "arpeggio counts down",
             Quirk::FrequencyWraps => "pitch wraps round",
             Quirk::FinetuneEighths => "coarse finetune",
+            Quirk::KeyOffFades => "key-off fades",
         }
     }
 }
@@ -224,6 +230,7 @@ impl Quirks {
                 Quirk::ArpeggioCountsDown,
                 Quirk::FrequencyWraps,
                 Quirk::FinetuneEighths,
+                Quirk::KeyOffFades,
             ],
             Format::It => &[
                 Quirk::WholeHertz,
