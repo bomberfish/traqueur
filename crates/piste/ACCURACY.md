@@ -12,7 +12,7 @@ render. "Closer" means a score at least 0.02 higher.
 | Format | Reference | Files | piste closer | Tied | libopenmpt closer |
 |---|---|---|---|---|---|
 | MOD | pt2-clone (ProTracker 2.3D), A1200 Paula emulation | 31 | 30 | 1 | 0 |
-| XM | ft2play (FastTracker 2.09) | 64 | 16 | 48 | 0 |
+| XM | ft2play (FastTracker 2.09) | 64 | 28 | 36 | 0 |
 | IT | it2play (Impulse Tracker 2.15, SB16 driver) | 116 | 43 | 73 | 0 |
 | S3M | st3play (Scream Tracker 3.21) | 22 | 1 | 21 | 0 |
 
@@ -21,7 +21,7 @@ mostly OpenMPT's and libxmp's test files, scored on sixth-octave spectra:
 
 | Format | Reference | Files | piste closer | Tied | libopenmpt closer |
 |---|---|---|---|---|---|
-| XM | ft2play | 143 | 65 | 78 | 0 |
+| XM | ft2play | 142 | 81 | 61 | 0 |
 | S3M | st3play | 43 | 6 | 37 | 0 |
 | IT | it2play | 227 | 90 | 132 | 5 |
 

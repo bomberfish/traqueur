@@ -401,10 +401,12 @@ impl Voice {
         self.volume_envelope = EnvelopeCursor::default();
         self.panning_envelope = EnvelopeCursor::default();
         self.fade_step = instrument.map(|instrument| instrument.fadeout);
-        if instrument.is_none_or(|instrument| instrument.volume_envelope.enabled) {
+        // (FastTracker 2's placeholder for a missing instrument has no
+        // envelopes to start over.)
+        if instrument.is_some_and(|instrument| instrument.volume_envelope.enabled) {
             self.ft2_volume.restart();
         }
-        if instrument.is_none_or(|instrument| instrument.panning_envelope.enabled) {
+        if instrument.is_some_and(|instrument| instrument.panning_envelope.enabled) {
             self.ft2_panning.restart();
         }
     }

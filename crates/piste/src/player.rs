@@ -2357,7 +2357,9 @@ impl Player {
             // envelope or a slide makes, is spread over the whole tick.
             let sounding = voice.gains.target_left != 0.0 || voice.gains.target_right != 0.0;
             let quick = voice.foreground && self.channels.get(voice.channel).is_some_and(|state| state.ft.quick);
-            if module.format == Format::Xm && self.ramping && !voice.fresh && !quick && sounding && (left != 0.0 || right != 0.0) {
+            // (FastTracker 2 spreads a fall to silence over the tick too.)
+            let aimed = left != 0.0 || right != 0.0 || (latching && !voice.dying && voice.foreground);
+            if module.format == Format::Xm && self.ramping && !voice.fresh && !quick && sounding && aimed {
                 ramp = ramp.max(tick_frames);
             }
             let started = voice.fresh;
