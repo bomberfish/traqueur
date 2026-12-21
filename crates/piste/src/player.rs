@@ -305,13 +305,16 @@ fn protracker_offset(state: &mut Channel, amount: u32, limit: u32) {
 /// (the chip's longest) on the step where it lands on the padding.
 fn protracker_arpeggio(period: i32, semitones: i32, finetune: i8, wraparound: bool, own: bool) -> i32 {
     let key = (0..120).find(|&key| protracker_period(key, finetune, own) <= period).unwrap_or(119);
-    let mut target = key + semitones;
+    let target = key + semitones;
     // Pattern notes C-5 + 24 and above, as ProTracker's table counts.
     if wraparound && target >= 84 {
-        if target == 84 {
+        // The padding, then the next finetune's table (past the last,
+        // more padding).
+        let next = (finetune & 15) + 1;
+        if target == 84 || next == 16 {
             return 65536 * 4;
         }
-        target -= 37;
+        return protracker_period((target - 37).clamp(0, 119), next, own);
     }
     protracker_period(target.clamp(0, 119), finetune, own)
 }
@@ -2298,6 +2301,12 @@ mod tests {
         assert_eq!(protracker_period(72, 1, false), 850);
         // Finetune 0 keeps the six-octave table.
         assert_eq!(protracker_period(48, 0, true), 856 * 4);
+        // An arpeggio off the top of finetune 0's table reads on into
+        // finetune 1's; off the last finetune's, into padding.
+        assert_eq!(protracker_arpeggio(113 * 4, 1, 0, true, true), 65536 * 4);
+        assert_eq!(protracker_arpeggio(113 * 4, 2, 0, true, true), 850 * 4);
+        assert_eq!(protracker_arpeggio(113 * 4, 3, 0, true, true), 802 * 4);
+        assert_eq!(protracker_arpeggio(protracker_period(83, -1, true), 2, -1, true, true), 65536 * 4);
     }
 
     #[test]
