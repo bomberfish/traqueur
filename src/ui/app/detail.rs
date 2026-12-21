@@ -17,7 +17,7 @@ fn size_text(bytes: u64) -> String {
 }
 
 impl Traqueur {
-    pub(super) fn render_detail(&self, playhead: u64, t: &Theme, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_detail(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
         let track = self.track.clone();
         let tab = self.tab;
 
@@ -57,21 +57,14 @@ impl Traqueur {
             (Some(track), DetailTab::Message) => self.render_message(track, t).into_any_element(),
         };
 
-        let mut pane = div()
+        div()
             .flex()
             .flex_col()
-            .flex_none()
-            .h_full()
+            .size_full()
             .bg(t.bg)
             .child(tabs)
             .child(div().flex_none().h(px(1.)).bg(t.border))
-            .child(div().flex().flex_col().flex_1().min_h_0().child(content));
-        if self.cfg.config.ui.master {
-            pane = pane
-                .child(div().flex_none().h(px(1.)).bg(t.border))
-                .child(self.render_master(playhead, t));
-        }
-        pane
+            .child(div().flex().flex_col().flex_1().min_h_0().child(content))
     }
 
     fn render_info(&self, track: &Arc<TrackInfo>, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use gpui::{
-    App, Bounds, ClipboardItem, Context, Div, DragMoveEvent, ExternalPaths, FocusHandle, Focusable,
+    App, Bounds, ClipboardItem, Context, Div, DragMoveEvent, Entity, ExternalPaths, FocusHandle, Focusable,
     Hsla, KeyBinding, MouseButton, PathPromptOptions, Pixels, ScrollStrategy, SharedString,
     UniformListScrollHandle, Window, actions, div, prelude::*, px,
 };
@@ -164,6 +164,33 @@ impl Render for DragGhost {
     }
 }
 
+/// The playlist or the details pane as a view of its own, so that GPUI keeps
+/// its layout and paint from one frame to the next. While a song plays the
+/// window redraws at the display's rate, and these panes are the same in
+/// almost every one of those frames.
+///
+/// The pane is still built by `Traqueur`, which notifies it when what it
+/// shows has changed (see `refresh_panes`).
+struct PaneView {
+    owner: gpui::WeakEntity<Traqueur>,
+    pane: Pane,
+}
+
+impl Render for PaneView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pane = self.pane;
+        self.owner
+            .update(cx, |this, cx| {
+                let t = Theme::get(cx).clone();
+                match pane {
+                    Pane::Sidebar => this.render_sidebar(&t, cx),
+                    _ => this.render_detail(&t, cx),
+                }
+            })
+            .unwrap_or_else(|_| div())
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DetailTab {
     Info,
@@ -297,6 +324,13 @@ pub struct Traqueur {
     exporting: Option<Arc<std::sync::atomic::AtomicU32>>,
     frames: FrameMeter,
     debug_at: Option<Instant>,
+    sidebar_view: Entity<PaneView>,
+    detail_view: Entity<PaneView>,
+    /// Digests of what each cached pane last showed.
+    sidebar_shown: u64,
+    detail_shown: u64,
+    /// Bumped whenever the theme or layout settings change.
+    look: u64,
 }
 
 /// Counts frames drawn per second.
@@ -344,6 +378,10 @@ impl Traqueur {
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0x9e37_79b9_7f4a_7c15, |elapsed| elapsed.as_nanos() as u64 | 1);
+
+        let owner = cx.entity().downgrade();
+        let sidebar_view = cx.new(|_| PaneView { owner: owner.clone(), pane: Pane::Sidebar });
+        let detail_view = cx.new(|_| PaneView { owner, pane: Pane::Detail });
 
         let mut this = Traqueur {
             focus: cx.focus_handle(),
@@ -406,6 +444,11 @@ impl Traqueur {
             exporting: None,
             frames: FrameMeter::default(),
             debug_at: None,
+            sidebar_view,
+            detail_view,
+            sidebar_shown: 0,
+            detail_shown: 0,
+            look: 0,
         };
 
         this.apply_config(cx);
@@ -478,6 +521,7 @@ impl Traqueur {
             }
         }
         cx.set_global(theme);
+        self.look += 1;
         for problem in problems {
             self.error(problem);
         }
@@ -1009,6 +1053,52 @@ impl Traqueur {
         (playhead.saturating_sub(self.row_start) as f32 / length as f32).clamp(0.0, 1.0)
     }
 
+    /// Rebuilds a cached pane only when something it shows has changed.
+    fn refresh_panes(&mut self, cx: &mut Context<Self>) {
+        use std::hash::{Hash, Hasher};
+        let digest = |write: &dyn Fn(&mut std::collections::hash_map::DefaultHasher)| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            write(&mut hasher);
+            hasher.finish()
+        };
+
+        let sidebar = digest(&|hasher| {
+            self.look.hash(hasher);
+            self.playlist.len().hash(hasher);
+            self.current.hash(hasher);
+            self.is_playing().hash(hasher);
+            for entry in &self.playlist {
+                entry.failed.hash(hasher);
+                entry.probe.as_ref().map(|probe| probe.duration.to_bits()).hash(hasher);
+            }
+        });
+        if sidebar != self.sidebar_shown {
+            self.sidebar_shown = sidebar;
+            self.sidebar_view.update(cx, |_, cx| cx.notify());
+        }
+
+        let detail = digest(&|hasher| {
+            self.look.hash(hasher);
+            self.track.as_ref().map(|track| track.generation).hash(hasher);
+            (self.tab as u8).hash(hasher);
+            self.tempo.to_bits().hash(hasher);
+            self.pitch_semitones.hash(hasher);
+            self.mutes.hash(hasher);
+            self.exporting.is_some().hash(hasher);
+            // The name lists light up as notes trigger: follow the flashes
+            // coarsely, and only while one of those lists is showing.
+            if matches!(self.tab, DetailTab::Samples | DetailTab::Instruments) {
+                for flash in &self.visuals.borrow().flash {
+                    ((flash * 12.0) as u8).hash(hasher);
+                }
+            }
+        });
+        if detail != self.detail_shown {
+            self.detail_shown = detail;
+            self.detail_view.update(cx, |_, cx| cx.notify());
+        }
+    }
+
     // ---- debug hooks -----------------------------------------------------------
 
     /// Debug builds read `TRAQUEUR_DEBUG` and put the UI into a state a few
@@ -1466,9 +1556,11 @@ impl Render for Traqueur {
 
         let ui = self.cfg.config.ui.clone();
         let mut main = div().flex().flex_1().min_h_0().w_full();
+        self.refresh_panes(cx);
         if ui.sidebar {
+            let style = gpui::StyleRefinement::default().flex_none().h_full().w(px(ui.sidebar_width.clamp(140., 600.)));
             main = main
-                .child(self.render_sidebar(&t, cx).w(px(ui.sidebar_width.clamp(140., 600.))))
+                .child(gpui::AnyView::from(self.sidebar_view.clone()).cached(style))
                 .child(self.resize_handle(Pane::Sidebar, &t));
         }
         let mut centre = div().flex().flex_col().flex_1().min_w_0().h_full();
@@ -1494,9 +1586,22 @@ impl Render for Traqueur {
         }
         main = main.child(centre);
         if ui.detail {
-            main = main
-                .child(self.resize_handle(Pane::Detail, &t))
-                .child(self.render_detail(playhead, &t, cx).w(px(ui.detail_width.clamp(200., 700.))));
+            let style = gpui::StyleRefinement::default().flex_1().min_h_0().w_full();
+            let mut column = div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .h_full()
+                .w(px(ui.detail_width.clamp(200., 700.)))
+                .child(gpui::AnyView::from(self.detail_view.clone()).cached(style));
+            // The master visuals move every frame, so they stay out of the
+            // cached pane.
+            if ui.master {
+                column = column
+                    .child(div().flex_none().h(px(1.)).bg(t.border))
+                    .child(self.render_master(playhead, &t));
+            }
+            main = main.child(self.resize_handle(Pane::Detail, &t)).child(column);
         }
 
         let drop_tint = {

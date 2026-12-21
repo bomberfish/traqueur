@@ -587,18 +587,22 @@ impl Player {
                 state.pan = (state.pan + step).clamp(0, 255);
             }
             Fx::Arpeggio(p) => {
-                state.arpeggio_semitones = match tick % 3 {
+                // FastTracker counts its ticks down, which turns the usual
+                // base, x, y cycle around.
+                let step = if format == Format::Xm { self.speed.saturating_sub(tick) % 3 } else { tick % 3 };
+                state.arpeggio_semitones = match step {
                     1 => (p >> 4) as i32,
                     2 => (p & 15) as i32,
                     _ => 0,
                 };
             }
             Fx::NoteCut(at) => {
-                if tick == at as u32 {
+                // Impulse Tracker treats a cut on tick 0 as one on tick 1.
+                if tick == (at as u32).max(1) {
                     state.volume = 0;
                 }
             }
-            Fx::Tempo(p) if p < 0x20 => {
+            Fx::Tempo(p) if p < 0x20 && format == Format::It => {
                 // Impulse Tracker: T0x slides the tempo down, T1x up.
                 let step = (p & 15) as i32;
                 let tempo = self.tempo as i32 + if p & 0x10 != 0 { step } else { -step };

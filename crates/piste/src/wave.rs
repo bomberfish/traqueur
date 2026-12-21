@@ -18,7 +18,10 @@ pub(crate) const GUARD_AFTER: usize = 8;
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Wave {
     /// `GUARD_BEFORE` frames, the playable frames, `GUARD_AFTER` frames.
+    /// For a stereo sample this is the left channel.
     pub data: Vec<i16>,
+    /// The right channel laid out the same way; empty for a mono sample.
+    pub right: Vec<i16>,
     /// Playable frames when the wave does not loop.
     pub end: u32,
     /// The loop, in playable frames; `loop_end == 0` when there is none.
@@ -35,6 +38,19 @@ impl Wave {
         self.loop_end > self.loop_start
     }
 
+    pub fn is_stereo(&self) -> bool {
+        !self.right.is_empty()
+    }
+
+    /// Lays out a sample's channels with `loop_` applied.
+    fn build_stereo(left: &[i16], right: &[i16], loop_: Loop) -> Wave {
+        let mut wave = Wave::build(left, loop_);
+        if right.len() == left.len() && !right.is_empty() {
+            wave.right = Wave::build(right, loop_).data;
+        }
+        wave
+    }
+
     /// Lays out `frames` with `loop_` applied. Frames after a loop's end are
     /// never reached, so they are dropped.
     fn build(frames: &[i16], loop_: Loop) -> Wave {
@@ -49,7 +65,7 @@ impl Wave {
             data.extend(std::iter::repeat_n(first, GUARD_BEFORE));
             data.extend_from_slice(frames);
             data.extend(std::iter::repeat_n(0, GUARD_AFTER));
-            return Wave { data, end: length, loop_start: 0, loop_end: 0 };
+            return Wave { data, right: Vec::new(), end: length, loop_start: 0, loop_end: 0 };
         }
 
         // The loop as it plays, as a forward run of frames.
@@ -76,7 +92,7 @@ impl Wave {
         for index in 0..GUARD_AFTER {
             data.push(unrolled[index % loop_len]);
         }
-        Wave { data, end: start + loop_len as u32, loop_start: start, loop_end: start + loop_len as u32 }
+        Wave { data, right: Vec::new(), end: start + loop_len as u32, loop_start: start, loop_end: start + loop_len as u32 }
     }
 }
 
@@ -100,10 +116,11 @@ impl Prepared {
     /// held once.
     pub fn take(sample: &mut Sample) -> Prepared {
         let frames = std::mem::take(&mut sample.data);
+        let right = std::mem::take(&mut sample.right);
         let length = frames.len() as u32;
-        let main = Wave::build(&frames, sample.loop_);
+        let main = Wave::build_stereo(&frames, &right, sample.loop_);
         let sustain_valid = sample.sustain.is_active() && sample.sustain.end <= length;
-        let sustain = sustain_valid.then(|| Wave::build(&frames, sample.sustain));
+        let sustain = sustain_valid.then(|| Wave::build_stereo(&frames, &right, sample.sustain));
         Prepared { main, sustain, sustain_loop: if sustain_valid { sample.sustain } else { Loop::default() }, frames: length }
     }
 
@@ -168,6 +185,22 @@ mod tests {
     fn a_loop_from_zero_is_preceded_by_its_own_tail() {
         let wave = Wave::build(&frames(), Loop { kind: LoopKind::Forward, start: 0, end: 3 });
         assert_eq!(&wave.data[..GUARD_BEFORE], &[2, 0, 1, 2]);
+    }
+
+    #[test]
+    fn stereo_samples_keep_both_channels() {
+        let mut sample = Sample {
+            data: frames(),
+            right: frames().iter().map(|frame| -frame).collect(),
+            loop_: Loop { kind: LoopKind::PingPong, start: 2, end: 5 },
+            ..Sample::default()
+        };
+        let prepared = Prepared::take(&mut sample);
+        assert!(prepared.main.is_stereo());
+        assert_eq!(prepared.main.right.len(), prepared.main.data.len());
+        let (left, right) = (&prepared.main.data[GUARD_BEFORE..], &prepared.main.right[GUARD_BEFORE..]);
+        assert_eq!(&left[..8], &[0, 1, 2, 3, 4, 4, 3, 2]);
+        assert_eq!(&right[..8], &[0, -1, -2, -3, -4, -4, -3, -2]);
     }
 
     #[test]

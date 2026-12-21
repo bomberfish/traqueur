@@ -9,6 +9,65 @@ pub(crate) const OCTAVE_PERIODS: [u32; 12] = [1712, 1616, 1524, 1440, 1356, 1280
 /// The clock all Amiga-style periods divide: 8363 Hz at period 1712.
 pub(crate) const PERIOD_CLOCK: f64 = 14_317_056.0;
 
+/// The same for MOD files, which play at a PAL Amiga's rate: 8287 Hz at
+/// period 1712 (ProTracker's 428).
+pub(crate) const PAL_CLOCK: f64 = 3_546_895.0 * 4.0;
+
+/// ProTracker's periods at finetune 0 over six octaves, from two octaves
+/// below its own lowest. Each octave was rounded on its own, so they are
+/// not exact halves of one another.
+pub(crate) const PROTRACKER_NOTES: [u16; 72] = [
+    1712, 1616, 1524, 1440, 1356, 1280, 1208, 1140, 1076, 1016, 960, 907, 856, 808, 762, 720, 678, 640, 604,
+    570, 538, 508, 480, 453, 428, 404, 381, 360, 339, 320, 302, 285, 269, 254, 240, 226, 214, 202, 190, 180,
+    170, 160, 151, 143, 135, 127, 120, 113, 107, 101, 95, 90, 85, 80, 75, 71, 67, 63, 60, 56, 53, 50, 47, 45,
+    42, 40, 37, 35, 33, 31, 30, 28,
+];
+
+/// ProTracker's period tables for one octave, doubled, at each finetune:
+/// rows 0..=7 are finetunes 0..=7 and rows 8..=15 are -8..=-1.
+pub(crate) const PROTRACKER_PERIODS: [[u16; 12]; 16] = [
+    [1712, 1616, 1524, 1440, 1356, 1280, 1208, 1140, 1076, 1016, 960, 907],
+    [1700, 1604, 1514, 1430, 1348, 1274, 1202, 1134, 1070, 1010, 954, 900],
+    [1688, 1592, 1504, 1418, 1340, 1264, 1194, 1126, 1064, 1004, 948, 894],
+    [1676, 1582, 1492, 1408, 1330, 1256, 1184, 1118, 1056, 996, 940, 888],
+    [1664, 1570, 1482, 1398, 1320, 1246, 1176, 1110, 1048, 990, 934, 882],
+    [1652, 1558, 1472, 1388, 1310, 1238, 1168, 1102, 1040, 982, 926, 874],
+    [1640, 1548, 1460, 1378, 1302, 1228, 1160, 1094, 1032, 974, 920, 868],
+    [1628, 1536, 1450, 1368, 1292, 1220, 1150, 1086, 1026, 968, 914, 862],
+    [1814, 1712, 1616, 1524, 1440, 1356, 1280, 1208, 1140, 1076, 1016, 960],
+    [1800, 1700, 1604, 1514, 1430, 1350, 1272, 1202, 1134, 1070, 1010, 954],
+    [1788, 1688, 1592, 1504, 1418, 1340, 1264, 1194, 1126, 1064, 1004, 948],
+    [1774, 1676, 1582, 1492, 1408, 1330, 1256, 1184, 1118, 1056, 996, 940],
+    [1762, 1664, 1570, 1482, 1398, 1320, 1246, 1176, 1110, 1048, 988, 934],
+    [1750, 1652, 1558, 1472, 1388, 1310, 1238, 1168, 1102, 1040, 982, 926],
+    [1736, 1640, 1548, 1460, 1378, 1302, 1228, 1160, 1094, 1032, 974, 920],
+    [1724, 1628, 1536, 1450, 1368, 1292, 1220, 1150, 1086, 1026, 968, 914],
+];
+
+/// FastTracker 2's Amiga period table: an octave in steps of an eighth of a
+/// semitone, starting one semitone below C so finetune can reach down.
+pub(crate) const FASTTRACKER_PERIODS: [u16; 104] = [
+    907, 900, 894, 887, 881, 875, 868, 862, 856, 850, 844, 838, 832, 826, 820, 814, 808, 802, 796, 791, 785,
+    779, 774, 768, 762, 757, 752, 746, 741, 736, 730, 725, 720, 715, 709, 704, 699, 694, 689, 684, 678, 675,
+    670, 665, 660, 655, 651, 646, 640, 636, 632, 628, 623, 619, 614, 610, 604, 601, 597, 592, 588, 584, 580,
+    575, 570, 567, 563, 559, 555, 551, 547, 543, 538, 535, 532, 528, 524, 520, 516, 513, 508, 505, 502, 498,
+    494, 491, 487, 484, 480, 477, 474, 470, 467, 463, 460, 457, 453, 450, 447, 443, 440, 437, 434, 431,
+];
+
+/// The period of FastTracker note `real` (0 is C-0) at `finetune`
+/// (-128..=127) when the song uses Amiga periods.
+pub(crate) fn fasttracker_period(real: i32, finetune: i32) -> i32 {
+    let note = real.max(0);
+    let octave = (note / 12) as u32;
+    let base = (note % 12) * 8;
+    let index = (base + finetune / 16 + 8).clamp(0, 103);
+    let neighbour = if finetune < 0 { (index - 1).max(0) } else { (index + 1).min(103) };
+    let fraction = finetune & 15;
+    let low = FASTTRACKER_PERIODS[index as usize] as i32 * (16 - fraction);
+    let high = FASTTRACKER_PERIODS[neighbour as usize] as i32 * fraction;
+    ((low + high) << 1) >> octave.min(20)
+}
+
 /// One cycle of a sine in 256 steps, amplitude 127.
 pub(crate) fn sine(position: u8) -> i32 {
     static TABLE: OnceLock<[i8; 256]> = OnceLock::new();
@@ -137,6 +196,17 @@ pub(crate) fn sinc() -> &'static Sinc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fasttracker_periods() {
+        // C-4 with no finetune is the 8363 Hz period.
+        assert_eq!(fasttracker_period(48, 0), 1712);
+        assert_eq!(fasttracker_period(60, 0), 856);
+        assert_eq!(fasttracker_period(36, 0), 3424);
+        // Finetune moves towards the neighbouring notes.
+        assert!(fasttracker_period(48, 64) < 1712 && fasttracker_period(48, 64) > fasttracker_period(49, 0));
+        assert!(fasttracker_period(48, -64) > 1712);
+    }
 
     #[test]
     fn sine_is_a_sine() {

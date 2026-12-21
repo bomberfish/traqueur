@@ -53,6 +53,29 @@ fn wrap(wave: &Wave, position: &mut u64) -> bool {
 /// values. Returns how many frames were produced before the wave ran out;
 /// the rest of `out` is zeroed.
 pub(crate) fn resample(wave: &Wave, cursor: &mut Cursor, interpolation: Interpolation, out: &mut [f32]) -> usize {
+    resample_channel(wave, &wave.data, cursor, interpolation, out)
+}
+
+/// Resamples both channels of a stereo wave from the same cursor.
+pub(crate) fn resample_stereo(
+    wave: &Wave,
+    cursor: &mut Cursor,
+    interpolation: Interpolation,
+    left: &mut [f32],
+    right: &mut [f32],
+) -> usize {
+    let mut twin = *cursor;
+    resample_channel(wave, &wave.right, &mut twin, interpolation, right);
+    resample_channel(wave, &wave.data, cursor, interpolation, left)
+}
+
+fn resample_channel(
+    wave: &Wave,
+    data: &[i16],
+    cursor: &mut Cursor,
+    interpolation: Interpolation,
+    out: &mut [f32],
+) -> usize {
     let mut produced = 0;
     let limit = (if wave.loops() { wave.loop_end } else { wave.end } as u64) << FRAC_BITS;
     let increment = cursor.increment;
@@ -69,7 +92,6 @@ pub(crate) fn resample(wave: &Wave, cursor: &mut Cursor, interpolation: Interpol
         };
         let segment = &mut out[produced..produced + room];
         let mut position = cursor.position;
-        let data = wave.data.as_slice();
 
         match interpolation {
             Interpolation::Nearest => {
@@ -232,6 +254,47 @@ pub(crate) fn accumulate(source: &[f32], gains: &mut Gains, left: &mut [f32], ri
     }
 }
 
+/// Adds a stereo source into the output: each side of the sample goes to
+/// its own side of the mix, scaled by that side's gain.
+pub(crate) fn accumulate_stereo(
+    source_left: &[f32],
+    source_right: &[f32],
+    gains: &mut Gains,
+    left: &mut [f32],
+    right: &mut [f32],
+    tap: Option<&mut [f32]>,
+) {
+    let frames = source_left.len().min(source_right.len()).min(left.len()).min(right.len());
+    let ramped = (gains.ramp as usize).min(frames);
+    let steps = gains.ramp.max(1) as f32;
+    let step_left = if ramped > 0 { (gains.target_left - gains.left) / steps } else { 0.0 };
+    let step_right = if ramped > 0 { (gains.target_right - gains.right) / steps } else { 0.0 };
+    let (mut gain_left, mut gain_right) = (gains.left, gains.right);
+    let mut tap = tap;
+    for index in 0..frames {
+        let (from_left, from_right) = (source_left[index] * gain_left, source_right[index] * gain_right);
+        left[index] += from_left;
+        right[index] += from_right;
+        if let Some(tap) = tap.as_deref_mut() {
+            tap[index] += (from_left + from_right) * 0.5;
+        }
+        if index < ramped {
+            gain_left += step_left;
+            gain_right += step_right;
+        }
+    }
+    if ramped > 0 {
+        gains.ramp -= ramped as u32;
+        if gains.ramp == 0 {
+            gains.left = gains.target_left;
+            gains.right = gains.target_right;
+        } else {
+            gains.left = gain_left;
+            gains.right = gain_right;
+        }
+    }
+}
+
 /// Impulse Tracker's resonant low-pass filter: a two-pole IIR.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Filter {
@@ -241,6 +304,9 @@ pub(crate) struct Filter {
     b1: f32,
     y1: f32,
     y2: f32,
+    /// History for the right channel of a stereo sample.
+    right_y1: f32,
+    right_y2: f32,
 }
 
 impl Filter {
@@ -267,6 +333,15 @@ impl Filter {
     pub fn reset(&mut self) {
         self.y1 = 0.0;
         self.y2 = 0.0;
+    }
+
+    /// Filters the right channel of a stereo sample with its own history.
+    pub fn process_right(&mut self, samples: &mut [f32]) {
+        std::mem::swap(&mut self.y1, &mut self.right_y1);
+        std::mem::swap(&mut self.y2, &mut self.right_y2);
+        self.process(samples);
+        std::mem::swap(&mut self.y1, &mut self.right_y1);
+        std::mem::swap(&mut self.y2, &mut self.right_y2);
     }
 
     pub fn process(&mut self, samples: &mut [f32]) {
@@ -339,6 +414,30 @@ mod tests {
         let mut skipped = Cursor { position: 0, increment };
         assert!(advance(&wave, &mut skipped, 333));
         assert_eq!(played.position, skipped.position);
+    }
+
+    #[test]
+    fn stereo_waves_keep_their_sides_apart() {
+        let mut sample = Sample {
+            data: vec![1000; 16],
+            right: vec![-3000; 16],
+            ..Sample::default()
+        };
+        let wave = Prepared::take(&mut sample).main;
+        let mut cursor = Cursor { position: 0, increment: 1 << FRAC_BITS };
+        let (mut from_left, mut from_right) = (vec![0.0; 8], vec![0.0; 8]);
+        let produced = resample_stereo(&wave, &mut cursor, Interpolation::Linear, &mut from_left, &mut from_right);
+        assert_eq!(produced, 8);
+        assert_eq!(cursor.position, 8 << FRAC_BITS);
+        assert_eq!(from_left[4], 1000.0);
+        assert_eq!(from_right[4], -3000.0);
+
+        let mut gains = Gains { left: 1.0, right: 0.5, target_left: 1.0, target_right: 0.5, ramp: 0 };
+        let (mut left, mut right, mut tap) = (vec![0.0; 8], vec![0.0; 8], vec![0.0; 8]);
+        accumulate_stereo(&from_left, &from_right, &mut gains, &mut left, &mut right, Some(&mut tap));
+        assert_eq!(left[4], 1000.0);
+        assert_eq!(right[4], -1500.0);
+        assert_eq!(tap[4], -250.0);
     }
 
     #[test]

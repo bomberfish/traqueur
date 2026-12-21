@@ -60,14 +60,7 @@ impl Traqueur {
             .into_any_element()
         };
 
-        div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .h_full()
-            .bg(t.bg)
-            .child(header)
-            .child(body)
+        div().flex().flex_col().size_full().bg(t.bg).child(header).child(body)
     }
 
     fn render_entry(&self, index: usize, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {

@@ -20,7 +20,9 @@ use crate::module::{
     ORDER_END, ORDER_SKIP, Sample, VolCmd,
 };
 use crate::song::Song;
-use crate::tables::{OCTAVE_PERIODS, PERIOD_CLOCK};
+use crate::tables::{
+    OCTAVE_PERIODS, PAL_CLOCK, PERIOD_CLOCK, PROTRACKER_NOTES, PROTRACKER_PERIODS, fasttracker_period,
+};
 
 /// Voices kept beyond one per channel, for notes still ringing after their
 /// channel has moved on (new-note actions, fade-outs).
@@ -149,13 +151,16 @@ pub struct Player {
     ended: bool,
     /// The row at `order`, `row` has been started.
     row_started: bool,
+    /// Its last tick has been processed; the next tick moves on.
+    row_done: bool,
 
     channels: Vec<Channel>,
     /// One foreground voice per channel, then the background pool.
     voices: Vec<Voice>,
     scratch: Vec<f32>,
+    /// The right channel of a stereo sample being mixed.
+    scratch_right: Vec<f32>,
     frames_left: u32,
-    tick_remainder: f64,
     /// Song time in seconds: nominal, so unaffected by the tempo factor.
     seconds: f64,
     random: u32,
@@ -190,11 +195,12 @@ impl Player {
             visited: Vec::new(),
             ended: false,
             row_started: false,
+            row_done: false,
             channels: Vec::new(),
             voices: Vec::new(),
             scratch: vec![0.0; CHUNK],
+            scratch_right: vec![0.0; CHUNK],
             frames_left: 0,
-            tick_remainder: 0.0,
             seconds: 0.0,
             random: 0x1234_5678,
             audition: None,
@@ -346,8 +352,8 @@ impl Player {
         self.loop_jump = None;
         self.ended = false;
         self.row_started = false;
+        self.row_done = false;
         self.frames_left = 0;
-        self.tick_remainder = 0.0;
         self.seconds = 0.0;
         self.audition = None;
         self.visited = module.orders.iter().map(|_| Vec::new()).collect();
@@ -452,10 +458,6 @@ impl Player {
                 }
                 continue;
             }
-            let produced = mixer::resample(wave, &mut voice.cursor, self.interpolation, scratch);
-            if voice.filter.enabled {
-                voice.filter.process(scratch);
-            }
             let tap = match taps.as_deref_mut() {
                 Some(taps) if voice.channel < channels => {
                     let start = voice.channel * stride + offset;
@@ -463,7 +465,23 @@ impl Player {
                 }
                 _ => None,
             };
-            mixer::accumulate(scratch, &mut voice.gains, left, right, tap);
+            let produced = if wave.is_stereo() {
+                let other = &mut self.scratch_right[..count];
+                let produced = mixer::resample_stereo(wave, &mut voice.cursor, self.interpolation, scratch, other);
+                if voice.filter.enabled {
+                    voice.filter.process(scratch);
+                    voice.filter.process_right(other);
+                }
+                mixer::accumulate_stereo(scratch, other, &mut voice.gains, left, right, tap);
+                produced
+            } else {
+                let produced = mixer::resample(wave, &mut voice.cursor, self.interpolation, scratch);
+                if voice.filter.enabled {
+                    voice.filter.process(scratch);
+                }
+                mixer::accumulate(scratch, &mut voice.gains, left, right, tap);
+                produced
+            };
             if produced < count {
                 voice.active = false;
             }
@@ -499,6 +517,9 @@ impl Player {
         let song = self.song.clone();
         let module = &song.module;
 
+        if std::mem::take(&mut self.row_done) {
+            self.finish_row(module);
+        }
         if !self.row_started {
             if !self.begin_row(module) {
                 self.ended = true;
@@ -511,18 +532,17 @@ impl Player {
         }
         self.update_voices(&song);
 
-        // Tempo is beats per minute at 24 ticks per beat.
+        // Tempo is beats per minute at 24 ticks per beat. A tick is a whole
+        // number of frames, as it is in the trackers themselves.
         let tempo = (self.tempo.max(1) as f64) * self.tempo_factor;
-        let exact = self.rate as f64 * 2.5 / tempo + self.tick_remainder;
-        let frames = exact.floor().max(1.0);
-        self.tick_remainder = exact - frames;
-        self.seconds += 2.5 / self.tempo.max(1) as f64;
+        let frames = (self.rate as f64 * 2.5 / tempo).floor().max(1.0);
+        self.seconds += frames / self.rate as f64 * self.tempo_factor;
 
         self.tick += 1;
         let row_ticks = self.speed * (1 + self.pattern_delay) + self.fine_delay;
-        if self.tick >= row_ticks {
-            self.finish_row(module);
-        }
+        // The row is left only when its last tick has been heard, so the
+        // position reported meanwhile is still this row's.
+        self.row_done = self.tick >= row_ticks;
         frames as u32
     }
 
@@ -630,39 +650,48 @@ impl Player {
                 if !(0..=118).contains(&real) {
                     return None;
                 }
+                // FastTracker resolves finetune to a sixteenth of a semitone.
+                let fine = (finetune >> 3) as i32;
                 if module.linear_slides {
-                    Some(7680 - real * 64 - finetune as i32 / 2)
+                    Some(7680 - real * 64 - fine * 4)
                 } else {
-                    let octaves = (real - 48) as f64 / 12.0 + finetune as f64 / 1536.0;
-                    Some((PERIOD_CLOCK / (8363.0 * 2f64.powf(octaves))).round() as i32)
+                    Some(fasttracker_period(real, fine * 8).max(1))
                 }
             }
             Format::It if module.linear_slides => Some(7680 - key * 64),
+            Format::Mod => {
+                // ProTracker's own tables: the plain one where it reaches,
+                // else the finetuned octave shifted into place.
+                if finetune == 0 && (36..108).contains(&key) {
+                    Some(PROTRACKER_NOTES[(key - 36) as usize] as i32 * 4)
+                } else {
+                    let base = PROTRACKER_PERIODS[(finetune & 15) as usize][(key % 12) as usize] as u64;
+                    Some((((base << 5) >> (key / 12)) as i32).max(1))
+                }
+            }
             _ => {
-                let base = OCTAVE_PERIODS[(key % 12) as usize] as f64;
-                let period = 8363.0 * base * 2f64.powi(5 - key / 12) / c5_speed.max(1) as f64;
-                Some(period.round().clamp(1.0, 1e9) as i32)
+                // Scream Tracker's whole-number arithmetic, remainder dropped.
+                let base = (OCTAVE_PERIODS[(key % 12) as usize] as u64) << 5;
+                let divisor = (c5_speed.max(1) as u64) << (key / 12);
+                Some((8363 * base / divisor).clamp(1, 1 << 30) as i32)
             }
         }
     }
 
     /// Playback rate in Hz for a period.
-    fn frequency(&self, module: &Module, period: i32, c5_speed: u32) -> f64 {
+    fn frequency(&self, module: &Module, period: f64, c5_speed: u32) -> f64 {
         match module.format {
-            Format::Xm if module.linear_slides => 8363.0 * 2f64.powf((4608 - period) as f64 / 768.0),
-            Format::It if module.linear_slides => c5_speed as f64 * 2f64.powf((3840 - period) as f64 / 768.0),
-            _ if period <= 0 => 0.0,
-            _ => PERIOD_CLOCK / period as f64,
+            Format::Xm if module.linear_slides => 8363.0 * 2f64.powf((4608.0 - period) / 768.0),
+            Format::It if module.linear_slides => c5_speed as f64 * 2f64.powf((3840.0 - period) / 768.0),
+            _ if period <= 0.0 => 0.0,
+            Format::Mod => PAL_CLOCK / period,
+            _ => PERIOD_CLOCK / period,
         }
     }
 
     /// A period moved by a number of semitones (up is positive).
-    fn transpose(&self, module: &Module, period: i32, semitones: f64) -> i32 {
-        if self.linear(module) {
-            period - (semitones * 64.0).round() as i32
-        } else {
-            (period as f64 * 2f64.powf(-semitones / 12.0)).round() as i32
-        }
+    fn transpose(&self, module: &Module, period: f64, semitones: f64) -> f64 {
+        if self.linear(module) { period - semitones * 64.0 } else { period * 2f64.powf(-semitones / 12.0) }
     }
 
     fn clamp_period(&self, module: &Module, period: i32) -> i32 {
@@ -1086,15 +1115,20 @@ impl Player {
             }
 
             // Pitch: period, arpeggio, envelope, automatic vibrato.
-            let mut period = voice.period;
+            let mut period = voice.period as f64;
             if voice.arpeggio != 0 {
                 period = self.transpose(module, period, voice.arpeggio as f64);
             }
             if pitch_semitones != 0.0 {
                 period = self.transpose(module, period, pitch_semitones);
             }
-            period += voice.auto_vibrato(module.format, sample, linear);
-            let period = if linear { period } else { period.max(1) };
+            // Automatic vibrato bends by a musical interval whichever way
+            // the song counts its periods.
+            let vibrato = voice.auto_vibrato(module.format, sample);
+            if vibrato != 0.0 {
+                period = self.transpose(module, period, -vibrato / 64.0);
+            }
+            let period = if linear { period } else { period.max(1.0) };
             let frequency = self.frequency(module, period, voice.c5_speed) * self.pitch_factor;
             let step = (frequency / self.rate as f64).clamp(0.0, 1024.0);
             voice.cursor.increment = (step * (1u64 << FRAC_BITS) as f64) as u64;
@@ -1209,7 +1243,7 @@ impl Player {
 /// How loud each format's mix is before the module's own mixing volume.
 fn master_gain(format: Format) -> f32 {
     match format {
-        Format::Mod => 1.0,
+        Format::Mod => 4.0 / 3.0,
         Format::S3m => 1.0,
         Format::Xm => 1.0,
         Format::It => 1.0,
@@ -1276,9 +1310,9 @@ mod tests {
         let mut player = Player::new(Song::new(module(Format::Mod, cells)), 48_000);
         let (left, produced) = render(&mut player, 48_000);
         assert_eq!(produced, 48_000);
-        // C-5 at 8363 Hz over a 64-frame cycle is 130.67 Hz.
+        // C-5 on a PAL Amiga is 8287 Hz; over a 64-frame cycle, 129.5 Hz.
         let count = crossings(&left);
-        assert!((129..=132).contains(&count), "{count} cycles");
+        assert!((128..=131).contains(&count), "{count} cycles");
         assert!(left.iter().any(|sample| sample.abs() > 0.05));
     }
 

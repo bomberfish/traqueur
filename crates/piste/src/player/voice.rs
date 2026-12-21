@@ -143,36 +143,39 @@ impl Voice {
         }
     }
 
-    /// This tick's automatic vibrato, as a change of period.
-    pub fn auto_vibrato(&mut self, format: Format, sample: &Sample, _linear: bool) -> i32 {
+    /// This tick's automatic vibrato, in sixty-fourths of a semitone;
+    /// positive lowers the pitch.
+    pub fn auto_vibrato(&mut self, format: Format, sample: &Sample) -> f64 {
         let vibrato = sample.vibrato;
-        if vibrato.depth == 0 || vibrato.rate == 0 {
-            return 0;
+        if vibrato.depth == 0 {
+            return 0.0;
         }
         let full = (vibrato.depth as u32) << 8;
         match format {
             Format::Xm => {
-                // The depth sweeps in over `sweep` ticks.
-                self.vibrato_depth = if vibrato.sweep == 0 {
-                    full
-                } else {
-                    (self.vibrato_depth + full / vibrato.sweep as u32).min(full)
-                };
-                let position = self.vibrato_position;
-                self.vibrato_position = position.wrapping_add(vibrato.rate);
+                // The depth sweeps in over `sweep` ticks, for as long as the
+                // key is held.
+                if vibrato.sweep == 0 {
+                    self.vibrato_depth = full;
+                } else if !self.key_off {
+                    self.vibrato_depth = (self.vibrato_depth + full / vibrato.sweep as u32).min(full);
+                }
+                self.vibrato_position = self.vibrato_position.wrapping_add(vibrato.rate);
+                let position = self.vibrato_position as i32;
+                // FastTracker's tables: the sine starts downwards.
                 let value = match vibrato.waveform & 3 {
-                    0 => sine(position) / 2,
+                    0 => -sine(self.vibrato_position) / 2,
                     1 => {
-                        if position < 128 {
+                        if position > 127 {
                             64
                         } else {
                             -64
                         }
                     }
-                    2 => 64 - (position as i32 + 1) / 2,
-                    _ => (position as i32 + 1) / 2 - 64,
+                    2 => (((position >> 1) + 64) & 127) - 64,
+                    _ => ((64 - (position >> 1)) & 127) - 64,
                 };
-                (value * self.vibrato_depth as i32) >> 14
+                (value * self.vibrato_depth as i32) as f64 / 16384.0
             }
             Format::It => {
                 self.vibrato_depth = (self.vibrato_depth + vibrato.sweep as u32).min(full);
@@ -192,9 +195,9 @@ impl Voice {
                     _ => ((position as i32).wrapping_mul(73) & 127) - 64,
                 };
                 // Positive raises the pitch, which is a smaller period.
-                -((value * self.vibrato_depth as i32) >> 14)
+                -((value * self.vibrato_depth as i32) as f64) / 16384.0
             }
-            _ => 0,
+            _ => 0.0,
         }
     }
 }

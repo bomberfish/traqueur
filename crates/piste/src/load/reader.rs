@@ -168,7 +168,7 @@ pub struct Pcm {
     pub delta: bool,
     pub big_endian: bool,
     /// Two channels: `Some(true)` interleaved, `Some(false)` left block
-    /// then right block. Stereo is mixed down to mono.
+    /// then right block.
     pub stereo: Option<bool>,
 }
 
@@ -180,9 +180,11 @@ impl Pcm {
             .saturating_mul(if self.stereo.is_some() { 2 } else { 1 })
     }
 
-    /// Decodes up to `frames` frames from `bytes` into 16-bit mono. If
-    /// `bytes` is short the result is padded with silence to `frames`.
-    pub fn decode(&self, bytes: &[u8], frames: usize) -> Vec<i16> {
+    /// Decodes up to `frames` frames from `bytes` into 16-bit values: the
+    /// left (or only) channel, and the right channel, which is empty for
+    /// mono data. If `bytes` is short the result is padded with silence to
+    /// `frames`.
+    pub fn decode(&self, bytes: &[u8], frames: usize) -> (Vec<i16>, Vec<i16>) {
         let width = if self.bits16 { 2 } else { 1 };
         let channels = if self.stereo.is_some() { 2 } else { 1 };
         // One channel's values, starting at `offset` and `stride` bytes apart.
@@ -223,15 +225,9 @@ impl Pcm {
         };
 
         match self.stereo {
-            None => channel(0, width),
-            Some(interleaved) => {
-                let (left, right) = if interleaved {
-                    (channel(0, width * channels), channel(width, width * channels))
-                } else {
-                    (channel(0, width), channel(frames * width, width))
-                };
-                left.iter().zip(&right).map(|(l, r)| ((*l as i32 + *r as i32) / 2) as i16).collect()
-            }
+            None => (channel(0, width), Vec::new()),
+            Some(true) => (channel(0, width * channels), channel(width, width * channels)),
+            Some(false) => (channel(0, width), channel(frames * width, width)),
         }
     }
 }
@@ -259,18 +255,26 @@ mod tests {
 
     #[test]
     fn pcm_decoding() {
+        let mono = |pcm: Pcm, bytes: &[u8], frames: usize| pcm.decode(bytes, frames).0;
         let pcm8 = Pcm::default();
-        assert_eq!(pcm8.decode(&[0x7F, 0x80, 0x01], 4), vec![0x7F00, -0x8000, 0x0100, 0]);
+        assert_eq!(mono(pcm8, &[0x7F, 0x80, 0x01], 4), vec![0x7F00, -0x8000, 0x0100, 0]);
         let unsigned8 = Pcm { unsigned: true, ..Pcm::default() };
-        assert_eq!(unsigned8.decode(&[0x80, 0xFF, 0x00], 3), vec![0, 0x7F00, -0x8000]);
+        assert_eq!(mono(unsigned8, &[0x80, 0xFF, 0x00], 3), vec![0, 0x7F00, -0x8000]);
         let delta8 = Pcm { delta: true, ..Pcm::default() };
-        assert_eq!(delta8.decode(&[1, 1, 0xFE], 3), vec![0x0100, 0x0200, 0]);
+        assert_eq!(mono(delta8, &[1, 1, 0xFE], 3), vec![0x0100, 0x0200, 0]);
         let le16 = Pcm { bits16: true, ..Pcm::default() };
-        assert_eq!(le16.decode(&[0x34, 0x12, 0xFF, 0xFF], 2), vec![0x1234, -1]);
+        assert_eq!(mono(le16, &[0x34, 0x12, 0xFF, 0xFF], 2), vec![0x1234, -1]);
         let delta16 = Pcm { bits16: true, delta: true, ..Pcm::default() };
-        assert_eq!(delta16.decode(&[0x10, 0x00, 0x10, 0x00], 2), vec![0x10, 0x20]);
-        let stereo = Pcm { stereo: Some(false), ..Pcm::default() };
-        assert_eq!(stereo.decode(&[0x10, 0x20, 0x30, 0x40], 2), vec![0x2000, 0x3000]);
-        assert_eq!(stereo.byte_len(2), 4);
+        assert_eq!(mono(delta16, &[0x10, 0x00, 0x10, 0x00], 2), vec![0x10, 0x20]);
+        assert!(pcm8.decode(&[1, 2], 2).1.is_empty());
+
+        let split = Pcm { stereo: Some(false), ..Pcm::default() };
+        assert_eq!(split.decode(&[0x10, 0x20, 0x30, 0x40], 2), (vec![0x1000, 0x2000], vec![0x3000, 0x4000]));
+        assert_eq!(split.byte_len(2), 4);
+        let interleaved = Pcm { stereo: Some(true), ..Pcm::default() };
+        assert_eq!(interleaved.decode(&[0x10, 0x20, 0x30, 0x40], 2), (vec![0x1000, 0x3000], vec![0x2000, 0x4000]));
+        // A stereo delta stream keeps a running value per channel.
+        let delta = Pcm { stereo: Some(false), delta: true, ..Pcm::default() };
+        assert_eq!(delta.decode(&[1, 1, 2, 2], 2), (vec![0x0100, 0x0200], vec![0x0200, 0x0400]));
     }
 }
