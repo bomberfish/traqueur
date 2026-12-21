@@ -176,7 +176,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
                         }
                         Cmd::GlobalVolume => event.param = event.param.min(0x40) * 2,
                         // Offsets count bytes, also in 16-bit samples.
-                        Cmd::Offset => {
+                        Cmd::Offset | Cmd::ReverseOffset => {
                             let wide = (event.instrument as usize).checked_sub(1).and_then(|index| bits16.get(index));
                             if wide == Some(&true) {
                                 event.param /= 2;

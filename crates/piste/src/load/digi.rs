@@ -200,8 +200,9 @@ mod tests {
             assert_eq!((cell.note, cell.instrument, cell.effect, cell.param), (61, 1, 13, 0x32));
             let cell = pattern.cells[1];
             assert_eq!((cell.note, cell.effect, cell.param), (NOTE_CUT, 0, 0));
-            // Backwards playback has no ProTracker effect.
-            assert!(pattern.cells[2].is_empty());
+            // Backwards playback has an effect of its own.
+            let cell = pattern.cells[2];
+            assert_eq!((cell.effect, cell.param), (crate::module::EFFECT_REVERSE_SAMPLE, 1));
 
             assert_eq!(module.samples.len(), 31);
             let sample = &module.samples[0];

@@ -490,6 +490,13 @@ impl Player {
             voice.sample = usize::MAX;
         }
         {
+            // Another sample plays forwards.
+            if voice.sample != sample - 1 && voice.layout != crate::wave::Layout::Forwards {
+                if let Some(old) = song.waves.get(voice.sample) {
+                    voice.cursor.position = old.turn_around(voice.cursor.position, voice.layout, crate::wave::Layout::Forwards);
+                }
+                voice.layout = crate::wave::Layout::Forwards;
+            }
             let prepared = &song.waves[sample - 1];
             let hold = prepared.sustain.is_some() && (!glide || (definition.is_some() && !was_key_off));
             let wave = if hold { prepared.sustain.as_ref().unwrap_or(&prepared.main) } else { &prepared.main };
@@ -654,6 +661,7 @@ impl Player {
             voice.instrument = state.instrument;
             voice.pattern_note = note;
             voice.in_sustain = prepared.sustain.is_some();
+            voice.layout = crate::wave::Layout::Forwards;
             voice.cursor = Cursor::default();
             voice.paula = Default::default();
             voice.audition_fade = 0;

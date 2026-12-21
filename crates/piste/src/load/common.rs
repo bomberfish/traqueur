@@ -6,7 +6,7 @@
 
 use crate::load::reader::{Pcm, Reader};
 use crate::module::{
-    Cell, EFFECT_KEY_OFF, EFFECT_NOTE_SLIDE_DOWN, EFFECT_NOTE_SLIDE_DOWN_RETRIGGER, EFFECT_NOTE_SLIDE_UP, EFFECT_NOTE_SLIDE_UP_RETRIGGER,
+    Cell, EFFECT_KEY_OFF, EFFECT_NOTE_SLIDE_DOWN, EFFECT_PLAY_BACKWARDS, EFFECT_REVERSE_OFFSET, EFFECT_NOTE_SLIDE_DOWN_RETRIGGER, EFFECT_NOTE_SLIDE_UP, EFFECT_NOTE_SLIDE_UP_RETRIGGER,
     Format, NOTE_CUT, ORDER_END, ORDER_SKIP, Pattern, VolCmd,
 };
 
@@ -192,6 +192,7 @@ fn classic(cmd: Cmd, param: u8, rules: &Rules) -> (u8, u8) {
         Cmd::ModEx => (14, param),
         Cmd::Speed => (15, param.min(0x1F)),
         Cmd::Tempo => (15, param.max(0x20)),
+        Cmd::S3mEx if !extended && matches!(param, 0x9E | 0x9F) => (EFFECT_PLAY_BACKWARDS, param & 1),
         Cmd::S3mEx => match param >> 4 {
             1 => (14, 0x30 | low),
             2 => (14, 0x50 | low),
@@ -213,6 +214,7 @@ fn classic(cmd: Cmd, param: u8, rules: &Rules) -> (u8, u8) {
         Cmd::GlobalVolSlide if extended => (17, param),
         Cmd::KeyOff if extended => (20, param),
         Cmd::KeyOff => (EFFECT_KEY_OFF, 0),
+        Cmd::ReverseOffset if !extended => (EFFECT_REVERSE_OFFSET, param),
         Cmd::EnvelopePosition if extended => (21, param),
         Cmd::PanSlide if extended => (25, param),
         Cmd::Tremor if extended => (29, param),
@@ -231,7 +233,9 @@ fn scream_tracker(cmd: Cmd, param: u8, rules: &Rules) -> (u8, u8) {
     let low = param & 15;
     let letter = |letter: u8| letter - b'@';
     match cmd {
-        Cmd::None | Cmd::Volume | Cmd::Volume8 | Cmd::ReverseOffset | Cmd::EnvelopePosition => (0, 0),
+        Cmd::None | Cmd::Volume | Cmd::Volume8 | Cmd::EnvelopePosition => (0, 0),
+        Cmd::ReverseOffset => (EFFECT_REVERSE_OFFSET, param),
+        Cmd::S3mEx if matches!(param, 0x9E | 0x9F) => (EFFECT_PLAY_BACKWARDS, param & 1),
         // On the first tick, whatever its parameter.
         Cmd::KeyOff => (EFFECT_KEY_OFF, 0),
         Cmd::Finetune => (0, 0),

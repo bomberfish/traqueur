@@ -89,6 +89,9 @@ struct Channel {
     mem_volcol_slide: u8,
     /// A tone portamento goes on after its row (see `GlideCarry`).
     glide_carries: bool,
+    /// Its note was reversed by an effect that a note on the channel or
+    /// its partner undoes.
+    reversed_until_note: bool,
     /// A note slide's speed and step, and the ticks to its next step.
     mem_note_slide: u8,
     note_slide_countdown: u8,
@@ -153,6 +156,16 @@ struct Channel {
     ft: fasttracker::State,
     /// Level for the interface's meters.
     level: [f32; 2],
+}
+
+/// Whether any of a module's effects play samples backwards, so that its
+/// samples need backwards layouts.
+pub(crate) fn plays_backwards(module: &Module) -> bool {
+    use crate::module::{EFFECT_PLAY_BACKWARDS, EFFECT_REVERSE_SAMPLE};
+    module.format != Format::Xm
+        && module.patterns.iter().any(|pattern| {
+            pattern.cells.iter().any(|cell| (EFFECT_PLAY_BACKWARDS..=EFFECT_REVERSE_SAMPLE).contains(&cell.effect))
+        })
 }
 
 /// Plays a [`Song`].
@@ -588,10 +601,7 @@ impl Player {
                 voice.active = false;
                 continue;
             };
-            let wave = match (&prepared.sustain, voice.in_sustain) {
-                (Some(sustain), true) => sustain,
-                _ => &prepared.main,
-            };
+            let wave = prepared.wave(voice.in_sustain, voice.layout);
             // A silent voice still moves, but need not be mixed.
             if voice.gains.is_silent() {
                 // Impulse Tracker's foreground notes run on to the end of
@@ -650,10 +660,7 @@ impl Player {
                 voice.active = false;
                 continue;
             };
-            let wave = match (&prepared.sustain, voice.in_sustain) {
-                (Some(sustain), true) => sustain,
-                _ => &prepared.main,
-            };
+            let wave = prepared.wave(voice.in_sustain, voice.layout);
             // Gains jump straight to where they were heading.
             voice.gains.left = voice.gains.target_left;
             voice.gains.right = voice.gains.target_right;
@@ -2300,6 +2307,63 @@ mod tests {
         assert_eq!(notes(Arpeggio::HeldFromSecond, Format::Mod), [68, 61, 65, 68, 61, 65, 65]);
         // SoundFX: base ticks leave the pitch where it was.
         assert_eq!(notes(Arpeggio::HeldSoundFx, Format::Mod), [61, 65, 68, 68, 65, 65, 65]);
+    }
+
+    #[test]
+    fn effects_that_play_backwards() {
+        use crate::module::{EFFECT_PLAY_BACKWARDS, EFFECT_REVERSE_OFFSET, EFFECT_REVERSE_SAMPLE};
+        use crate::wave::Layout;
+        let fixed = |frames: u64| frames << FRAC_BITS;
+        // An unlooped sample of 1024 frames: backwards beside its note,
+        // from its end; forwards again on the next row, where it is; the
+        // next note forwards.
+        for format in [Format::Mod, Format::S3m, Format::It] {
+            let cells = vec![
+                Cell { effect: EFFECT_PLAY_BACKWARDS, param: 1, ..note(61) },
+                effect(EFFECT_PLAY_BACKWARDS, 0),
+                note(61),
+            ];
+            let mut module = module(format, cells);
+            module.samples[0].data = vec![1000; 1024];
+            module.samples[0].loop_ = Loop::default();
+            let song = Song::new(module);
+            assert!(song.waves[0].has_reversed());
+            let mut player = Player::new(song, 48_000);
+            run(&mut player, 1);
+            assert_eq!((player.voices[0].layout, player.voices[0].cursor.position), (Layout::Backwards, 0));
+            render(&mut player, 960 * 5);
+            let played = player.voices[0].cursor.position;
+            assert!(played > 0);
+            player.next_tick();
+            let voice = &player.voices[0];
+            assert_eq!(voice.layout, Layout::Forwards, "{format:?}");
+            assert_eq!(voice.cursor.position, fixed(1023) - played);
+            run(&mut player, 6);
+            assert_eq!((player.voices[0].layout, player.voices[0].cursor.position), (Layout::Forwards, 0));
+        }
+
+        // Polytracker's offset from the end, the whole sample, loop or not.
+        let cells = vec![Cell { effect: EFFECT_REVERSE_OFFSET, param: 2, ..note(61) }];
+        let mut offset = module(Format::It, cells);
+        offset.samples[0].data = vec![1000; 1024];
+        offset.samples[0].loop_ = Loop { kind: LoopKind::Forward, start: 512, end: 1024 };
+        let mut player = Player::new(Song::new(offset), 48_000);
+        run(&mut player, 1);
+        assert_eq!((player.voices[0].layout, player.voices[0].cursor.position), (Layout::Whole, fixed(512)));
+
+        // DigiBooster's: to and fro, until a note on the other channel of
+        // the pair turns it forwards again.
+        let mut pair = module(Format::Mod, vec![Cell::default()]);
+        pair.channels = 2;
+        pair.channel_settings = vec![Default::default(); 2];
+        let silent = Cell::default();
+        let cells = vec![Cell { effect: EFFECT_REVERSE_SAMPLE, param: 1, ..note(61) }, silent, silent, note(61)];
+        pair.patterns = vec![Pattern { rows: 2, cells }];
+        let mut player = Player::new(Song::new(pair), 48_000);
+        run(&mut player, 1);
+        assert_eq!(player.voices[0].layout, Layout::Bouncing);
+        run(&mut player, 6);
+        assert_eq!(player.voices[0].layout, Layout::Forwards);
     }
 
     #[test]

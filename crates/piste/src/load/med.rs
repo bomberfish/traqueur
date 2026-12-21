@@ -1742,6 +1742,8 @@ fn effect(entry: &Entry, below: Option<&Entry>, extended: bool) -> (u8, u8) {
         },
         // "Set pitch": the note changes without starting over.
         Fx::TonePortaDuration => (EFFECT_RETUNE, 0),
+        // Backwards.
+        Fx::ExtraFinePorta if param == 0x9F => (crate::module::EFFECT_PLAY_BACKWARDS, 1),
         Fx::ExtraFinePorta if extended => (33, param),
         Fx::Midi if extended => (35, param),
         Fx::ExtraParam => (EFFECT_PARAMETER_LOW, param),

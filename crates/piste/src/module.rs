@@ -58,8 +58,9 @@ pub enum VolCmd {
 /// and IT, 1..=26 for `A-Z` and 0 for "nothing". MOD has a few more, which
 /// only converted formats use: [`EFFECT_SYNTH_PORTA`], [`EFFECT_RETUNE`],
 /// [`EFFECT_TEMPO`] and [`EFFECT_PARAMETER_LOW`]; and every family but
-/// XM's has the note slides from [`EFFECT_NOTE_SLIDE_UP`] on, and
-/// [`EFFECT_KEY_OFF`].
+/// XM's has the note slides from [`EFFECT_NOTE_SLIDE_UP`] on,
+/// [`EFFECT_KEY_OFF`], and the backwards playing from
+/// [`EFFECT_PLAY_BACKWARDS`] on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Cell {
     pub note: u8,
@@ -106,6 +107,23 @@ pub const EFFECT_NOTE_SLIDE_DOWN_RETRIGGER: u8 = 43;
 /// `Kxx` it is with a parameter of 0): releases the key on the row's
 /// first tick, after any note beside it has started.
 pub const EFFECT_KEY_OFF: u8 = 44;
+/// Effect beyond the letters, in every family but FastTracker's: the
+/// sounding note plays on backwards (parameter 1) or forwards (0) from
+/// where it is. Turned backwards at its first frame, it plays from the
+/// end of its sample (or loop) back; a sample that loops loops
+/// backwards. The channel's next note plays forwards.
+pub const EFFECT_PLAY_BACKWARDS: u8 = 45;
+/// Effect beyond the letters, in every family but FastTracker's: on every
+/// tick of the row, the sounding note plays its whole sample backwards,
+/// loop or no loop, from the parameter times 256 frames before its end
+/// (Polytracker).
+pub const EFFECT_REVERSE_OFFSET: u8 = 46;
+/// Effect beyond the letters, in every family but FastTracker's: on the
+/// row's first tick, the sounding note plays its whole sample backwards
+/// from the end, once (parameter 0) or then to and fro over all of it
+/// (any other). A note on the channel, or on the other channel of its
+/// pair (0 and 1, 2 and 3, ...), turns it forwards again (DigiBooster).
+pub const EFFECT_REVERSE_SAMPLE: u8 = 47;
 
 impl Cell {
     pub fn is_empty(&self) -> bool {

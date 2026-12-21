@@ -5,6 +5,7 @@ use super::{Player, recall};
 use crate::module::{Arpeggio, FirstTick, Format, GlideCarry, NewNoteAction, VolCmd};
 use crate::quirks::Quirk;
 use crate::song::{Song, TEMPO_UNIT};
+use crate::wave::Layout;
 use crate::tables::{IT_VOLUME_PORTA, hertz_linear_slide, hertz_slide, modplug_slide, retrigger_volume, waveform};
 
 /// An effect, whichever format wrote it.
@@ -90,6 +91,12 @@ pub(super) enum Fx {
     /// at each step or not: see
     /// [`EFFECT_NOTE_SLIDE_UP`](crate::module::EFFECT_NOTE_SLIDE_UP).
     NoteSlide { parameter: u8, up: bool, retrigger: bool },
+    /// See [`EFFECT_PLAY_BACKWARDS`](crate::module::EFFECT_PLAY_BACKWARDS).
+    PlayBackwards(bool),
+    /// See [`EFFECT_REVERSE_OFFSET`](crate::module::EFFECT_REVERSE_OFFSET).
+    ReverseOffset(u8),
+    /// See [`EFFECT_REVERSE_SAMPLE`](crate::module::EFFECT_REVERSE_SAMPLE).
+    ReverseSample(u8),
 }
 
 /// The fastest tempo an effect can ask for.
@@ -144,8 +151,12 @@ pub(super) fn decode(format: Format, effect: u8, parameter: u8) -> Fx {
         if (EFFECT_NOTE_SLIDE_UP..=EFFECT_NOTE_SLIDE_DOWN_RETRIGGER).contains(&effect) {
             return Fx::NoteSlide { parameter, up, retrigger };
         }
-        if effect == crate::module::EFFECT_KEY_OFF {
-            return Fx::KeyOff(0);
+        match effect {
+            crate::module::EFFECT_KEY_OFF => return Fx::KeyOff(0),
+            crate::module::EFFECT_PLAY_BACKWARDS => return Fx::PlayBackwards(parameter != 0),
+            crate::module::EFFECT_REVERSE_OFFSET => return Fx::ReverseOffset(parameter),
+            crate::module::EFFECT_REVERSE_SAMPLE => return Fx::ReverseSample(parameter),
+            _ => {}
         }
     }
     match format {
@@ -404,6 +415,15 @@ impl Player {
                 return;
             }
         }
+        if (1..=120).contains(&cell.note) {
+            // A note turns a sample reversed to the end forwards again, on
+            // its channel and the other of the pair.
+            for which in [channel, channel ^ 1] {
+                if self.channels.get(which).is_some_and(|state| state.reversed_until_note) {
+                    self.play_backwards(song, which, false);
+                }
+            }
+        }
         self.trigger(song, channel);
         self.first_tick(song, channel);
     }
@@ -614,6 +634,13 @@ impl Player {
         // Effects that need more than the channel's own state.
         match fx {
             Fx::KeyOff(0) => self.key_off(song, channel),
+            Fx::PlayBackwards(on) => self.play_backwards(song, channel, on),
+            Fx::ReverseOffset(p) => self.reverse_offset(song, channel, p),
+            Fx::ReverseSample(p) => {
+                let layout = if p == 0 { Layout::Whole } else { Layout::Bouncing };
+                self.reverse_whole(song, channel, layout, 0);
+                self.channels[channel].reversed_until_note = true;
+            }
             Fx::EnvelopePosition(p) => {
                 let voice = &mut self.voices[channel];
                 voice.volume_envelope.tick = p as u16;
@@ -953,6 +980,7 @@ impl Player {
                     self.key_off(song, channel);
                 }
             }
+            Fx::ReverseOffset(p) => self.reverse_offset(song, channel, p),
             Fx::NoteSlide { up, retrigger, .. } => {
                 let state = &mut self.channels[channel];
                 let due = if module.note_slides_on_first_tick {
@@ -976,6 +1004,42 @@ impl Player {
 
         let period = self.clamp_period(module, self.channels[channel].period);
         self.channels[channel].period = period;
+    }
+
+    /// Turns a channel's sounding note backwards or forwards.
+    pub(super) fn play_backwards(&mut self, song: &Song, channel: usize, on: bool) {
+        self.channels[channel].reversed_until_note = false;
+        let voice = &mut self.voices[channel];
+        let Some(prepared) = song.waves.get(voice.sample).filter(|prepared| prepared.has_reversed()) else { return };
+        if !voice.active {
+            return;
+        }
+        if on && voice.layout == Layout::Forwards {
+            start_backwards(song, voice);
+        } else if !on && voice.layout != Layout::Forwards {
+            voice.cursor.position = prepared.turn_around(voice.cursor.position, voice.layout, Layout::Forwards);
+            voice.layout = Layout::Forwards;
+        }
+    }
+
+    /// Polytracker's reversed offset: the whole sample backwards from so
+    /// far before its end.
+    fn reverse_offset(&mut self, song: &Song, channel: usize, parameter: u8) {
+        self.channels[channel].reversed_until_note = false;
+        self.reverse_whole(song, channel, Layout::Whole, (parameter as u64) << 8);
+    }
+
+    /// The sounding note plays its whole sample backwards from `from`
+    /// frames before its end.
+    fn reverse_whole(&mut self, song: &Song, channel: usize, layout: Layout, from: u64) {
+        let voice = &mut self.voices[channel];
+        let Some(prepared) = song.waves.get(voice.sample).filter(|prepared| prepared.has_reversed()) else { return };
+        if !voice.active || prepared.frames == 0 {
+            return;
+        }
+        voice.layout = layout;
+        voice.in_sustain = false;
+        voice.cursor.position = from.min(prepared.frames as u64 - 1) << crate::mixer::FRAC_BITS;
     }
 
     /// A tick of an arpeggio that plays its notes outright, in a format
@@ -1143,6 +1207,20 @@ pub(super) fn bend(period: i32, amount: i32, rule: Slides) -> i32 {
         Slides::Hertz => hertz_slide(period, amount),
         Slides::HertzLinear => hertz_linear_slide(period, amount),
     }
+}
+
+/// Turns a voice playing forwards round to play backwards, where it is;
+/// from its first frame, from the end of its sample, or of its loop.
+fn start_backwards(song: &Song, voice: &mut super::voice::Voice) {
+    let Some(prepared) = song.waves.get(voice.sample).filter(|prepared| prepared.has_reversed()) else { return };
+    let position = voice.cursor.position;
+    voice.cursor.position = if position == 0 {
+        (prepared.wave(false, Layout::Backwards).loop_start as u64) << crate::mixer::FRAC_BITS
+    } else {
+        prepared.turn_around(position, voice.layout, Layout::Backwards)
+    };
+    voice.layout = Layout::Backwards;
+    voice.in_sustain = false;
 }
 
 /// The channel's row has a tone portamento, in either column.

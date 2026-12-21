@@ -47,7 +47,9 @@ impl Song {
         } else {
             Turn::AtEnd
         };
-        let waves = module.samples.iter_mut().map(|sample| Prepared::take_turning(sample, turn)).collect();
+        // Backwards layouts, for songs with effects that play backwards.
+        let backwards = crate::player::plays_backwards(&module);
+        let waves = module.samples.iter_mut().map(|sample| Prepared::take_with(sample, turn, backwards)).collect();
         let scripted = module.instruments.iter().any(|instrument| instrument.synth.is_some());
         let mut song = Arc::new(Song { module, waves, scripted, duration: OnceLock::new() });
         if suspect {
