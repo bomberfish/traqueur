@@ -65,6 +65,10 @@ pub(super) struct State {
     /// change of global volume reaches a channel when its own volume next
     /// changes (or at once, for the channels after the one changing it).
     pub(super) global: Option<i32>,
+    /// The volume and panning of the sample the last note started with,
+    /// which an instrument number on its own brings back in FastTracker 2
+    /// (none yet: silence, centred).
+    old: Option<(i32, i32)>,
 }
 
 fn is_note(note: u8) -> bool {
@@ -1020,13 +1024,22 @@ impl Player {
                 note = if state.note == 0 { 0 } else { (state.note as i32 - state.ft.transpose as i32).clamp(0, 255) as u8 };
             } else if !is_note(note) {
                 note = 0;
-                reload = true;
+                // (FastTracker 2 brings the volume back only for a number.)
+                reload |= module.tracker.starts_with("ModPlug Tracker");
             } else if number != 0 {
                 keep = true;
             }
         }
 
-        if reload {
+        let fasttracker = !module.tracker.starts_with("ModPlug Tracker");
+        if reload && note == 0 && fasttracker {
+            // FastTracker 2: what the last note started with.
+            let state = &mut self.channels[channel];
+            let (volume, pan) = state.ft.old.unwrap_or((0, 128));
+            state.volume = volume;
+            state.pan = pan;
+            state.ft.quick = true;
+        } else if reload {
             let state = &mut self.channels[channel];
             if let Some(sample) = state.sample_number.checked_sub(1).and_then(|index| module.samples.get(index)) {
                 state.volume = sample.volume as i32;
@@ -1194,15 +1207,25 @@ impl Player {
         let state = &self.channels[channel];
         let from_cell = state.cell.instrument != 0;
         let named = definition(module, state.instrument);
-        // A key the instrument leaves empty has no sample.
+        let fasttracker = !module.tracker.starts_with("ModPlug Tracker");
+        // A key the instrument leaves empty has no sample; nor, in
+        // FastTracker 2, has an instrument that is not there.
         let sample = match named {
             Some(named) => keyed(module, named, note),
+            None if fasttracker => None,
             None => state.sample_number.checked_sub(1),
         };
+
         let voice = &self.voices[channel];
         let sounding = voice.active && !voice.dying && state.period != 0;
 
         let state = &mut self.channels[channel];
+        if fasttracker && !glide {
+            state.ft.old = Some(sample.map_or((0, 128), |index| {
+                let sample = &module.samples[index];
+                (sample.volume as i32, sample.panning.map_or(128, |pan| pan as i32))
+            }));
+        }
         if !glide {
             if let Some(sample) = sample {
                 state.ft.transpose = module.samples[sample].relative_note;
