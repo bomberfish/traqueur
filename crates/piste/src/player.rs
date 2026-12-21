@@ -2416,6 +2416,22 @@ mod tests {
     }
 
     #[test]
+    fn own_pitch_rules_under_impulse_tracker_effects_take_the_finetune() {
+        use crate::module::Pitch;
+        let period = |finetune: i8| {
+            let mut module = module(Format::It, vec![note(61)]);
+            module.pitch = Pitch::TunedPeriods;
+            module.samples[0].finetune = finetune;
+            let mut player = Player::new(Song::new(module), 48_000);
+            run(&mut player, 1);
+            player.channels[0].period
+        };
+        // ProTracker's C-5 periods (in quarters): 428, and three eighths
+        // of a semitone flat, 437 and a half (half of finetune -3's 875).
+        assert_eq!((period(0), period(-3)), (428 * 4, 875 * 2));
+    }
+
+    #[test]
     fn impulse_tracker_vibrato_moves_before_it_sounds() {
         // H4F: a sixteen-tick cycle, fifteen sixteenths of a semitone
         // deep, already under way on the row's first tick.

@@ -569,6 +569,8 @@ impl Player {
         let state = &mut self.channels[channel];
         if let (false, Some(data)) = (glide, data) {
             state.c5_speed = data.c5_speed;
+            // (Only formats with their own pitch rules have a finetune.)
+            state.finetune = data.finetune;
         }
         state.pattern_note = note;
         state.note = play;
