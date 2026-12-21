@@ -732,12 +732,11 @@ fn load_soundtracker(data: &[u8]) -> Result<Module> {
     if tempo_byte == 0 || title_bytes.starts_with(b"jjk55\0") {
         tempo_byte = 0x78;
     }
-    let mut initial_tempo = 125;
+    let mut initial_tempo = 125.0;
     if tempo_byte != 0x78 {
         // From the timer value Soundtracker derives to beats per minute:
-        // (709379 * 125 / 50) / ((240 - tempo) * 122), rounded.
-        let divisor = (240 - tempo_byte as u32) * 122;
-        initial_tempo = (3_546_895 + divisor) / (2 * divisor);
+        // (709379 * 125 / 50) / ((240 - tempo) * 122), fraction and all.
+        initial_tempo = 709_379.0 * 125.0 / 50.0 / ((240 - tempo_byte as u32) * 122) as f64;
         version = if version > Soundtracker::Ust1_80 {
             version.max(if no_disk_names { Soundtracker::StIX } else { Soundtracker::Mst1_00 })
         } else {
@@ -902,7 +901,7 @@ fn load_soundtracker(data: &[u8]) -> Result<Module> {
     module.samples = samples;
     module.channel_settings = channel_settings(4);
     module.initial_speed = 6;
-    module.initial_tempo = initial_tempo;
+    module.set_initial_tempo(initial_tempo);
     module.global_volume = 128;
     // MOD files carry no mixing level: fewer channels play louder.
     module.mix_volume = (256 / module.channels.max(1)).clamp(32, 128) as u8;
