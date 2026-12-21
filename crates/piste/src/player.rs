@@ -274,8 +274,8 @@ fn swap_in(song: &Song, voice: &mut Voice, past: u64) {
 /// period `period` is (the first at or above it in pitch). Past the top of
 /// the table ProTracker reads on into the next finetune's, playing period 0
 /// (the chip's longest) on the step where it lands on the padding.
-fn protracker_arpeggio(period: i32, semitones: i32, finetune: i8, wraparound: bool) -> i32 {
-    let key = (0..120).find(|&key| protracker_period(key, finetune) <= period).unwrap_or(119);
+fn protracker_arpeggio(period: i32, semitones: i32, finetune: i8, wraparound: bool, own: bool) -> i32 {
+    let key = (0..120).find(|&key| protracker_period(key, finetune, own) <= period).unwrap_or(119);
     let mut target = key + semitones;
     // Pattern notes C-5 + 24 and above, as ProTracker's table counts.
     if wraparound && target >= 84 {
@@ -284,15 +284,17 @@ fn protracker_arpeggio(period: i32, semitones: i32, finetune: i8, wraparound: bo
         }
         target -= 37;
     }
-    protracker_period(target.clamp(0, 119), finetune)
+    protracker_period(target.clamp(0, 119), finetune, own)
 }
 
 /// ProTracker's period for a key (semitones up from C-0): its own table
-/// where it reaches, else the finetuned octave shifted into place.
-fn protracker_period(key: i32, finetune: i8) -> i32 {
+/// where it reaches, else the finetuned octave shifted into place. With
+/// `own` unset (other trackers under MOD rules), finetuned notes always
+/// come from the one octave shifted, as those trackers worked them out.
+fn protracker_period(key: i32, finetune: i8, own: bool) -> i32 {
     if finetune == 0 && (36..108).contains(&key) {
         PROTRACKER_NOTES[(key - 36) as usize] as i32 * 4
-    } else if (48..84).contains(&key) {
+    } else if own && (48..84).contains(&key) {
         PROTRACKER_FINETUNED[(finetune & 15) as usize][(key - 48) as usize] as i32 * 4
     } else {
         let base = PROTRACKER_PERIODS[(finetune & 15) as usize][(key % 12) as usize] as u64;
@@ -1099,7 +1101,7 @@ impl Player {
         let fine = (finetune & 15) as usize;
         match module.pitch {
             Pitch::Family => {}
-            Pitch::ProTracker => return Some(protracker_period(key, finetune)),
+            Pitch::ProTracker => return Some(protracker_period(key, finetune, false)),
             Pitch::TunedPeriods => {
                 let base = PROTRACKER_PERIODS[fine][(key % 12) as usize] as u64;
                 return Some((((base << 5) >> (key / 12)) as i32).max(1));
@@ -1127,7 +1129,7 @@ impl Player {
                 Some((((OCTAVE_PERIODS[(key % 12) as usize] << 5) >> (key / 12)) as i32).max(1))
             }
             Format::It if self.hertz(module) => Some(-hertz_note(key, c5_speed)),
-            Format::Mod => Some(protracker_period(key, finetune)),
+            Format::Mod => Some(protracker_period(key, finetune, module.type_name == "mod")),
             _ => {
                 // Scream Tracker's whole-number arithmetic, remainder dropped.
                 let base = (OCTAVE_PERIODS[(key % 12) as usize] as u64) << 5;
@@ -1724,6 +1726,7 @@ impl Player {
                     voice.arpeggio,
                     state.finetune,
                     self.quirks.has(Quirk::ArpeggioWraparound),
+                    module.type_name == "mod",
                 );
                 voice.arpeggio = 0;
             }
@@ -2227,10 +2230,12 @@ mod tests {
     fn protracker_periods_come_from_its_own_table() {
         // C-1 and C-3 at finetune +1: 850 and 213, where halving twice
         // would give 212.5.
-        assert_eq!(protracker_period(48, 1), 850 * 4);
-        assert_eq!(protracker_period(72, 1), 213 * 4);
+        assert_eq!(protracker_period(48, 1, true), 850 * 4);
+        assert_eq!(protracker_period(72, 1, true), 213 * 4);
+        // Other trackers halve the octave: 212.5, rounded down.
+        assert_eq!(protracker_period(72, 1, false), 850);
         // Finetune 0 keeps the six-octave table.
-        assert_eq!(protracker_period(48, 0), 856 * 4);
+        assert_eq!(protracker_period(48, 0, true), 856 * 4);
     }
 
     #[test]
