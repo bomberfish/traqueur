@@ -103,10 +103,14 @@ pub enum Quirk {
     /// instrument number sets its count back, and a volume in the volume
     /// column holds it off.
     RetriggerFirstTick,
+    /// FastTracker: an arpeggio counts the row's ticks down, so on a row
+    /// of six its `y` comes before its `x`, and it stands on whatever note
+    /// slides have brought the pitch to.
+    ArpeggioCountsDown,
 }
 
 impl Quirk {
-    pub const ALL: [Quirk; 28] = [
+    pub const ALL: [Quirk; 29] = [
         Quirk::VblankTiming,
         Quirk::VblankSuspect,
         Quirk::TempoOnSecondTick,
@@ -135,6 +139,7 @@ impl Quirk {
         Quirk::ArpeggioTableOverrun,
         Quirk::GlideArrivesFromBelow,
         Quirk::RetriggerFirstTick,
+        Quirk::ArpeggioCountsDown,
     ];
 
     /// A short name for display.
@@ -168,6 +173,7 @@ impl Quirk {
             Quirk::ArpeggioTableOverrun => "arpeggio past 16 ticks",
             Quirk::GlideArrivesFromBelow => "glide sticks above",
             Quirk::RetriggerFirstTick => "Rxy first-tick rules",
+            Quirk::ArpeggioCountsDown => "arpeggio counts down",
         }
     }
 }
@@ -205,6 +211,7 @@ impl Quirks {
                 Quirk::ArpeggioTableOverrun,
                 Quirk::GlideArrivesFromBelow,
                 Quirk::RetriggerFirstTick,
+                Quirk::ArpeggioCountsDown,
             ],
             Format::It => &[
                 Quirk::WholeHertz,

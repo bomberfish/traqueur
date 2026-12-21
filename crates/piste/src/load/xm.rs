@@ -668,6 +668,10 @@ struct Origin {
     version: u32,
     /// The header names OpenMPT.
     openmpt: bool,
+    /// The header names MadTracker 2 or Skale Tracker, whose arpeggios
+    /// are not FastTracker's.
+    madtracker: bool,
+    skale: bool,
     /// The levels the file mixes at, once settled.
     levels: Levels,
     /// The pre-amplification OpenMPT stored, and its starting global
@@ -750,6 +754,8 @@ impl Origin {
         } else {
             SURE
         };
+        origin.madtracker = tracker.starts_with(b"MadTracker 2.0\0");
+        origin.skale = tracker.starts_with(b"Skale Tracker\0") || tracker.starts_with(b"Sk@le Tracker\0");
         // MilkyTracker has panned as FastTracker does since it began
         // writing its version.
         if tracker.starts_with(b"MilkyTracker ") && tracker.get(12..) != Some(b"        ".as_slice()) {
@@ -958,6 +964,9 @@ impl Origin {
 
     /// Sets the module's levels, quirks and the name of its tracker.
     fn apply(&self, module: &mut Module) {
+        if self.madtracker || self.skale {
+            module.quirks.unset(Quirk::ArpeggioCountsDown);
+        }
         if self.modplug() {
             module.quirks = super::modplug_quirks(Format::Xm);
             module.quirks.unset(Quirk::ModPlugLevels);
@@ -1738,6 +1747,8 @@ mod tests {
         let module = load(&signed(b"plain title         ", b"MadTracker 2.0\0\0\0\0\0\0", 0, 5, &[])).unwrap();
         assert_eq!(module.pan_law, PanLaw::Linear);
         assert!(!module.quirks.has(Quirk::ModPlugLevels));
+        // ...and MadTracker's arpeggio is not FastTracker's.
+        assert!(!module.quirks.has(Quirk::ArpeggioCountsDown));
         // MilkyTracker pans as FastTracker once it gives its version.
         let module = load(&signed(b"plain title         ", b"MilkyTracker 1.04.00", 0, 5, &[])).unwrap();
         assert_eq!(module.pan_law, PanLaw::EqualPower);

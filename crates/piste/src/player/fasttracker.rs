@@ -530,7 +530,17 @@ impl Player {
         if state.ft.glissando && state.ft.glided {
             period = period_of(linear, note_of(linear, period, finetune) - 13, finetune);
         }
-        if state.ft.arpeggio != 0 && !first {
+        if state.ft.arpeggio != 0 && !quirks.has(Quirk::ArpeggioCountsDown) {
+            // Base note, `x`, `y`, from the channel's note.
+            let offset = match ticks % 3 {
+                1 => (state.ft.arpeggio >> 4) as i32,
+                2 => (state.ft.arpeggio & 15) as i32,
+                _ => 0,
+            };
+            if offset != 0 {
+                period = period_of(linear, state.note as i32 + offset - 13, finetune);
+            }
+        } else if state.ft.arpeggio != 0 && !first {
             // FastTracker counts the row's ticks down, and looks the count
             // up in a table of sixteen: beyond it the answers are wrong.
             let countdown = speed - ticks % speed;
@@ -1122,6 +1132,35 @@ mod tests {
 
     fn cell(note: u8, instrument: u8) -> Cell {
         Cell { note, instrument, ..Cell::default() }
+    }
+
+    /// The channel's sounding period on each of the first `count` ticks
+    /// (a tick is 960 frames at 125 beats a minute and 48 kHz).
+    fn periods(player: &mut Player, count: usize) -> Vec<i32> {
+        let (mut left, mut right) = (vec![0.0; 960], vec![0.0; 960]);
+        (0..count)
+            .map(|_| {
+                player.render(&mut left, &mut right, None);
+                let state = &player.channels[0];
+                state.period + state.vibrato_delta
+            })
+            .collect()
+    }
+
+    #[test]
+    fn arpeggio_order() {
+        let mut cells = vec![Cell { effect: 0, param: 0x37, ..cell(61, 1) }];
+        cells.resize(8, Cell::default());
+        let base = period_of(true, 61 - 13, 0);
+        let (x, y) = (period_of(true, 61 + 3 - 13, 0), period_of(true, 61 + 7 - 13, 0));
+        // FastTracker counts down from the row's six ticks: y before x.
+        let mut ft2 = player(song(cells.clone()));
+        assert_eq!(periods(&mut ft2, 6), vec![base, y, x, base, y, x]);
+        // Other trackers count up.
+        let mut module = song(cells);
+        module.quirks.unset(Quirk::ArpeggioCountsDown);
+        let mut other = player(module);
+        assert_eq!(periods(&mut other, 6), vec![base, x, y, base, x, y]);
     }
 
     #[test]
