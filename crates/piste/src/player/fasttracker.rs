@@ -83,7 +83,26 @@ impl Player {
         let cell = state.cell;
         let delayed = state.delay != 0;
         let note_tick = if delayed { self.tick == state.delay } else { first };
-        if note_tick && (cell.note != 0 || cell.instrument != 0) {
+        if note_tick && cell.note != 0 {
+            return true;
+        }
+        let enveloped =
+            definition(module, state.instrument).is_some_and(|instrument| instrument.volume_envelope.enabled);
+        self.fasttracker_sets_volume(channel)
+            || matches!(state.fx, Fx::NoteCut(p) | Fx::KeyOff(p) if self.tick == p as u32)
+            || (voice.active && (enveloped || voice.key_off || voice.fading))
+    }
+
+    /// Whether this tick's cell sets channel `channel`'s volume outright,
+    /// which in FastTracker 2 also undoes a tremor's silence until the
+    /// tremor next moves.
+    fn fasttracker_sets_volume(&self, channel: usize) -> bool {
+        let state = &self.channels[channel];
+        let first = self.tick == 0;
+        let cell = state.cell;
+        let delayed = state.delay != 0;
+        let note_tick = if delayed { self.tick == state.delay } else { first };
+        if note_tick && cell.instrument != 0 {
             return true;
         }
         let column = match cell.vol_cmd {
@@ -94,12 +113,9 @@ impl Player {
         let effect = match state.fx {
             Fx::SetVolume(_) | Fx::FineVolUp(_) | Fx::FineVolDown(_) => first,
             Fx::VolSlide(_) | Fx::TonePortaVol(_) | Fx::VibratoVol(_) | Fx::Tremolo(_) | Fx::Tremor(_) => !first,
-            Fx::NoteCut(p) | Fx::KeyOff(p) => self.tick == p as u32,
             _ => false,
         };
-        let enveloped =
-            definition(module, state.instrument).is_some_and(|instrument| instrument.volume_envelope.enabled);
-        column || effect || (voice.active && (enveloped || voice.key_off || voice.fading))
+        column || effect
     }
 }
 
@@ -774,6 +790,8 @@ impl Player {
     fn fasttracker_oscillators(&mut self, module: &Module, channel: usize, first: bool, ticks: u32, speed: u32) {
         let quirks = self.quirks;
         let linear = module.linear_slides;
+        let modplug = module.tracker.starts_with("ModPlug Tracker");
+        let sets_volume = self.fasttracker_sets_volume(channel);
         let state = &mut self.channels[channel];
         let cell = state.cell;
 
@@ -812,7 +830,11 @@ impl Player {
                     count => count - 1,
                 };
             }
-            state.tremor_muted = state.ft.tremor & 0xE0 == 0x80;
+            if !first && state.ft.tremor_row || modplug {
+                state.tremor_muted = state.ft.tremor & 0xE0 == 0x80;
+            } else if sets_volume {
+                state.tremor_muted = false;
+            }
             state.ft.quick = true;
         } else {
             state.tremor_muted = false;
@@ -979,12 +1001,20 @@ impl Player {
             if first && quirks.has(Quirk::KeyOffFades) {
                 self.voices[channel].fading = true;
             }
+            // FastTracker 2 starts the tremor over for a delayed one.
+            if !first && !module.tracker.starts_with("ModPlug Tracker") {
+                self.channels[channel].ft.tremor = 0x20;
+            }
         } else if !first && quirks.has(Quirk::DelayedNoteRetriggers) {
             // FastTracker: whatever is delayed, the envelopes start over.
             // With no note the last one plays again; a key-off releases
             // nothing.
             restart = true;
             glide = false;
+            // (The tremor starts over with them.)
+            if !module.tracker.starts_with("ModPlug Tracker") {
+                self.channels[channel].ft.tremor = 0x20;
+            }
             let state = &self.channels[channel];
             if note == 0 {
                 note = if state.note == 0 { 0 } else { (state.note as i32 - state.ft.transpose as i32).clamp(0, 255) as u8 };
@@ -1006,8 +1036,9 @@ impl Player {
                 }
             }
         }
-        // An instrument number stops a tremor.
-        if number != 0 {
+        // An instrument number stops a tremor, unless beside a key-off,
+        // which FastTracker 2 starts nothing over for.
+        if number != 0 && (note != NOTE_OFF || module.tracker.starts_with("ModPlug Tracker")) {
             self.channels[channel].ft.tremor = 0x20;
         }
         if restart {
