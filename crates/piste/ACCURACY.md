@@ -13,7 +13,7 @@ render. "Closer" means a score at least 0.02 higher.
 |---|---|---|---|---|---|
 | MOD | pt2-clone (ProTracker 2.3D), A1200 Paula emulation | 31 | 30 | 1 | 0 |
 | XM | ft2play (FastTracker 2.09) | 64 | 32 | 32 | 0 |
-| IT | it2play (Impulse Tracker 2.15, SB16 or SB16 MMX driver) | 116 | 46 | 70 | 0 |
+| IT | it2play (Impulse Tracker 2.15, SB16 or SB16 MMX driver) | 116 | 48 | 68 | 0 |
 | S3M | st3play (Scream Tracker 3.21) | 22 | 10 | 12 | 0 |
 
 The same comparison on the XM, S3M and IT files outside the core corpus,
@@ -23,11 +23,18 @@ mostly OpenMPT's and libxmp's test files, scored on sixth-octave spectra:
 |---|---|---|---|---|---|
 | XM | ft2play | 142 | 86 | 56 | 0 |
 | S3M | st3play | 43 | 12 | 31 | 0 |
-| IT | it2play | 226 | 94 | 132 | 0 |
+| IT | it2play | 226 | 93 | 133 | 0 |
 
 A song that never ends plays on in the original players until their
 time limit; piste and libopenmpt are both scored up to the earlier of
-their own ends, so that both are judged on the same stretch.
+their own ends, so that both are judged on the same stretch. A stretch
+where neither player's output moves counts as silence even if it sits
+off zero: Scream Tracker's Sound Blaster leaves a steady DC offset there,
+which is not heard.
+
+The IT tests count two files with random swing (swing4, swing5) as ties:
+piste scores 1.000 on both, but libopenmpt's own score moves from run to
+run with its random numbers.
 
 S3M AdLib instruments play on an emulated OPL2 chip, ported from
 st3play's, which matches st3play sample for sample. On OpenMPT's AdLib
