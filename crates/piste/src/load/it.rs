@@ -1031,9 +1031,27 @@ fn read_sample(file: &Reader, offset: usize, song: &Header, origin: &Origin, fra
                         loaded.warning = Some("packed data damaged or cut short");
                     }
                 } else if !bits16 && header.convert == CVT_ADPCM {
-                    sample.data = vec![0; frames];
+                    // The MODPlugin's packing: a table of sixteen steps,
+                    // then half a byte a frame, low half first, each
+                    // naming the step to take from the frame before.
+                    let table = reader.bytes_lenient(16);
+                    let packed = reader.bytes_lenient(frames.div_ceil(2));
+                    let mut data = Vec::with_capacity(frames + 1);
+                    let mut value = 0i8;
+                    if !stereo && table.len() == 16 {
+                        for byte in packed {
+                            for step in [byte & 15, byte >> 4] {
+                                value = value.wrapping_add(table[step as usize] as i8);
+                                data.push((value as i16) << 8);
+                            }
+                        }
+                    }
+                    if data.len() < frames {
+                        loaded.warning = Some("ADPCM data cut short");
+                    }
+                    data.resize(frames, 0);
+                    sample.data = data;
                     loaded.adpcm = true;
-                    loaded.warning = Some("ADPCM packing is not supported");
                 } else {
                     let pcm = Pcm {
                         bits16,
@@ -2123,6 +2141,19 @@ mod tests {
         assert_eq!(named(0x5131, 0x0214, &[0x02, 0x05, 0, 0]), "OpenMPT 1.31.05.02 (compatibility export)");
         assert_eq!(named(0x7123, 0x0214, &[0; 4]), "ITMCK 1.2.3");
         assert_eq!(named(0x9000, 0x0214, &[0; 4]), "Unknown");
+    }
+
+    #[test]
+    fn modplug_adpcm_samples_unpack() {
+        // Steps of 0, 1, 2, -3 and so on; each half byte picks one.
+        let mut data: Vec<u8> = (0..16).map(|step| if step == 3 { 0xFD } else { step }).collect();
+        data.extend_from_slice(&[0x21, 0x13, 0x02]);
+        let mut file = TestFile::new();
+        file.samples.push((sample_header(SAMPLE_HAS_DATA, CVT_ADPCM, 5), data));
+        let module = load(&file.build()).unwrap();
+        let frames: Vec<i16> = module.samples[0].data.iter().map(|frame| frame >> 8).collect();
+        assert_eq!(frames, [1, 3, 0, 1, 3]);
+        assert!(module.tracker.ends_with("(ADPCM packed)"));
     }
 
     #[test]
