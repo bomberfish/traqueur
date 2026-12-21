@@ -843,7 +843,11 @@ impl Player {
         let state = &self.channels[channel];
         let from_cell = state.cell.instrument != 0;
         let named = definition(module, state.instrument);
-        let sample = named.and_then(|named| keyed(module, named, note)).or(state.sample_number.checked_sub(1));
+        // A key the instrument leaves empty has no sample.
+        let sample = match named {
+            Some(named) => keyed(module, named, note),
+            None => state.sample_number.checked_sub(1),
+        };
         let voice = &self.voices[channel];
         let sounding = voice.active && !voice.dying && state.period != 0;
 
@@ -1243,11 +1247,20 @@ mod tests {
     fn a_note_on_an_instrument_that_is_not_there_is_silence() {
         let mut cells = vec![cell(61, 1), Cell::default(), cell(61, 5), Cell::default()];
         cells.resize(8, Cell::default());
-        let mut player = player(song(cells));
-        let (left, _) = peaks(&mut player, 960 * 6);
+        let mut missing = player(song(cells));
+        let (left, _) = peaks(&mut missing, 960 * 6);
         assert!(left > 0.05);
-        peaks(&mut player, 960 * 6);
-        let (left, right) = peaks(&mut player, 960 * 6 * 2);
+        peaks(&mut missing, 960 * 6);
+        let (left, right) = peaks(&mut missing, 960 * 6 * 2);
+        assert!(left < 1e-4 && right < 1e-4, "{left} {right}");
+        // So is one on a key its instrument leaves empty.
+        let mut cells = vec![cell(61, 1), Cell::default(), cell(73, 1), Cell::default()];
+        cells.resize(8, Cell::default());
+        let mut module = song(cells);
+        module.instruments[0].keymap[72].1 = 0;
+        let mut empty = player(module);
+        peaks(&mut empty, 960 * 12);
+        let (left, right) = peaks(&mut empty, 960 * 6 * 2);
         assert!(left < 1e-4 && right < 1e-4, "{left} {right}");
     }
 
