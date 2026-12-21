@@ -2,8 +2,6 @@
 //! "now playing" display (Control Centre on macOS, the transport controls
 //! on Windows, MPRIS on Linux desktops).
 
-use std::time::Duration;
-
 /// What the system asks of the player.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Request {
@@ -35,6 +33,7 @@ pub struct NowPlaying {
 #[cfg(not(target_family = "wasm"))]
 mod imp {
     use super::*;
+    use std::time::Duration;
     use futures::channel::mpsc::{UnboundedReceiver, unbounded};
     use souvlaki::{
         MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig, SeekDirection,
