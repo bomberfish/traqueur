@@ -20,7 +20,7 @@ How each format is scored:
 
 - **MOD** is scored on waveform correlation, so it must match sample for
   sample.
-  - 28 of the 31 files score 0.95 or more with piste, against 2 with
+  - 29 of the 31 files score 0.95 or more with piste, against 2 with
     libopenmpt. libopenmpt keeps a PC clock, not the Amiga's, and drifts
     out of step within seconds.
   - 17 more files were left out: test files the clone cannot read,
