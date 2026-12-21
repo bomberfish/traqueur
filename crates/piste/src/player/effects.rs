@@ -2,7 +2,7 @@
 //! and what they do on the first tick of a row and on the ticks after.
 
 use super::{Player, recall};
-use crate::module::{FirstTick, Format, GlideCarry, NewNoteAction, VolCmd};
+use crate::module::{Arpeggio, FirstTick, Format, GlideCarry, NewNoteAction, VolCmd};
 use crate::quirks::Quirk;
 use crate::song::{Song, TEMPO_UNIT};
 use crate::tables::{IT_VOLUME_PORTA, hertz_linear_slide, hertz_slide, modplug_slide, retrigger_volume, waveform};
@@ -672,6 +672,11 @@ impl Player {
         if format == Format::It {
             self.panbrello_offset(channel);
         }
+        if let Fx::Arpeggio(parameter) = fx {
+            if module.arpeggio != Arpeggio::Family {
+                self.held_arpeggio(song, channel, parameter);
+            }
+        }
         if let Fx::NoteSlide { parameter, up, retrigger } = fx {
             let state = &mut self.channels[channel];
             if parameter & 0xF0 != 0 {
@@ -895,6 +900,7 @@ impl Player {
                 let step = if scream { -slide(p, false, true, false) * 4 } else { slide(p, false, false, false) };
                 state.pan = (state.pan + step).clamp(0, 255);
             }
+            Fx::Arpeggio(p) if module.arpeggio != Arpeggio::Family => self.held_arpeggio(song, channel, p),
             Fx::Arpeggio(p) => {
                 // FastTracker counts its ticks down, which turns the usual
                 // base, x, y cycle around.
@@ -970,6 +976,33 @@ impl Player {
 
         let period = self.clamp_period(module, self.channels[channel].period);
         self.channels[channel].period = period;
+    }
+
+    /// A tick of an arpeggio that plays its notes outright, in a format
+    /// whose arpeggio is not its family's.
+    fn held_arpeggio(&mut self, song: &Song, channel: usize, parameter: u8) {
+        let module = &song.module;
+        let tick = self.tick;
+        let (step, on_base) = match module.arpeggio {
+            Arpeggio::HeldFromSecond => ((tick + 2) % 3, true),
+            Arpeggio::HeldSoundFx => ((if tick > 3 { tick ^ 3 } else { tick }) % 3, false),
+            _ => (tick % 3, true),
+        };
+        let offset = match step {
+            1 => parameter >> 4,
+            2 => parameter & 15,
+            _ => 0,
+        };
+        if offset == 0 && !on_base {
+            return;
+        }
+        let state = &self.channels[channel];
+        let Some(sample) = module.samples.get(state.sample) else { return };
+        let note = state.note.saturating_add(offset).min(120);
+        if let Some(period) = self.note_period(module, note, sample, state.c5_speed, state.finetune) {
+            let period = self.clamp_period(module, period);
+            self.channels[channel].period = period;
+        }
     }
 
     /// One step of a note slide: the pitch moves to the note so many

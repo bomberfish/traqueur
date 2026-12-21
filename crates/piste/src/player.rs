@@ -2275,6 +2275,34 @@ mod tests {
     }
 
     #[test]
+    fn arpeggios_that_play_their_notes_outright() {
+        use crate::module::Arpeggio;
+        // C-5 with arpeggio 0x47, tick by tick: the note each tick's
+        // pitch stands at, and where the next row's starts.
+        let notes = |style: Arpeggio, format: Format| {
+            let effect = if format == Format::Mod { 0 } else { 10 };
+            let cells = vec![Cell { effect, param: 0x47, ..note(61) }, Cell::default()];
+            let mut module = module(format, cells);
+            module.arpeggio = style;
+            let mut player = Player::new(Song::new(module), 48_000);
+            let sample = player.song.module.samples[0].clone();
+            let mut notes = Vec::new();
+            for _ in 0..7 {
+                player.next_tick();
+                let period = player.channels[0].period;
+                let module = &player.song.module;
+                notes.push((1..=120u8).find(|&key| player.note_period(module, key, &sample, 8363, 0) == Some(period)));
+            }
+            notes.into_iter().map(|note| note.unwrap_or(0)).collect::<Vec<_>>()
+        };
+        assert_eq!(notes(Arpeggio::Held, Format::S3m), [61, 65, 68, 61, 65, 68, 68]);
+        assert_eq!(notes(Arpeggio::HeldFromSecond, Format::It), [68, 61, 65, 68, 61, 65, 65]);
+        assert_eq!(notes(Arpeggio::HeldFromSecond, Format::Mod), [68, 61, 65, 68, 61, 65, 65]);
+        // SoundFX: base ticks leave the pitch where it was.
+        assert_eq!(notes(Arpeggio::HeldSoundFx, Format::Mod), [61, 65, 68, 68, 65, 65, 65]);
+    }
+
+    #[test]
     fn impulse_tracker_vibrato_moves_before_it_sounds() {
         // H4F: a sixteen-tick cycle, fifteen sixteenths of a semitone
         // deep, already under way on the row's first tick.

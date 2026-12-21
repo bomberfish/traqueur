@@ -158,6 +158,8 @@ pub fn load(data: &[u8]) -> Result<Module> {
     }
     let mut module = new_module(title, tempo, (minor > 10).then_some(global_volume));
     module.type_name = "stm".to_string();
+    // An arpeggio plays its notes outright, and the last one stays.
+    module.arpeggio = crate::module::Arpeggio::Held;
     module.format_name = "Scream Tracker 2".to_string();
     module.tracker = match tracker_name {
         b"!Scream!" if minor >= 21 => "Scream Tracker 2.2 - 2.3 or compatible".to_string(),
@@ -308,6 +310,8 @@ pub fn load_stx(data: &[u8]) -> Result<Module> {
 
     let mut module = new_module(title, tempo, Some(global_volume));
     module.type_name = "stx".to_string();
+    // An arpeggio plays its notes outright, and the last one stays.
+    module.arpeggio = crate::module::Arpeggio::Held;
     module.format_name = "Scream Tracker Music Interface Kit".to_string();
 
     let pointers = |offset: usize, count: usize| -> Result<Vec<usize>> {
@@ -478,6 +482,7 @@ mod tests {
     fn loads_an_stm() {
         let module = load(&stm()).unwrap();
         assert_eq!(module.type_name, "stm");
+        assert_eq!(module.arpeggio, crate::module::Arpeggio::Held);
         assert_eq!(module.tracker, "Scream Tracker 2.2 - 2.3 or compatible");
         assert_eq!(module.title, "demo");
         assert_eq!((module.channels, module.initial_speed, module.initial_tempo), (4, 6, 125));
@@ -559,6 +564,7 @@ mod tests {
     fn loads_an_stx() {
         let module = load_stx(&stx()).unwrap();
         assert_eq!(module.type_name, "stx");
+        assert_eq!(module.arpeggio, crate::module::Arpeggio::Held);
         assert_eq!(module.tracker, "STM2STX 1.0");
         assert_eq!(module.orders, vec![0]);
         assert_eq!(module.global_volume, 128);

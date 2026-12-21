@@ -349,6 +349,26 @@ pub enum GlideCarry {
     UntilNoteOrEffect,
 }
 
+/// How an arpeggio plays, where a format departs from its family's way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Arpeggio {
+    /// As the family does: a passing transposition of the pitch.
+    #[default]
+    Family,
+    /// Each tick plays the channel's note, or the note so many semitones
+    /// above it, outright (a slide's work is lost), in the order base,
+    /// first, second; the pitch stays where the row's last tick left it
+    /// (Scream Tracker 2).
+    Held,
+    /// As `Held`, in the order second, base, first (DigiBooster,
+    /// DigiBooster Pro).
+    HeldFromSecond,
+    /// As `Held`, but base ticks leave the pitch alone, and from the
+    /// fourth tick on the order runs back: base, first, second, base,
+    /// first, base (SoundFX).
+    HeldSoundFx,
+}
+
 /// How a pan position divides a voice between left and right.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PanLaw {
@@ -479,6 +499,8 @@ pub struct Module {
     pub retrigger_restarts_ended_notes: bool,
     /// Whether a tone portamento goes on by itself after its row.
     pub glide_carry: GlideCarry,
+    /// How an arpeggio plays.
+    pub arpeggio: Arpeggio,
     /// The lowest and highest period a channel may reach, in the player's
     /// units (four to an Amiga period), for formats with limits of their
     /// own. Applied whatever `amiga_limits` says.
@@ -548,6 +570,7 @@ impl Module {
             note_slides_on_first_tick: false,
             retrigger_restarts_ended_notes: false,
             glide_carry: GlideCarry::None,
+            arpeggio: Arpeggio::Family,
             period_limits: None,
             st2_tempo: false,
             amiga_limits: false,
