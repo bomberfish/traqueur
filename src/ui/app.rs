@@ -1693,18 +1693,39 @@ impl Render for Traqueur {
                 this.cfg_dirty = true;
                 cx.notify();
             }))
-            // Sliders drawn on canvases track the mouse from here, so a drag
-            // keeps working after the cursor leaves the slider.
-            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
-                if this.drag.is_some() {
-                    if event.pressed_button == Some(MouseButton::Left) {
-                        this.drag_to(event.position, cx);
-                    } else {
-                        this.end_drag(cx);
+            // Sliders follow the mouse at the window level: a drag has to
+            // keep working over elements that swallow mouse events (the
+            // top bar's own controls do) and after leaving the slider.
+            .child(
+                gpui::canvas(|_, _, _| (), {
+                    let entity = cx.entity();
+                    move |_, _, window, _| {
+                        let moved = entity.clone();
+                        window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, _, cx| {
+                            if phase != gpui::DispatchPhase::Capture {
+                                return;
+                            }
+                            moved.update(cx, |this, cx| {
+                                if this.drag.is_some() {
+                                    if event.pressed_button == Some(MouseButton::Left) {
+                                        this.drag_to(event.position, cx);
+                                    } else {
+                                        this.end_drag(cx);
+                                    }
+                                }
+                            });
+                        });
+                        let released = entity.clone();
+                        window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, _, cx| {
+                            if phase == gpui::DispatchPhase::Capture && event.button == MouseButton::Left {
+                                released.update(cx, |this, cx| this.end_drag(cx));
+                            }
+                        });
                     }
-                }
-            }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_drag(cx)))
+                })
+                .absolute()
+                .size_0(),
+            )
             .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(drop_tint))
             // Dropping modules (or folders of them) opens the first one.
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
