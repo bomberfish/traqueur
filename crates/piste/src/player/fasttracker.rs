@@ -49,6 +49,10 @@ pub(super) struct State {
     /// Tremor: the ticks left in its phase, 0x80 once it has run, 0x40
     /// while it sounds, 0x20 when an instrument number has stopped it.
     tremor: u8,
+    /// This tick set the volume outright (a note, an instrument number,
+    /// `Cxx`, the volume column, a cut, tremor), which FastTracker ramps
+    /// to in 5 ms rather than over the whole tick.
+    pub(super) quick: bool,
 }
 
 fn is_note(note: u8) -> bool {
@@ -269,6 +273,7 @@ impl Player {
         let speed = self.speed.max(1);
         let ticks = self.pass * speed + self.tick;
         let first = ticks == 0;
+        self.channels[channel].ft.quick = false;
         let state = &self.channels[channel];
         let cell = state.cell;
         let mut fx = state.fx;
@@ -353,7 +358,10 @@ impl Player {
 
         let state = &mut self.channels[channel];
         match fx {
-            Fx::SetVolume(p) if first => state.volume = (p as i32).min(64),
+            Fx::SetVolume(p) if first => {
+                state.volume = (p as i32).min(64);
+                state.ft.quick = true;
+            }
             Fx::SetPan(p) if first => state.pan = p as i32,
             Fx::PortaUp(p) => {
                 let amount = recall(&mut state.mem_porta_up, p) as i32 * 4;
@@ -458,7 +466,10 @@ impl Player {
                     state.period = period_of(module.linear_slides, state.note as i32 - 13, state.finetune as i32);
                 }
             }
-            Fx::NoteCut(at) if ticks == at as u32 => state.volume = 0,
+            Fx::NoteCut(at) if ticks == at as u32 => {
+                state.volume = 0;
+                state.ft.quick = true;
+            }
             Fx::KeyOff(at) if ticks == at as u32 => {
                 let enveloped =
                     definition(module, state.instrument).is_some_and(|instrument| instrument.volume_envelope.enabled);
@@ -470,6 +481,7 @@ impl Player {
                         self.voices[channel].fading = true;
                     } else {
                         state.volume = 0;
+                        state.ft.quick = true;
                     }
                 }
                 self.fasttracker_release(song, channel);
@@ -553,6 +565,7 @@ impl Player {
                 };
             }
             state.tremor_muted = state.ft.tremor & 0xE0 == 0x80;
+            state.ft.quick = true;
         } else {
             state.tremor_muted = false;
         }
@@ -679,6 +692,7 @@ impl Player {
         if note == NOTE_OFF && number == 0 && !own_volume && !enveloped {
             // With no envelope to release, a key-off is a cut.
             self.channels[channel].volume = 0;
+            self.channels[channel].ft.quick = true;
             note = 0;
             restart = false;
             if first && quirks.has(Quirk::KeyOffFades) {
@@ -705,6 +719,7 @@ impl Player {
             let state = &mut self.channels[channel];
             if let Some(sample) = state.sample_number.checked_sub(1).and_then(|index| module.samples.get(index)) {
                 state.volume = sample.volume as i32;
+                state.ft.quick = true;
                 if let Some(pan) = sample.panning {
                     state.pan = pan as i32;
                 }
@@ -759,7 +774,10 @@ impl Player {
 
         let state = &mut self.channels[channel];
         match cell.vol_cmd {
-            VolCmd::Volume => state.volume = (cell.vol as i32).min(64),
+            VolCmd::Volume => {
+                state.volume = (cell.vol as i32).min(64);
+                state.ft.quick = true;
+            }
             VolCmd::Panning => state.pan = (cell.vol as i32 * 4).min(255),
             _ => {}
         }
@@ -797,6 +815,7 @@ impl Player {
         voice.instrument = instrument;
         if volume {
             state.volume = sample.map_or(0, |index| module.samples[index].volume as i32);
+            state.ft.quick = true;
         }
         if volume_only {
             return;

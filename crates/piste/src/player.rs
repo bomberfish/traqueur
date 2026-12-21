@@ -777,9 +777,7 @@ impl Player {
 
         // Tempo is beats per minute at 24 ticks per beat. A tick is a whole
         // number of frames, as it is in the trackers themselves.
-        let tempo = (self.tempo as f64 + self.tempo_fraction as f64 / TEMPO_UNIT as f64).max(1.0 / TEMPO_UNIT as f64);
-        let tempo = tempo * self.tempo_factor;
-        let frames = (self.rate as f64 * 2.5 / tempo).floor().max(1.0);
+        let frames = self.tick_frames() as f64;
         self.seconds += frames / self.rate as f64 * self.tempo_factor;
 
         self.tick += 1;
@@ -791,6 +789,13 @@ impl Player {
             self.row_done = self.pass >= self.pattern_delay.max(1);
         }
         frames as u32
+    }
+
+    /// How many frames the coming tick lasts.
+    fn tick_frames(&self) -> u32 {
+        let tempo = (self.tempo as f64 + self.tempo_fraction as f64 / TEMPO_UNIT as f64).max(1.0 / TEMPO_UNIT as f64);
+        let tempo = tempo * self.tempo_factor;
+        (self.rate as f64 * 2.5 / tempo).floor().max(1.0) as u32
     }
 
     /// The pattern-loop state a row is being played in: 0 outside any loop.
@@ -1634,6 +1639,7 @@ impl Player {
         let (normal, fresh) = if module.format == Format::Xm { (200, 200) } else { (700, 2500) };
         let ramp_normal = if self.ramping { (self.rate / normal).max(1) } else { 0 };
         let ramp_fresh = if self.ramping { (self.rate / fresh).max(1) } else { 0 };
+        let tick_frames = self.tick_frames();
 
         // Slides that carry on from row to row (synthetic formats).
         self.auto_slides();
@@ -1843,7 +1849,14 @@ impl Player {
                 left = amplitude * 0.5;
                 right = -amplitude * 0.5;
             }
-            let ramp = if voice.fresh { ramp_fresh } else { ramp_normal };
+            let mut ramp = if voice.fresh { ramp_fresh } else { ramp_normal };
+            // FastTracker: a change from one level to another, as an
+            // envelope or a slide makes, is spread over the whole tick.
+            let sounding = voice.gains.target_left != 0.0 || voice.gains.target_right != 0.0;
+            let quick = voice.foreground && self.channels.get(voice.channel).is_some_and(|state| state.ft.quick);
+            if module.format == Format::Xm && self.ramping && !voice.fresh && !quick && sounding && (left != 0.0 || right != 0.0) {
+                ramp = ramp.max(tick_frames);
+            }
             let started = voice.fresh;
             voice.fresh = false;
             if voice.dying && voice.gains.is_silent() {
