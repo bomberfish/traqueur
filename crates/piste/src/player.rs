@@ -2126,6 +2126,8 @@ impl Player {
             // Envelopes and fade-out.
             let mut envelope_volume = 1.0f32;
             let mut envelope_pan = 0i32;
+            // FastTracker 2's panning envelope, in 8.8 fixed point.
+            let mut ft2_pan: Option<i32> = None;
             let mut pitch_semitones = 0.0f64;
             let mut filter_scale = 1.0f32;
             // Where envelopes stand still on a row's first tick, they are
@@ -2141,7 +2143,13 @@ impl Player {
                 // (FastTracker's envelopes and fade are worked out apart.)
                 if fasttracker {
                     let sounding = !voice.dying || !voice.foreground;
-                    (envelope_volume, envelope_pan) = voice.fasttracker_envelopes(instrument, sounding, self.quirks);
+                    let exact = latching;
+                    (envelope_volume, envelope_pan) =
+                        voice.fasttracker_envelopes(instrument, sounding, self.quirks, exact);
+                    if exact {
+                        ft2_pan = Some(envelope_pan);
+                        envelope_pan = 0;
+                    }
                 }
                 let runs = |envelope: &crate::module::Envelope, switched_on: bool| {
                     switched_on && !fasttracker && !envelope.points.is_empty()
@@ -2303,6 +2311,13 @@ impl Player {
 
             // Panning, with the envelope pulling towards either side.
             let mut pan = (voice.pan + voice.pan_offset).clamp(0, 255);
+            if let Some(envelope) = ft2_pan {
+                // FastTracker 2: the envelope's swing scaled to the room
+                // on the nearer side, wrapping as its bytes do.
+                let room = 128 - (pan - 128).abs();
+                let add = ((envelope * (room << 3)) >> 16) as i8 as i32;
+                pan = (pan + add) as u8 as i32;
+            }
             if envelope_pan != 0 {
                 let room = if pan >= 128 { 256 - pan } else { pan };
                 pan = (pan + envelope_pan * room / 32).clamp(0, 255);

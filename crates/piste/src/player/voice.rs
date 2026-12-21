@@ -184,6 +184,9 @@ pub(super) struct Voice {
 
     pub volume_envelope: EnvelopeCursor,
     pub panning_envelope: EnvelopeCursor,
+    /// FastTracker 2's own envelope state, for its files.
+    pub ft2_volume: super::fasttracker::Ft2Envelope,
+    pub ft2_panning: super::fasttracker::Ft2Envelope,
     pub pitch_envelope: EnvelopeCursor,
     pub volume_envelope_on: bool,
     pub panning_envelope_on: bool,

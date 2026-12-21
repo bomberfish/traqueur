@@ -229,6 +229,143 @@ fn advance(cursor: &mut EnvelopeCursor, envelope: &Envelope, released: bool) -> 
     (ended, held)
 }
 
+/// FastTracker 2's envelope as it runs one: a tick count that must land
+/// exactly on a point's tick for anything to happen there, and between
+/// points a value in 8.8 fixed point stepped by a whole delta. A voice that
+/// takes up another instrument without starting its envelopes over carries
+/// the old value and step on until the count lands on one of the new
+/// envelope's points.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Ft2Envelope {
+    count: u16,
+    point: u8,
+    value: i16,
+    step: i16,
+}
+
+impl Ft2Envelope {
+    fn restart(&mut self) {
+        self.count = u16::MAX;
+        self.point = 0;
+    }
+
+    fn point(envelope: &Envelope, index: u8) -> (u16, i16) {
+        envelope.points.get(index as usize).map_or((0, 0), |point| (point.tick, point.value as i16))
+    }
+
+    /// The key is released: a count past the point it is heading for is
+    /// pulled back to just before it.
+    fn release(&mut self, envelope: &Envelope) {
+        let (tick, _) = Self::point(envelope, self.point);
+        if self.count >= tick {
+            self.count = tick.wrapping_sub(1);
+        }
+    }
+
+    /// `Lxx`: puts the envelope at tick `position`, its value and step
+    /// worked out as FastTracker 2 does.
+    fn set_position(&mut self, envelope: &Envelope, position: u8) {
+        self.count = (position as u16).wrapping_sub(1);
+        let count = envelope.points.len() as i32;
+        let at = |index: i32| Self::point(envelope, index.clamp(0, u8::MAX as i32) as u8);
+        let mut point = 0i32;
+        let mut update = true;
+        let mut tick = position as i16;
+        if count > 1 {
+            point += 1;
+            for _ in 0..count - 1 {
+                if tick < at(point).0 as i16 {
+                    point -= 1;
+                    tick -= at(point).0 as i16;
+                    if tick == 0 {
+                        update = false;
+                        break;
+                    }
+                    let ((x0, y0), (x1, y1)) = (at(point), at(point + 1));
+                    let width = x1 as i16 - x0 as i16;
+                    if width <= 0 {
+                        update = true;
+                        break;
+                    }
+                    let rise = (y1 - y0) as i8 as i32;
+                    self.step = ((rise << 8) / width as i32) as i16;
+                    self.value = (y0 << 8).wrapping_add((self.step as i32 * (tick as i32 - 1)) as i16);
+                    point += 1;
+                    update = false;
+                    break;
+                }
+                point += 1;
+            }
+            if update {
+                point -= 1;
+            }
+        }
+        if update {
+            self.step = 0;
+            self.value = at(point).1 << 8;
+        }
+        if point >= count {
+            point = (count - 1).max(0);
+        }
+        self.point = point as u8;
+    }
+
+    /// One tick: the envelope's value now, in 8.8 fixed point (0..=64).
+    fn step(&mut self, envelope: &Envelope, held: bool) -> i32 {
+        let mut point = self.point;
+        let mut value = 0i16;
+        let mut interpolated = false;
+        self.count = self.count.wrapping_add(1);
+        if self.count == Self::point(envelope, point).0 {
+            self.value = Self::point(envelope, point).1 << 8;
+            point += 1;
+            if let Some((start, end)) = envelope.loop_ {
+                point -= 1;
+                let sustain = envelope.sustain.map(|(sustain, _)| sustain);
+                if point == end && (sustain != Some(point) || held) {
+                    point = start;
+                    let (tick, level) = Self::point(envelope, point);
+                    self.count = tick;
+                    self.value = level << 8;
+                }
+                point += 1;
+            }
+            if (point as usize) < envelope.points.len() {
+                let stops = held && envelope.sustain.is_some_and(|(sustain, _)| point - 1 == sustain);
+                if stops {
+                    self.step = 0;
+                } else {
+                    self.point = point;
+                    let (x0, y0) = Self::point(envelope, point - 1);
+                    let (x1, y1) = Self::point(envelope, point);
+                    let width = x1 as i16 - x0 as i16;
+                    if width > 0 {
+                        let rise = (y1 - y0) as i8 as i32;
+                        self.step = ((rise << 8) / width as i32) as i16;
+                        value = self.value;
+                        interpolated = true;
+                    } else {
+                        self.step = 0;
+                    }
+                }
+            } else {
+                self.step = 0;
+            }
+        }
+        if !interpolated {
+            self.value = self.value.wrapping_add(self.step);
+            value = self.value;
+            // (FastTracker 2 tests the high byte unsigned.)
+            let high = (value >> 8) as u8;
+            if high > 64 {
+                value = if high <= 160 { 64 * 256 } else { 0 };
+                self.step = 0;
+            }
+        }
+        value as i32
+    }
+}
+
 impl Voice {
     /// What a FastTracker channel starts with: its fade whole, its
     /// panning envelope free to move.
@@ -244,6 +381,12 @@ impl Voice {
         self.volume_envelope = EnvelopeCursor::default();
         self.panning_envelope = EnvelopeCursor::default();
         self.fade_step = instrument.map(|instrument| instrument.fadeout);
+        if instrument.is_none_or(|instrument| instrument.volume_envelope.enabled) {
+            self.ft2_volume.restart();
+        }
+        if instrument.is_none_or(|instrument| instrument.panning_envelope.enabled) {
+            self.ft2_panning.restart();
+        }
     }
 
     fn restart_auto_vibrato(&mut self) {
@@ -255,8 +398,33 @@ impl Voice {
     /// FastTracker instrument's envelopes, which then move on a tick; the
     /// fade-out takes its step between the two, when the note is
     /// `sounding`.
-    pub(super) fn fasttracker_envelopes(&mut self, instrument: &Instrument, sounding: bool, quirks: Quirks) -> (f32, i32) {
+    pub(super) fn fasttracker_envelopes(
+        &mut self,
+        instrument: &Instrument,
+        sounding: bool,
+        quirks: Quirks,
+        exact: bool,
+    ) -> (f32, i32) {
         let runs = |envelope: &Envelope| envelope.enabled && !envelope.points.is_empty();
+        if exact {
+            // FastTracker 2's own: the fade first, then the envelopes, the
+            // panning returned in 8.8 fixed point from the centre.
+            if self.fading && sounding {
+                self.fade = (self.fade - self.fade_step.unwrap_or(instrument.fadeout) as i32).max(0);
+            }
+            let held = !self.key_off;
+            let volume = if instrument.volume_envelope.enabled {
+                (self.ft2_volume.step(&instrument.volume_envelope, held) >> 8) as f32 / 64.0
+            } else {
+                1.0
+            };
+            let pan = if instrument.panning_envelope.enabled {
+                self.ft2_panning.step(&instrument.panning_envelope, held) - 32 * 256
+            } else {
+                0
+            };
+            return (volume, pan);
+        }
         let (mut volume, mut pan) = (1.0, 0);
         let envelope = &instrument.volume_envelope;
         if runs(envelope) {
@@ -291,7 +459,8 @@ impl Voice {
     /// are the channel's, and a later note finds them where they got to.
     pub(super) fn fasttracker_idle(&mut self, module: &Module, quirks: Quirks) {
         if let Some(instrument) = definition(module, self.instrument) {
-            self.fasttracker_envelopes(instrument, false, quirks);
+            let exact = !module.tracker.starts_with("ModPlug Tracker");
+            self.fasttracker_envelopes(instrument, false, quirks, exact);
         }
     }
 }
@@ -561,10 +730,19 @@ impl Player {
                 // volume envelope has a sustain point.
                 let sustained = definition(module, state.instrument)
                     .is_some_and(|instrument| instrument.volume_envelope.sustain.is_some());
+                let instrument = definition(module, state.instrument);
                 let voice = &mut self.voices[channel];
                 voice.volume_envelope.tick = p as u16;
                 if sustained || !quirks.has(Quirk::EnvelopePositionNeedsSustain) {
                     voice.panning_envelope.tick = p as u16;
+                }
+                if let Some(instrument) = instrument {
+                    if instrument.volume_envelope.enabled {
+                        voice.ft2_volume.set_position(&instrument.volume_envelope, p);
+                    }
+                    if sustained {
+                        voice.ft2_panning.set_position(&instrument.panning_envelope, p);
+                    }
                 }
             }
             Fx::Retrigger(every) => self.fasttracker_retrigger(song, channel, every as u32, ticks),
@@ -1081,6 +1259,8 @@ impl Player {
             resonance: state.resonance,
             volume_envelope: old.volume_envelope,
             panning_envelope: old.panning_envelope,
+            ft2_volume: old.ft2_volume,
+            ft2_panning: old.ft2_panning,
             volume_envelope_on: true,
             panning_envelope_on: old.panning_envelope_on,
             pitch_envelope_on: true,
@@ -1098,10 +1278,24 @@ impl Player {
 
     /// Releases the channel's key.
     fn fasttracker_release(&mut self, song: &Song, channel: usize) {
-        let instrument = definition(&song.module, self.channels[channel].instrument);
+        let module = &song.module;
+        let instrument = definition(module, self.channels[channel].instrument);
         let voice = &mut self.voices[channel];
         voice.key_off = true;
         let Some(instrument) = instrument else { return };
+        if !module.tracker.starts_with("ModPlug Tracker") {
+            // FastTracker 2 pulls the counts back (the panning envelope's
+            // only when it is off, a slip of its own), and fades any
+            // released note.
+            if !instrument.panning_envelope.enabled {
+                voice.ft2_panning.release(&instrument.panning_envelope);
+            }
+            if instrument.volume_envelope.enabled {
+                voice.ft2_volume.release(&instrument.volume_envelope);
+            }
+            voice.fading = true;
+            return;
+        }
         // The fade is what ends a note without an envelope; with one, the
         // fade runs beside it.
         if !instrument.volume_envelope.enabled || (voice.active && instrument.fadeout != 0) {
@@ -1351,6 +1545,28 @@ mod tests {
         module.quirks.unset(Quirk::ArpeggioCountsDown);
         let mut other = player(module);
         assert_eq!(periods(&mut other, 6), vec![base, x, y, base, x, y]);
+    }
+
+    #[test]
+    fn fasttracker_envelopes_step_by_whole_deltas_and_carry_across_instruments() {
+        use crate::module::{Envelope, EnvelopePoint};
+        let envelope = |points: &[(u16, u8)]| Envelope {
+            enabled: true,
+            points: points.iter().map(|&(tick, value)| EnvelopePoint { tick, value }).collect(),
+            ..Envelope::default()
+        };
+        // 64 down to 0 over ten ticks: a step of -16384 / 10, the
+        // remainder dropped, in 8.8 fixed point.
+        let falling = envelope(&[(0, 64), (10, 0)]);
+        let mut state = Ft2Envelope::default();
+        state.restart();
+        let values: Vec<i32> = (0..4).map(|_| state.step(&falling, true)).collect();
+        assert_eq!(values, [16384, 16384 - 1638, 16384 - 2 * 1638, 16384 - 3 * 1638]);
+        // Another instrument's envelope, its points behind the count: the
+        // old step runs on, through what would have been its end.
+        let flat = envelope(&[(0, 32), (2, 32)]);
+        let values: Vec<i32> = (0..2).map(|_| state.step(&flat, true)).collect();
+        assert_eq!(values, [16384 - 4 * 1638, 16384 - 5 * 1638]);
     }
 
     #[test]
