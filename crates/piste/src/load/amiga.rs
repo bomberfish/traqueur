@@ -11,6 +11,7 @@
 //! so that both produce the same patterns, orders and sample shapes.
 
 use crate::load::reader::{LoadError, Pcm, Reader, Result};
+use crate::quirks::Quirk;
 use crate::module::{
     Cell, ChannelSetting, Format, Loop, LoopKind, Module, ORDER_END, ORDER_SKIP, Pattern, Sample,
 };
@@ -443,6 +444,12 @@ fn load_signed(data: &[u8]) -> Result<Module> {
     let mut patterns: Vec<Pattern> =
         (0..pattern_count).map(|_| Pattern { rows: ROWS, cells: vec![Cell::default(); ROWS * channels] }).collect();
     let mut only_amiga_notes = true;
+    // For telling files timed by the screen's refresh, where every Fxx is
+    // a speed: they hold slow "tempos", and never a speed and a tempo on
+    // one row.
+    let mut slow_tempos = false;
+    let mut surely_cia = false;
+    let (mut speed_on_row, mut tempo_on_row) = (false, false);
     seek_lenient(&mut reader, signature.pattern_offset);
     for file_pattern in 0..file_patterns {
         let bytes = reader.bytes_lenient(ROWS * read_channels * 4);
@@ -454,6 +461,16 @@ fn load_signed(data: &[u8]) -> Result<Module> {
                 only_amiga_notes = false;
             }
             let (row, channel) = (index / read_channels, index % read_channels + first_channel);
+            if index % read_channels == 0 {
+                (speed_on_row, tempo_on_row) = (false, false);
+            }
+            if cell.effect == 15 && cell.param >= 32 {
+                tempo_on_row = true;
+                slow_tempos |= cell.param < 100;
+            } else if cell.effect == 15 && cell.param != 0 {
+                speed_on_row = true;
+            }
+            surely_cia |= speed_on_row && tempo_on_row;
             if let Some(slot) = pattern.cells.get_mut(row * channels + channel) {
                 *slot = cell;
             }
@@ -522,6 +539,10 @@ fn load_signed(data: &[u8]) -> Result<Module> {
         && only_amiga_notes
         && !has_zero_loop_length;
     module.warnings = warnings;
+    let long_samples = module.samples.iter().any(|sample| sample.data.len() > 65535);
+    if matches!(&magic, b"M.K." | b"M!K!") && slow_tempos && !surely_cia && !long_samples {
+        module.quirks.set(Quirk::VblankSuspect);
+    }
     Ok(module)
 }
 

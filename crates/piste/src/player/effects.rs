@@ -3,6 +3,7 @@
 
 use super::{Player, recall};
 use crate::module::{Format, NewNoteAction, VolCmd};
+use crate::quirks::Quirk;
 use crate::song::Song;
 use crate::tables::{IT_VOLUME_PORTA, retrigger_volume, waveform};
 
@@ -251,7 +252,7 @@ impl Player {
         let mut parameter = cell.param;
         // Scream Tracker remembers one parameter for all of these, and
         // takes note of any parameter byte, with an effect beside it or not.
-        if format == Format::S3m && quirks {
+        if quirks.has(Quirk::SharedEffectMemory) {
             if matches!(cell.effect, 4..=6 | 9..=12 | 17..=19) {
                 parameter = recall(&mut state.mem_shared, parameter);
             } else if parameter != 0 {
@@ -264,7 +265,7 @@ impl Player {
         let fx = decode(format, cell.effect, parameter);
 
         // Each effect's own memory.
-        let classic_no_memory = format == Format::Mod && quirks;
+        let classic_no_memory = quirks.has(Quirk::NoSlideMemory);
         let fx = match fx {
             Fx::PortaUp(p) if !classic_no_memory => Fx::PortaUp(recall(&mut state.mem_porta_up, p)),
             Fx::PortaDown(p) if !classic_no_memory => {
@@ -341,7 +342,7 @@ impl Player {
         let module = &song.module;
         let format = module.format;
         let scream = matches!(format, Format::S3m | Format::It);
-        let fast = self.quirks && module.fast_volume_slides && format == Format::S3m;
+        let fast = !self.quirks.is_empty() && module.fast_volume_slides && format == Format::S3m;
         let every_tick = format == Format::It && !module.old_effects;
         let row = self.row;
         let fx = self.channels[channel].fx;
@@ -357,15 +358,30 @@ impl Player {
                 if p >= 0x20 {
                     // ProTracker changes tempo one tick late, except on the
                     // very first row, which sets the song's starting tempo.
-                    if format == Format::Mod && self.quirks && self.seconds > 0.0 {
+                    if self.quirks.has(Quirk::VblankTiming) {
+                        self.speed = p as u32;
+                    } else if self.quirks.has(Quirk::TempoOnSecondTick) && self.seconds > 0.0 {
                         self.pending_tempo = Some(p as u32);
                     } else {
                         self.tempo = p as u32;
                     }
                 }
             }
-            Fx::Jump(p) => self.jump_order = Some(p as usize),
-            Fx::Break(p) => self.break_row = Some(p as usize),
+            Fx::Jump(p) => {
+                self.jump_order = Some(p as usize);
+                self.next_start_row = 0;
+                // FastTracker and ProTracker: a jump to the right of a break
+                // takes the break's row away.
+                if matches!(format, Format::Mod | Format::Xm) && self.break_row.is_some() {
+                    self.break_row = Some(0);
+                }
+            }
+            // Scream Tracker ignores a break to a row it cannot have.
+            Fx::Break(p) if format == Format::S3m && p >= 64 => {}
+            Fx::Break(p) => {
+                self.break_row = Some(p as usize);
+                self.next_start_row = 0;
+            }
             Fx::SetVolume(p) => state.volume = (p as i32).min(64),
             Fx::SetPan(p) => {
                 state.pan = p as i32;
@@ -413,27 +429,62 @@ impl Player {
             Fx::TremoloWave(p) => state.tremolo_wave = p,
             Fx::PanbrelloWave(p) => state.panbrello_wave = p,
             Fx::PatternLoop(count) => {
+                // Scream Tracker keeps one loop for the whole song, not one
+                // a channel.
+                let waits = self.quirks.has(Quirk::OneLoopAtATime)
+                    && self.channels.iter().enumerate().any(|(other, state)| other != channel && state.loop_count != 0);
+                let state = if format == Format::S3m { &mut self.channels[0] } else { &mut self.channels[channel] };
+                let mut jump = false;
                 if count == 0 {
                     state.loop_row = row;
                 } else if state.loop_count == 0 {
-                    state.loop_count = count as u32;
-                    self.loop_jump = Some(state.loop_row);
+                    if !waits {
+                        state.loop_count = count as u32;
+                        jump = true;
+                    }
                 } else {
                     state.loop_count -= 1;
                     if state.loop_count > 0 {
-                        self.loop_jump = Some(state.loop_row);
-                    } else {
+                        jump = true;
+                    } else if scream {
                         // Done: a second loop command starts from here.
                         state.loop_row = row + 1;
                     }
                 }
-            }
-            Fx::PatternDelay(p) => {
-                if self.pattern_delay == 0 {
-                    self.pattern_delay = p as u32;
+                if jump {
+                    let target = state.loop_row;
+                    self.next_start_row = target;
+                    self.loop_jump = Some(target);
+                    match format {
+                        // FastTracker: the loop takes over the row of a
+                        // break to its left.
+                        Format::Xm if self.break_row.is_some() => self.break_row = Some(target),
+                        // Impulse Tracker: and cancels a jump to its left.
+                        Format::It => self.jump_order = None,
+                        _ => {}
+                    }
                 }
             }
-            Fx::FineDelay(p) => self.fine_delay += p as u32,
+            Fx::PatternDelay(p) => match format {
+                // The first delay on the row counts; Scream Tracker does not
+                // count an empty one, Impulse Tracker does.
+                Format::S3m => {
+                    if self.pattern_delay == 0 && p != 0 {
+                        self.pattern_delay = 1 + p as u32;
+                    }
+                }
+                Format::It => {
+                    if self.pattern_delay == 0 {
+                        self.pattern_delay = 1 + p as u32;
+                    }
+                }
+                _ => self.pattern_delay = 1 + p as u32,
+            },
+            Fx::FineDelay(p) => {
+                if self.pass == 0 {
+                    self.fine_delay += p as u32;
+                }
+            }
             Fx::NoteCut(0) if format != Format::It => state.volume = 0,
             Fx::Filter(p) => {
                 if p < 0x80 {
@@ -507,12 +558,25 @@ impl Player {
         self.channels[channel].period = period;
     }
 
+    /// A row delay playing the row again: the first tick's effects, but no
+    /// new note unless it was a delayed one, which waits for its tick again.
+    pub(super) fn channel_again(&mut self, song: &Song, channel: usize) {
+        let state = &mut self.channels[channel];
+        if state.delay != 0 {
+            return;
+        }
+        state.vibrato_delta = 0;
+        state.tremolo_delta = 0;
+        state.panbrello_delta = 0;
+        self.first_tick(song, channel);
+    }
+
     /// What a channel's cell does on every tick after the first.
     pub(super) fn channel_tick(&mut self, song: &Song, channel: usize) {
         let module = &song.module;
         let format = module.format;
         let scream = matches!(format, Format::S3m | Format::It);
-        let fast = self.quirks && module.fast_volume_slides && format == Format::S3m;
+        let fast = !self.quirks.is_empty() && module.fast_volume_slides && format == Format::S3m;
         let tick = self.tick;
 
         let delay = self.channels[channel].delay;

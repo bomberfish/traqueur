@@ -320,6 +320,8 @@ pub struct Module {
     pub fast_volume_slides: bool,
     /// Periods are clamped to the Amiga's range (ProTracker, S3M's flag).
     pub amiga_limits: bool,
+    /// The quirks of the tracker that made the file.
+    pub quirks: crate::quirks::Quirks,
     /// Pattern highlighting hints.
     pub rows_per_beat: u8,
     pub rows_per_measure: u8,
@@ -362,6 +364,7 @@ impl Module {
             compatible_gxx: false,
             fast_volume_slides: false,
             amiga_limits: false,
+            quirks: crate::quirks::Quirks::of(format),
             rows_per_beat: 4,
             rows_per_measure: 16,
             warnings: Vec::new(),

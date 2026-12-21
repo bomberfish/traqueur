@@ -5,6 +5,7 @@ use std::sync::{Arc, OnceLock};
 use crate::load::LoadError;
 use crate::module::{Envelope, Instrument, Module};
 use crate::player::Player;
+use crate::quirks::Quirk;
 use crate::wave::Prepared;
 
 /// A module together with its samples laid out for playback. Immutable and
@@ -17,6 +18,8 @@ pub struct Song {
 
 /// Songs that have not ended by this many seconds are taken to loop forever.
 const LONGEST_SONG: f64 = 3.0 * 3600.0;
+/// A ProTracker song this long has probably had its speeds read as tempos.
+const VBLANK_SUSPICIOUS: f64 = 480.0;
 
 impl Song {
     /// Parses a module file.
@@ -27,8 +30,28 @@ impl Song {
     /// Takes a parsed module, checks it over and prepares its samples.
     pub fn new(mut module: Module) -> Arc<Song> {
         sanitise(&mut module);
+        let suspect = module.quirks.has(Quirk::VblankSuspect);
+        module.quirks.unset(Quirk::VblankSuspect);
         let waves = module.samples.iter_mut().map(Prepared::take).collect();
-        Arc::new(Song { module, waves, duration: OnceLock::new() })
+        let mut song = Arc::new(Song { module, waves, duration: OnceLock::new() });
+        if suspect {
+            // Read as tempos, do the song's Fxx commands make it implausibly
+            // long? Then they were speeds, unless that makes it longer yet.
+            let length = |song: &Arc<Song>| Player::new(song.clone(), 48_000).skip_to_end(LONGEST_SONG);
+            let as_tempos = length(&song);
+            if as_tempos >= VBLANK_SUSPICIOUS {
+                let Some(inner) = Arc::get_mut(&mut song) else { return song };
+                inner.module.quirks.set(Quirk::VblankTiming);
+                if length(&song) >= as_tempos {
+                    if let Some(inner) = Arc::get_mut(&mut song) {
+                        inner.module.quirks.unset(Quirk::VblankTiming);
+                    }
+                } else if let Some(inner) = Arc::get_mut(&mut song) {
+                    inner.module.tracker = "ProTracker (VBlank)".to_string();
+                }
+            }
+        }
+        song
     }
 
     /// Frames in a sample as it was loaded.

@@ -1,0 +1,159 @@
+//! Tracker quirks: the ways a tracker departs from the plain reading of
+//! its format, which music written in it came to rely on.
+//!
+//! A loader works out which tracker made a file and records that
+//! tracker's quirks in the module. The player follows them unless told
+//! not to, in which case every format plays by its plain rules.
+
+use crate::module::Format;
+
+/// One quirk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Quirk {
+    /// ProTracker timed by the screen's refresh: `Fxx` always sets the
+    /// ticks per row, never the tempo.
+    VblankTiming,
+    /// The loader could not tell whether the file wants [`VblankTiming`];
+    /// settled by the song's length once it is loaded.
+    ///
+    /// [`VblankTiming`]: Quirk::VblankTiming
+    VblankSuspect,
+    /// ProTracker: a new tempo takes hold on the row's second tick.
+    TempoOnSecondTick,
+    /// ProTracker: slides do not remember their last parameter.
+    NoSlideMemory,
+    /// ProTracker: a row delay beside a pattern break passes over the row
+    /// broken to.
+    DelayBreakSkipsRow,
+    /// ProTracker, FastTracker: a pattern loop beside a row delay comes
+    /// back one row late.
+    LoopAfterDelaySkipsRow,
+    /// FastTracker: after `E60`, the next pattern starts on that row.
+    LoopRestartsNextPattern,
+    /// Scream Tracker: one parameter memory shared by most effects.
+    SharedEffectMemory,
+    /// Impulse Tracker: pitch is a whole number of hertz.
+    WholeHertz,
+    /// ModPlug Tracker: its own, louder mixing levels.
+    ModPlugLevels,
+    /// ModPlug Tracker: a pattern loop waits while another channel's loop
+    /// is running.
+    OneLoopAtATime,
+}
+
+impl Quirk {
+    pub const ALL: [Quirk; 11] = [
+        Quirk::VblankTiming,
+        Quirk::VblankSuspect,
+        Quirk::TempoOnSecondTick,
+        Quirk::NoSlideMemory,
+        Quirk::DelayBreakSkipsRow,
+        Quirk::LoopAfterDelaySkipsRow,
+        Quirk::LoopRestartsNextPattern,
+        Quirk::SharedEffectMemory,
+        Quirk::WholeHertz,
+        Quirk::ModPlugLevels,
+        Quirk::OneLoopAtATime,
+    ];
+
+    /// A short name for display.
+    pub fn name(self) -> &'static str {
+        match self {
+            Quirk::VblankTiming => "vblank timing",
+            Quirk::VblankSuspect => "timing unknown",
+            Quirk::TempoOnSecondTick => "late tempo",
+            Quirk::NoSlideMemory => "no slide memory",
+            Quirk::DelayBreakSkipsRow => "delay+break skips a row",
+            Quirk::LoopAfterDelaySkipsRow => "loop+delay skips a row",
+            Quirk::LoopRestartsNextPattern => "E60 carries over",
+            Quirk::SharedEffectMemory => "shared effect memory",
+            Quirk::WholeHertz => "whole-hertz pitch",
+            Quirk::ModPlugLevels => "modplug levels",
+            Quirk::OneLoopAtATime => "one loop at a time",
+        }
+    }
+}
+
+/// A set of quirks.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Quirks(u128);
+
+impl Quirks {
+    /// No quirks: the plain rules.
+    pub const fn none() -> Quirks {
+        Quirks(0)
+    }
+
+    /// What the format's own tracker does: ProTracker for MOD, Scream
+    /// Tracker 3 for S3M, FastTracker 2 for XM, Impulse Tracker for IT.
+    pub fn of(format: Format) -> Quirks {
+        let list: &[Quirk] = match format {
+            Format::Mod => &[
+                Quirk::TempoOnSecondTick,
+                Quirk::NoSlideMemory,
+                Quirk::DelayBreakSkipsRow,
+                Quirk::LoopAfterDelaySkipsRow,
+            ],
+            Format::S3m => &[Quirk::SharedEffectMemory],
+            Format::Xm => &[Quirk::LoopAfterDelaySkipsRow, Quirk::LoopRestartsNextPattern],
+            Format::It => &[Quirk::WholeHertz],
+        };
+        let mut quirks = Quirks::none();
+        for quirk in list {
+            quirks.set(*quirk);
+        }
+        quirks
+    }
+
+    pub fn has(self, quirk: Quirk) -> bool {
+        self.0 & (1 << quirk as u8) != 0
+    }
+
+    pub fn set(&mut self, quirk: Quirk) {
+        self.0 |= 1 << quirk as u8;
+    }
+
+    pub fn unset(&mut self, quirk: Quirk) {
+        self.0 &= !(1 << quirk as u8);
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The quirks in the set.
+    pub fn iter(self) -> impl Iterator<Item = Quirk> {
+        Quirk::ALL.into_iter().filter(move |quirk| self.has(*quirk))
+    }
+}
+
+impl std::fmt::Debug for Quirks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_set().entries(self.iter()).finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sets_hold_what_was_put_in() {
+        let mut quirks = Quirks::none();
+        assert!(quirks.is_empty());
+        quirks.set(Quirk::WholeHertz);
+        quirks.set(Quirk::VblankTiming);
+        assert!(quirks.has(Quirk::WholeHertz) && quirks.has(Quirk::VblankTiming));
+        assert!(!quirks.has(Quirk::SharedEffectMemory));
+        quirks.unset(Quirk::WholeHertz);
+        assert_eq!(quirks.iter().collect::<Vec<_>>(), [Quirk::VblankTiming]);
+    }
+
+    #[test]
+    fn every_quirk_is_listed_once() {
+        for (index, quirk) in Quirk::ALL.into_iter().enumerate() {
+            assert_eq!(quirk as usize, index);
+        }
+    }
+}
