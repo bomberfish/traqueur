@@ -235,7 +235,52 @@ fn write_text(path: &std::path::Path, text: &str) {
 pub struct ConfigFile {
     pub path: PathBuf,
     pub config: Config,
+    /// The file could not be read as TOML at all; it is then never
+    /// overwritten, so a typo cannot cost the rest of the settings.
     pub error: Option<String>,
+    /// Something to tell the user about the file that did not stop it
+    /// loading, such as settings that were set aside.
+    pub note: Option<String>,
+}
+
+/// Reads a config whose TOML is sound but some of whose values are not
+/// (a mistyped name, a setting from another version): keeps every setting
+/// that makes sense and names the ones it had to leave out. `None` if the
+/// text is not TOML at all.
+fn lenient(text: &str) -> Option<(Config, Vec<String>)> {
+    let table: toml::Table = toml::from_str(text).ok()?;
+    let fits = |table: &toml::Table| toml::Value::Table(table.clone()).try_into::<Config>().is_ok();
+    let mut kept = toml::Table::new();
+    let mut ignored = Vec::new();
+    for (section, value) in table {
+        match value {
+            toml::Value::Table(entries) => {
+                kept.insert(section.clone(), toml::Value::Table(toml::Table::new()));
+                for (key, entry) in entries {
+                    let mut trial = kept.clone();
+                    if let Some(toml::Value::Table(target)) = trial.get_mut(&section) {
+                        target.insert(key.clone(), entry);
+                    }
+                    if fits(&trial) {
+                        kept = trial;
+                    } else {
+                        ignored.push(format!("{section}.{key}"));
+                    }
+                }
+            }
+            other => {
+                let mut trial = kept.clone();
+                trial.insert(section.clone(), other);
+                if fits(&trial) {
+                    kept = trial;
+                } else {
+                    ignored.push(section);
+                }
+            }
+        }
+    }
+    let config = toml::Value::Table(kept).try_into::<Config>().ok()?;
+    Some((config, ignored))
 }
 
 impl ConfigFile {
@@ -244,7 +289,15 @@ impl ConfigFile {
         let (config, error) = match read_text(&path) {
             Some(text) => match toml::from_str::<Config>(&text) {
                 Ok(config) => (config, None),
-                Err(error) => (Config::default(), Some(error.message().to_string())),
+                Err(error) => match lenient(&text) {
+                    // Values that make no sense are set aside, the rest kept,
+                    // and the file can be written again.
+                    Some((config, ignored)) => {
+                        let note = format!("ignored {} (not understood), using defaults there", ignored.join(", "));
+                        return ConfigFile { path, config, error: None, note: Some(note) };
+                    }
+                    None => (Config::default(), Some(error.message().to_string())),
+                },
             },
             None => {
                 let mut config = Config::default();
@@ -252,7 +305,7 @@ impl ConfigFile {
                 (config, None)
             }
         };
-        ConfigFile { path, config, error }
+        ConfigFile { path, config, error, note: None }
     }
 
     /// Writes the config back. A file that failed to parse is left alone so
@@ -301,6 +354,16 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_that_make_no_sense_are_set_aside_not_the_rest() {
+        let text = "[ui]\ntheme = \"nord\"\n[audio]\nvolume = 0.5\ninterpolation = \"default\"\nramping = -1\n";
+        let (config, ignored) = lenient(text).unwrap();
+        assert_eq!(config.ui.theme, "nord");
+        assert_eq!(config.audio.volume, 0.5);
+        assert_eq!(ignored, ["audio.interpolation", "audio.ramping"]);
+        assert!(lenient("not = [toml").is_none());
+    }
 
     #[test]
     fn empty_and_partial_files_parse() {

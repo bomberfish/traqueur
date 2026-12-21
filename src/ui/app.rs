@@ -470,6 +470,9 @@ impl Traqueur {
         };
 
         this.apply_config(cx);
+        if let Some(note) = this.cfg.note.take() {
+            this.error(format!("config.toml: {note}"));
+        }
         if let Some(error) = this.cfg.error.clone() {
             this.error(format!("config.toml: {error}"));
         }
@@ -1151,7 +1154,8 @@ impl Traqueur {
                 }
                 ("theme", name) => {
                     self.cfg.config.ui.theme = name.to_string();
-                    self.apply_config(cx);
+                    // As the settings panel does: applied, and written out.
+                    self.config_changed(cx);
                 }
                 ("unload", _) => {
                     self.current = None;
