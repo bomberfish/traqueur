@@ -3767,16 +3767,23 @@ extern "C" fn step(view: *mut c_void) {
 /// A view's `CADisplayLink` ticks at most 120 times a second: on a 240 Hz
 /// display it fires on every other refresh, whatever frame rate range it is
 /// asked for (measured on macOS 27 with a bare AppKit window as well as
-/// here). `CVDisplayLink` follows the display's true rate. So when a display
-/// faster than 120 Hz is attached, frames are paced the old way.
-/// `TRAQUEUR_DISPLAY_LINK=ca` or `=cv` overrides the choice.
+/// here; see tools/refresh in traqueur). `CVDisplayLink` follows the
+/// display's true rate, on any display, including one plugged in later. So
+/// frames are paced the old way wherever that still works: `CVDisplayLink`
+/// is deprecated, and should a system refuse to start one, the view's link
+/// takes over. `TRAQUEUR_DISPLAY_LINK=ca` or `=cv` overrides the choice.
 fn prefers_cv_display_link(main_thread: MainThreadMarker) -> bool {
+    extern "C" fn nothing(_: *mut c_void) {}
     match std::env::var("TRAQUEUR_DISPLAY_LINK").as_deref() {
         Ok("cv") => true,
         Ok("ca") => false,
-        _ => NSScreen::screens(main_thread)
-            .into_iter()
-            .any(|screen| screen.maximumFramesPerSecond() > 120),
+        _ => {
+            // Try one on the main screen; dropping it stops it again.
+            let Some(screen) = NSScreen::mainScreen(main_thread) else { return false };
+            let screen = objc2::rc::Retained::as_ptr(&screen) as *mut AnyObject;
+            let Some(display_id) = display_id_for_screen(screen) else { return false };
+            WindowFrameSource::new(std::ptr::null_mut(), nothing).start(display_id).is_ok()
+        }
     }
 }
 

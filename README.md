@@ -126,8 +126,8 @@ padding = 4
 radius = 0
 square_corners = true
 smooth_scroll = true
-channel_colours = true   # each channel its own colour
-meter_colours = true     # spectrum and level meters green, yellow, red
+channel_colours = false  # each channel its own colour
+meter_colours = false    # spectrum and level meters green, yellow, red
 hex_rows = false
 fps_meter = false
 wide_gamut = true         # the default theme in Display P3 where the display has it
@@ -190,9 +190,10 @@ your own settings alone.
 `TRAQUEUR_DISPLAY=<n>` opens the window on the n-th display.
 
 Frames are drawn at the display's own rate, focused or not. On macOS,
-GPUI's display link ticks at most 120 times a second, so when a faster
-display is attached frames are paced by `CVDisplayLink` instead; that is
-the one change in the vendored copy of GPUI's macOS backend
+GPUI's display link ticks at most 120 times a second, so frames are
+paced by `CVDisplayLink` instead wherever one can still be started (it
+is deprecated; the view's own link takes over if not); that is the one
+change in the vendored copy of GPUI's macOS backend
 (`vendor/gpui_platform_macos`, wired in through `[patch.crates-io]`).
 `TRAQUEUR_DISPLAY_LINK=ca` or `=cv` forces either.
 
