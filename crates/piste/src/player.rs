@@ -559,7 +559,7 @@ impl Player {
         let rate = self.rate as f64 / (1u64 << FRAC_BITS) as f64;
         self.voices.iter().filter(|voice| voice.active && !voice.dying).filter_map(move |voice| {
             let level = voice.gains.target_left.abs() + voice.gains.target_right.abs();
-            (level > 0.0 && voice.cursor.increment > 0).then(|| Sounding {
+            (level > 0.0 && voice.cursor.increment > 0).then_some(Sounding {
                 channel: voice.channel,
                 sample: voice.sample,
                 rate: voice.cursor.increment as f64 * rate,
