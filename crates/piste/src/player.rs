@@ -1956,10 +1956,27 @@ impl Player {
             }
         }
 
+        // Scream Tracker's glide never moves the sample along: one that ran
+        // to its end stays there, silent, until a note without a glide
+        // (a note-off leaves it at the top instead).
+        let ran_out = glide
+            && module.format == Format::S3m
+            && self.quirks.has(Quirk::St3PeriodLimits)
+            && !self.voices[channel].active
+            && !self.voices[channel].dying
+            && self.channels[channel].period != 0;
+        // One a note-off parked at its top plays again from there, but at
+        // the pitch it had, gliding on to the note.
+        let parked = glide
+            && module.format == Format::S3m
+            && self.quirks.has(Quirk::St3PeriodLimits)
+            && !sounding
+            && self.voices[channel].dying
+            && self.channels[channel].period != 0;
         if has_note {
             let instrument = self.channels[channel].instrument;
             match self.resolve(module, instrument, cell.note) {
-                Some((sample_index, note)) if glide && sounding => {
+                Some((sample_index, note)) if glide && (sounding || ran_out) => {
                     // Glide to the note on the sample already playing.
                     let state = &self.channels[channel];
                     let sample = &module.samples[state.sample.min(module.samples.len() - 1)];
@@ -1970,6 +1987,13 @@ impl Player {
                         state.target_period = period;
                         state.pattern_note = cell.note;
                     }
+                }
+                Some((sample_index, note)) if parked => {
+                    let period = self.channels[channel].period;
+                    self.start_note(song, channel, sample_index, note, cell.note);
+                    let state = &mut self.channels[channel];
+                    state.target_period = state.period;
+                    state.period = period;
                 }
                 Some((sample_index, note)) => self.start_note(song, channel, sample_index, note, cell.note),
                 None => {
@@ -1984,6 +2008,11 @@ impl Player {
                 self.channels[channel].adlib_off = true;
             }
             match cell.note {
+                // Scream Tracker's note-off parks even a finished sample
+                // at its top, where a glide takes it up again.
+                NOTE_OFF if module.format == Format::S3m && !self.voices[channel].active => {
+                    self.voices[channel].dying = true;
+                }
                 NOTE_OFF => self.key_off(song, channel),
                 NOTE_CUT => self.voices[channel].dying = true,
                 NOTE_FADE => self.voices[channel].fading = true,
@@ -4099,6 +4128,22 @@ mod tests {
         let mut player = Player::new(Song::new(scream), 48_000);
         render(&mut player, 960);
         assert_eq!(player.voices[0].cursor.increment, ((24909u64 * 1_000_000) << (FRAC_BITS - 16)) / (46 * 48_000));
+    }
+
+    #[test]
+    fn scream_tracker_glides_leave_a_finished_sample_finished() {
+        // A sample that has run out stays silent under a glide, instrument
+        // and all; a note-off leaves it at its top, and the glide plays it.
+        let glide = Cell { note: 66, instrument: 1, effect: 7, param: 0x10, ..Cell::default() };
+        let off = Cell { note: NOTE_OFF, ..Cell::default() };
+        let mut scream = module(Format::S3m, vec![note(61), glide, off, glide]);
+        scream.samples[0].loop_ = Loop::default();
+        let mut player = Player::new(Song::new(scream), 48_000);
+        let row = 5760;
+        let (left, _) = render(&mut player, row * 4);
+        assert!(left[..300].iter().any(|&sample| sample != 0.0));
+        assert!(left[row..row * 2].iter().all(|&sample| sample == 0.0));
+        assert!(left[row * 3..row * 3 + 300].iter().any(|&sample| sample != 0.0));
     }
 
     #[test]
