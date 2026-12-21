@@ -28,23 +28,28 @@ impl EnvelopeCursor {
             return (value, true);
         }
 
+        // FastTracker moves on, then looks where it has landed: a position
+        // that lands on the loop's end is the loop's start on the same
+        // tick, so the end point itself is never heard and a cycle lasts
+        // exactly the distance between the two points.
         let mut next = self.tick.saturating_add(1);
         let held = !released && envelope.sustain.is_some();
-        // Impulse Tracker plays the sustain loop alone while the key is
-        // held; FastTracker's loop runs whatever the key is doing.
         if let Some((start, end)) = envelope.loop_ {
-            if (fasttracker || !held) && self.tick >= points[end as usize].tick {
+            // Except that a loop ending where the sustain does lets go of
+            // the envelope once the key has been released.
+            let escape = released && envelope.sustain.is_some_and(|(_, sustain_end)| sustain_end == end);
+            if next == points[end as usize].tick && !escape {
                 next = points[start as usize].tick;
             }
         }
         if held {
             if let Some((start, end)) = envelope.sustain {
-                if self.tick >= points[end as usize].tick {
+                if next == points[end as usize].tick.saturating_add(1) {
                     next = points[start as usize].tick;
                 }
             }
-        }
-        if next > last.tick {
+            self.tick = next;
+        } else if next > last.tick {
             self.tick = last.tick;
             self.ended = true;
         } else {
@@ -326,6 +331,17 @@ mod tests {
         assert_eq!(cursor.tick, 2);
         assert_eq!(cursor.step(&envelope, true, true).0, 64.0);
         assert_eq!(cursor.step(&envelope, true, true).0, 48.0);
+    }
+
+    #[test]
+    fn fasttracker_loops_last_the_distance_between_their_points() {
+        // A decaying echo, looped: 64 to 0 over four ticks, again and again.
+        let mut envelope = envelope(&[(0, 64), (4, 0)]);
+        envelope.loop_ = Some((0, 1));
+        let mut cursor = EnvelopeCursor::default();
+        let values: Vec<f32> = (0..9).map(|_| cursor.step(&envelope, true, true).0).collect();
+        // The end point shares its tick with the start: a cycle is 4 ticks.
+        assert_eq!(values, [64.0, 48.0, 32.0, 16.0, 64.0, 48.0, 32.0, 16.0, 64.0]);
     }
 
     #[test]
