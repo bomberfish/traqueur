@@ -201,6 +201,36 @@ pub fn config_dir() -> PathBuf {
         .join("traqueur")
 }
 
+/// Reads a settings file: from disk, or in a browser from the page's own
+/// storage, under the file's name.
+fn read_text(path: &std::path::Path) -> Option<String> {
+    #[cfg(target_family = "wasm")]
+    {
+        let storage = web_sys::window()?.local_storage().ok()??;
+        storage.get_item(&format!("traqueur/{}", path.file_name()?.to_string_lossy())).ok()?
+    }
+    #[cfg(not(target_family = "wasm"))]
+    std::fs::read_to_string(path).ok()
+}
+
+/// Writes a settings file where `read_text` will find it.
+fn write_text(path: &std::path::Path, text: &str) {
+    #[cfg(target_family = "wasm")]
+    {
+        let storage = web_sys::window().and_then(|window| window.local_storage().ok().flatten());
+        if let (Some(storage), Some(name)) = (storage, path.file_name()) {
+            let _ = storage.set_item(&format!("traqueur/{}", name.to_string_lossy()), text);
+        }
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, text);
+    }
+}
+
 /// A config together with where it lives and what went wrong reading it.
 pub struct ConfigFile {
     pub path: PathBuf,
@@ -211,12 +241,12 @@ pub struct ConfigFile {
 impl ConfigFile {
     pub fn load() -> ConfigFile {
         let path = config_dir().join("config.toml");
-        let (config, error) = match std::fs::read_to_string(&path) {
-            Ok(text) => match toml::from_str::<Config>(&text) {
+        let (config, error) = match read_text(&path) {
+            Some(text) => match toml::from_str::<Config>(&text) {
                 Ok(config) => (config, None),
                 Err(error) => (Config::default(), Some(error.message().to_string())),
             },
-            Err(_) => {
+            None => {
                 let mut config = Config::default();
                 config.playback.restore_session = true;
                 (config, None)
@@ -232,10 +262,7 @@ impl ConfigFile {
             return;
         }
         let Ok(text) = toml::to_string_pretty(&self.config) else { return };
-        if let Some(dir) = self.path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(&self.path, text);
+        write_text(&self.path, &text);
     }
 }
 
@@ -253,19 +280,20 @@ impl Session {
     }
 
     pub fn load() -> Session {
-        std::fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+        // A browser's files do not outlast the page, so there is no
+        // playlist to bring back there.
+        if cfg!(target_family = "wasm") {
+            return Session::default();
+        }
+        read_text(&Self::path()).and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
     }
 
     pub fn save(&self) {
-        let path = Self::path();
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+        if cfg!(target_family = "wasm") {
+            return;
         }
         if let Ok(text) = serde_json::to_string(self) {
-            let _ = std::fs::write(path, text);
+            write_text(&Self::path(), &text);
         }
     }
 }

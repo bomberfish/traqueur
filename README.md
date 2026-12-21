@@ -27,7 +27,7 @@ python3 -m http.server -d web                       # then open localhost:8000
 The same app, drawn with WebGPU. Files come from the page: drop them on
 it, or use "open modules". A page has one thread and no file system, so
 the audio is rendered from the sound callback and the frame loop rather
-than a thread of its own, settings are not kept between visits, and
+than a thread of its own, settings are kept in the page's storage, and
 opening folders, revealing files and WAV export are not there yet.
 
 There is nothing to install besides a Rust toolchain: no C libraries, no

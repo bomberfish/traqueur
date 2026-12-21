@@ -52,7 +52,7 @@ js-sys = "0.3"
 web-time = "1"
 web-sys = { version = "0.3", features = [
     "DataTransfer", "Document", "DragEvent", "Element", "Event", "EventTarget", "File", "FileList",
-    "HtmlElement", "HtmlInputElement", "Window",
+    "HtmlElement", "HtmlInputElement", "Storage", "Window",
 ] }
 
 # GPUI's macOS backend with one change: frames follow displays faster than
