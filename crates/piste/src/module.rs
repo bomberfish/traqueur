@@ -140,6 +140,19 @@ pub const EFFECT_REVERSE_OFFSET: u8 = 46;
 /// (any other). A note on the channel, or on the other channel of its
 /// pair (0 and 1, 2 and 3, ...), turns it forwards again (DigiBooster).
 pub const EFFECT_REVERSE_SAMPLE: u8 = 47;
+/// Effect beyond the letters, in Impulse Tracker's family, for songs with
+/// an [`Echo`]: on the row's first tick, the channel stops feeding the
+/// echo (low nibble 1) or starts again (0); a high nibble of 1 does this
+/// for every channel at once, of 0 or 2 for this one only. Any other
+/// parameter does nothing (DigiBooster Pro's `Vxx`).
+pub const EFFECT_ECHO_SWITCH: u8 = 50;
+/// Effect beyond the letters, in Impulse Tracker's family, for songs with
+/// an [`Echo`]: on the row's first tick, if the channel feeds the echo,
+/// changes one of its settings. Bits 5 and 6 of the parameter pick the
+/// delay, feedback, mix or cross; its low five bits, times eight, are the
+/// new value, near enough (DigiBooster Pro's `Wxx` to `Zxx`). Parameters
+/// below 128 do nothing.
+pub const EFFECT_ECHO_SETTING: u8 = 51;
 
 impl Cell {
     pub fn is_empty(&self) -> bool {
@@ -478,6 +491,26 @@ impl Default for Macros {
     }
 }
 
+/// A stereo echo that some channels are sent through instead of straight
+/// to the output (DigiBooster Pro's). What comes out is the input, less
+/// the mix, plus the delay line, by the mix; what goes into the delay
+/// line is the input and the line's own output, each crossed over to the
+/// other side by the cross and weighed against each other by the
+/// feedback. The echo only runs while some voice feeds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Echo {
+    /// In units of two milliseconds; 0 is taken as 167.
+    pub delay: u8,
+    /// 0..=255: how much of the delay line comes round again.
+    pub feedback: u8,
+    /// 0..=255: how much of the output is the delay line.
+    pub mix: u8,
+    /// 0..=255: how much crosses to the other side.
+    pub cross: u8,
+    /// Which channels feed it at the start, one entry a channel.
+    pub channels: Vec<bool>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Module {
     pub format: Format,
@@ -591,6 +624,8 @@ pub struct Module {
     pub native_interpolation: crate::mixer::Interpolation,
     /// IT: the song's own MIDI macros, when it brings any.
     pub macros: Option<Macros>,
+    /// An echo some channels play through.
+    pub echo: Option<Echo>,
     /// The quirks of the tracker that made the file.
     pub quirks: crate::quirks::Quirks,
     /// Pattern highlighting hints.
@@ -660,6 +695,7 @@ impl Module {
                 Format::Xm | Format::It => crate::mixer::Interpolation::Linear,
             },
             macros: None,
+            echo: None,
             quirks: crate::quirks::Quirks::of(format),
             rows_per_beat: 4,
             rows_per_measure: 16,

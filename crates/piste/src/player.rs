@@ -6,6 +6,7 @@
 //! the places where trackers disagree branch on [`Format`] and the
 //! module's flags.
 
+mod echo;
 mod effects;
 mod fasttracker;
 mod impulse;
@@ -248,6 +249,8 @@ pub struct Player {
     seconds: f64,
     random: u32,
     audition: Option<usize>,
+    /// The song's echo, if it has one.
+    echo: Option<echo::Echo>,
 }
 
 /// Puts a voice's pending sample in place, `past` (in fixed-point frames)
@@ -347,6 +350,7 @@ impl Player {
             seconds: 0.0,
             random: 0x1234_5678,
             audition: None,
+            echo: None,
             song,
         };
         player.reset(0, 0);
@@ -526,6 +530,11 @@ impl Player {
         self.frames_left = 0;
         self.seconds = 0.0;
         self.audition = None;
+        self.echo = module.echo.as_ref().map(|settings| {
+            let mut echo = echo::Echo::new(settings, module.channels, CHUNK);
+            echo.clear(self.rate);
+            echo
+        });
         self.visited = module.orders.iter().map(|_| Vec::new()).collect();
         self.channels = module
             .channel_settings
@@ -675,6 +684,14 @@ impl Player {
                 }
                 _ => None,
             };
+            // A voice sent through the echo goes there, not to the output.
+            let (left, right) = match self.echo.as_mut() {
+                Some(echo) if echo.on.get(voice.channel) == Some(&true) => {
+                    echo.fed = true;
+                    (&mut echo.send_left[..count], &mut echo.send_right[..count])
+                }
+                _ => (&mut *left, &mut *right),
+            };
             let produced = if paula && !wave.is_stereo() {
                 // Paula multiplies each value by the volume as it fetches
                 // it, so a change of level is a step there, not a ramp; the
@@ -716,6 +733,9 @@ impl Player {
             if produced < count {
                 voice.active = false;
             }
+        }
+        if let Some(echo) = self.echo.as_mut() {
+            echo.process(self.rate, left, right);
         }
     }
 
@@ -2032,6 +2052,42 @@ mod tests {
 
     fn crossings(samples: &[f32]) -> usize {
         samples.windows(2).filter(|pair| pair[0] < 0.0 && pair[1] >= 0.0).count()
+    }
+
+    #[test]
+    fn channels_play_through_the_echo_until_switched_off() {
+        use crate::module::{EFFECT_ECHO_SETTING, EFFECT_ECHO_SWITCH, Echo};
+        let with_echo = |cells: Vec<Cell>| {
+            let mut module = module(Format::It, cells);
+            // 100 ms, no feedback, all but a 256th wet.
+            module.echo = Some(Echo { delay: 50, feedback: 0, mix: 255, cross: 0, channels: vec![true] });
+            let mut player = Player::new(Song::new(module), 48_000);
+            render(&mut player, 9_600).0
+        };
+        let level = |samples: &[f32]| samples.iter().fold(0.0f32, |peak, value| peak.max(value.abs()));
+        let mut cells = vec![note(61)];
+        cells.resize(16, Cell::default());
+        let plain = render(&mut Player::new(Song::new(module(Format::It, cells.clone())), 48_000), 9_600).0;
+
+        // The note comes out a delay late.
+        let echoed = with_echo(cells.clone());
+        assert!(level(&echoed[..4_700]) < level(&plain) / 200.0);
+        assert!(level(&echoed[4_900..]) > level(&plain) * 0.9);
+
+        // Switched off on the first row, the channel goes straight out.
+        cells[0].effect = EFFECT_ECHO_SWITCH;
+        cells[0].param = 0x01;
+        assert_eq!(with_echo(cells.clone()), plain);
+
+        // A setting is changed only through a channel that feeds the echo:
+        // the mix down to nothing passes the note through dry.
+        cells[0] = Cell { effect: EFFECT_ECHO_SETTING, param: 0x80 | 0x40, ..note(61) };
+        let dry = with_echo(cells.clone());
+        assert!(level(&dry[..4_700]) > level(&plain) * 0.9);
+        cells[1] = effect(EFFECT_ECHO_SETTING, 0x80 | 0x5F);
+        cells[0].param = 0x01;
+        cells[0].effect = EFFECT_ECHO_SWITCH;
+        assert_eq!(with_echo(cells), plain);
     }
 
     #[test]

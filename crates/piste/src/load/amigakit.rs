@@ -287,8 +287,9 @@ pub(crate) enum Fx {
     ExtraFinePorta,
     PanSlide,
     EnvelopePosition,
-    /// DigiBooster Pro's echo parameters, which libopenmpt plays through
-    /// macros.
+    /// DigiBooster Pro's echo settings (`Wxx` to `Zxx`), the parameter
+    /// encoded as [`EFFECT_ECHO_SETTING`](crate::module::EFFECT_ECHO_SETTING)
+    /// takes it.
     Macro,
     /// Unused by any format here, but a slot some formats' tables name.
     Dummy,
@@ -610,16 +611,10 @@ impl Event {
             Fx::NoteSlideDown => crate::module::EFFECT_NOTE_SLIDE_DOWN,
             Fx::KeyOff => crate::module::EFFECT_KEY_OFF,
             Fx::Reverse => crate::module::EFFECT_REVERSE_SAMPLE,
-            // No letter, or (echo macros) one that would mean something
-            // else to the player.
-            Fx::None
-            | Fx::Volume
-            | Fx::ModEx
-            | Fx::ExtraFinePorta
-            | Fx::EnvelopePosition
-            | Fx::Macro
-            | Fx::Dummy
-            | Fx::Echo => 0,
+            Fx::Echo => crate::module::EFFECT_ECHO_SWITCH,
+            Fx::Macro => crate::module::EFFECT_ECHO_SETTING,
+            // No letter.
+            Fx::None | Fx::Volume | Fx::ModEx | Fx::ExtraFinePorta | Fx::EnvelopePosition | Fx::Dummy => 0,
         };
         // Scream Tracker's `S9F` and `S9E`, as libopenmpt plays them.
         let (effect, param) = match (effect, self.param) {
