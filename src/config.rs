@@ -103,7 +103,7 @@ impl Default for UiConfig {
             scope_share: 0.34,
             master: true,
             smooth_scroll: true,
-            channel_colours: false,
+            channel_colours: true,
             hex_rows: false,
             columns: "auto".into(),
             fps_meter: false,

@@ -111,7 +111,7 @@ padding = 4
 radius = 0
 square_corners = true
 smooth_scroll = true
-channel_colours = false
+channel_colours = true
 hex_rows = false
 fps_meter = false
 
@@ -168,6 +168,16 @@ events, for screenshots: a comma-separated list of `settings`, `help`,
 applied `TRAQUEUR_DEBUG_AT` thirtieths of a second after launch
 (default 90). Point `XDG_CONFIG_HOME` at a scratch directory to leave
 your own settings alone.
+
+`TRAQUEUR_FPS_LOG=1` prints the frames drawn each second, and
+`TRAQUEUR_DISPLAY=<n>` opens the window on the n-th display.
+
+Frames are drawn at the display's own rate, focused or not. On macOS,
+GPUI's display link ticks at most 120 times a second, so when a faster
+display is attached frames are paced by `CVDisplayLink` instead; that is
+the one change in the vendored copy of GPUI's macOS backend
+(`vendor/gpui_platform_macos`, wired in through `[patch.crates-io]`).
+`TRAQUEUR_DISPLAY_LINK=ca` or `=cv` forces either.
 
 `cargo run --release --example probe -- song.mod` measures how fast
 `piste` renders a file.

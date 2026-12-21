@@ -6,6 +6,7 @@ description = "A tracker module player built with GPUI, with its own replayer in
 
 [workspace]
 members = ["crates/piste"]
+exclude = ["vendor"]
 
 [dependencies]
 piste = { path = "crates/piste" }
@@ -39,3 +40,8 @@ codegen-units = 4
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
+
+# GPUI's macOS backend with one change: frames follow displays faster than
+# 120 Hz (see `prefers_cv_display_link` in its window.rs).
+[patch.crates-io]
+gpui_platform_macos = { path = "vendor/gpui_platform_macos" }

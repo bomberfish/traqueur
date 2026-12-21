@@ -348,6 +348,9 @@ impl FrameMeter {
         let since = *self.since.get_or_insert(now);
         self.count += 1;
         if now.duration_since(since) >= Duration::from_secs(1) {
+            if std::env::var_os("TRAQUEUR_FPS_LOG").is_some() {
+                eprintln!("fps {}", self.count);
+            }
             self.fps = self.count;
             self.count = 0;
             self.since = Some(now);

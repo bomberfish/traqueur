@@ -36,8 +36,20 @@ fn main() {
         ui::app::bind_keys(cx);
         ui::menus::install(cx);
 
-        let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
+        // For trying the app on a particular screen: its index in the system's
+        // list of displays.
+        let display = std::env::var("TRAQUEUR_DISPLAY")
+            .ok()
+            .and_then(|index| index.parse::<usize>().ok())
+            .and_then(|index| cx.displays().get(index).map(|display| display.id()));
+        if std::env::var_os("TRAQUEUR_FPS_LOG").is_some() {
+            for (index, display) in cx.displays().iter().enumerate() {
+                eprintln!("display {index}: {:?} {:?}", display.id(), display.bounds());
+            }
+        }
+        let bounds = Bounds::centered(display, size(px(1280.), px(800.)), cx);
         let options = WindowOptions {
+            display_id: display,
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             // The top bar doubles as the title bar: one less row of chrome.
             titlebar: Some(TitlebarOptions {
@@ -50,9 +62,12 @@ fn main() {
             // the top strip, buttons included, as a title-bar zoom. The top
             // bar does its own dragging and double-click instead.
             app_owns_titlebar_drag: true,
-            // A player usually sits behind other windows; keep the scopes
-            // fluid there instead of GPUI's default 30 fps.
-            inactive_frame_interval: Some(std::time::Duration::from_micros(16_667)),
+            // A player usually sits behind other windows, and is watched
+            // there: draw at the display's full rate whether or not the
+            // window has the focus (GPUI would hold an inactive window to
+            // 30 fps), and whatever that rate is: 60, 120, 240. Low Power
+            // Mode and a hot machine still slow it down.
+            inactive_frame_interval: None,
             ..Default::default()
         };
         cx.open_window(options, move |window, cx| cx.new(|cx| Traqueur::new(cfg, paths, window, cx)))
