@@ -49,6 +49,9 @@ impl Song {
         };
         // Backwards layouts, for songs with effects that play backwards.
         let backwards = crate::player::plays_backwards(&module);
+        if module.amiga {
+            crate::paula::prepare();
+        }
         let waves = module.samples.iter_mut().map(|sample| Prepared::take_with(sample, turn, backwards)).collect();
         let scripted = module.instruments.iter().any(|instrument| instrument.synth.is_some());
         let mut song = Arc::new(Song { module, waves, scripted, duration: OnceLock::new() });

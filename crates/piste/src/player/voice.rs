@@ -154,6 +154,8 @@ pub(super) struct Voice {
     pub filter: Filter,
     /// The voice as an Amiga sound channel, when Paula is being imitated.
     pub paula: crate::paula::Channel,
+    /// Its place in the stereo field, kept while its level is zero.
+    pub paula_pan: (f32, f32),
     /// ProTracker: the sample to take over when this one's loop ends.
     pub swap: Option<usize>,
     /// Frames to go until it does, when that falls in this chunk.

@@ -671,8 +671,25 @@ impl Player {
                 _ => None,
             };
             let produced = if paula && !wave.is_stereo() {
-                let produced = voice.paula.render(wave, &mut voice.cursor, scratch);
-                mixer::accumulate(scratch, &mut voice.gains, left, right, tap);
+                // Paula multiplies each value by the volume as it fetches
+                // it, so a change of level is a step there, not a ramp; the
+                // voice's gains only place it in the stereo field.
+                let level = voice.gains.target_left + voice.gains.target_right;
+                if level > 0.0 {
+                    voice.paula_pan = (voice.gains.target_left / level, voice.gains.target_right / level);
+                }
+                let produced = voice.paula.render(wave, &mut voice.cursor, level, scratch);
+                let mut pan = mixer::Gains {
+                    left: voice.paula_pan.0,
+                    right: voice.paula_pan.1,
+                    target_left: voice.paula_pan.0,
+                    target_right: voice.paula_pan.1,
+                    ramp: 0,
+                };
+                mixer::accumulate(scratch, &mut pan, left, right, tap);
+                voice.gains.left = voice.gains.target_left;
+                voice.gains.right = voice.gains.target_right;
+                voice.gains.ramp = 0;
                 produced
             } else if wave.is_stereo() {
                 let other = &mut self.scratch_right[..count];
