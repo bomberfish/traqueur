@@ -78,6 +78,12 @@ pub(super) enum Fx {
     SetMacro(u8),
     /// The Amiga's LED filter: `E00` on, `E01` off.
     LedFilter(bool),
+    /// Future Composer's portamento, which runs on over the rows after
+    /// it: see [`EFFECT_SYNTH_PORTA`](crate::module::EFFECT_SYNTH_PORTA).
+    SynthPorta(u8),
+    /// The note beside it moves the sounding note to its pitch at once:
+    /// see [`EFFECT_RETUNE`](crate::module::EFFECT_RETUNE).
+    Retune(u8),
 }
 
 /// Scream Tracker and Impulse Tracker's `Sxy`.
@@ -157,6 +163,8 @@ pub(super) fn decode(format: Format, effect: u8, parameter: u8) -> Fx {
                 15 if parameter == 0 => Fx::None,
                 15 if parameter < 32 => Fx::Speed(parameter),
                 15 => Fx::Tempo(parameter),
+                crate::module::EFFECT_SYNTH_PORTA if !extended => Fx::SynthPorta(parameter),
+                crate::module::EFFECT_RETUNE if !extended => Fx::Retune(parameter),
                 16 if extended => Fx::GlobalVolume(parameter.min(64) * 2),
                 17 if extended => Fx::GlobalVolSlide(parameter),
                 20 if extended => Fx::KeyOff(parameter),

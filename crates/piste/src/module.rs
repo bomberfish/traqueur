@@ -55,7 +55,9 @@ pub enum VolCmd {
 ///
 /// `effect` is the format's own effect number: for MOD and XM, 0..=35 for
 /// the letters `0-9A-Z` (effect 0 with parameter 0 is "nothing"); for S3M
-/// and IT, 1..=26 for `A-Z` and 0 for "nothing".
+/// and IT, 1..=26 for `A-Z` and 0 for "nothing". MOD has two more, which
+/// only converted formats use: [`EFFECT_SYNTH_PORTA`] and
+/// [`EFFECT_RETUNE`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Cell {
     pub note: u8,
@@ -66,6 +68,15 @@ pub struct Cell {
     pub effect: u8,
     pub param: u8,
 }
+
+/// MOD-family effect beyond the letters: Future Composer's portamento.
+/// From this row on, on every other tick, the period falls by the
+/// parameter (a signed byte; it rises if that is negative), until the
+/// channel's next note or the next of these; 0 stops it.
+pub const EFFECT_SYNTH_PORTA: u8 = 36;
+/// MOD-family effect beyond the letters: the note beside it does not
+/// start, but moves the sounding note to its pitch at once.
+pub const EFFECT_RETUNE: u8 = 37;
 
 impl Cell {
     pub fn is_empty(&self) -> bool {
@@ -228,6 +239,9 @@ pub struct Instrument {
     /// IT initial filter cutoff and resonance, 0..=127, if set.
     pub cutoff: Option<u8>,
     pub resonance: Option<u8>,
+    /// The program of a synthetic instrument, run by every voice that
+    /// plays it.
+    pub synth: Option<crate::synth::Synth>,
 }
 
 impl Default for Instrument {
@@ -251,6 +265,7 @@ impl Default for Instrument {
             pan_swing: 0,
             cutoff: None,
             resonance: None,
+            synth: None,
         }
     }
 }

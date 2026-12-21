@@ -8,6 +8,7 @@
 
 mod effects;
 mod impulse;
+mod synth;
 mod voice;
 
 use std::sync::Arc;
@@ -140,6 +141,8 @@ struct Channel {
     panbrello_hold: i32,
     /// The macro `Zxx` runs, of the sixteen (`SFx`).
     active_macro: u8,
+    /// A slide that carries on from row to row (synthetic formats).
+    auto_slide: synth::AutoSlide,
     /// Level for the interface's meters.
     level: [f32; 2],
 }
@@ -385,9 +388,19 @@ impl Player {
     pub fn seek_seconds(&mut self, seconds: f64) {
         self.reset(0, 0);
         let seconds = seconds.max(0.0);
+        let song = self.song.clone();
         while !self.ended && self.seconds < seconds {
-            let frames = self.next_tick();
-            self.advance_voices(frames as u64);
+            let mut frames = self.next_tick() as usize;
+            // (In steps, where synthetic voices change waveform.)
+            loop {
+                let count = self.frames_to_wave_change(&song, frames);
+                self.advance_voices(count as u64);
+                self.change_waves(&song, count);
+                frames -= count;
+                if frames == 0 {
+                    break;
+                }
+            }
         }
         self.frames_left = 0;
     }
@@ -509,7 +522,10 @@ impl Player {
                 }
             }
             let count = (self.frames_left as usize).min(frames - produced).min(CHUNK);
+            // A synthetic voice changing waveform ends the chunk there.
+            let count = self.frames_to_wave_change(&song, count);
             self.mix(&song, &mut left[produced..produced + count], &mut right[produced..produced + count], taps.as_deref_mut(), produced, frames);
+            self.change_waves(&song, count);
             if self.amiga != Amiga::Off && song.module.amiga {
                 self.amiga_output.process(
                     self.amiga,
@@ -1214,7 +1230,8 @@ impl Player {
             return self.trigger_impulse(song, channel);
         }
         let has_note = (1..=120).contains(&cell.note);
-        let glide = matches!(fx, Fx::TonePorta(_) | Fx::TonePortaVol(_)) || cell.vol_cmd == VolCmd::TonePorta;
+        let glide =
+            matches!(fx, Fx::TonePorta(_) | Fx::TonePortaVol(_) | Fx::Retune(_)) || cell.vol_cmd == VolCmd::TonePorta;
         let sounding = self.voices[channel].active && !self.voices[channel].dying;
 
         if cell.instrument != 0 {
@@ -1335,6 +1352,9 @@ impl Player {
         let ramp_normal = if self.ramping { (self.rate / 700).max(1) } else { 0 };
         let ramp_fresh = if self.ramping { (self.rate / 2500).max(1) } else { 0 };
 
+        // Slides that carry on from row to row (synthetic formats).
+        self.auto_slides();
+
         // Channels pass their state on to the notes they still control.
         for (index, state) in self.channels.iter_mut().enumerate() {
             let voice = &mut self.voices[index];
@@ -1368,6 +1388,9 @@ impl Player {
                 }
             }
             let mut voice = std::mem::take(&mut self.voices[index]);
+            // A synthetic instrument's scripts take their turn, which may
+            // change the voice's sample.
+            self.run_synth(song, &mut voice);
             let sample = &module.samples[voice.sample.min(module.samples.len().saturating_sub(1))];
             let instrument = voice.instrument.checked_sub(1).and_then(|at| module.instruments.get(at));
 
@@ -1439,7 +1462,7 @@ impl Player {
             voice.was_key_off = voice.key_off;
 
             // Pitch: period, arpeggio, envelope, automatic vibrato.
-            let mut period = voice.period as f64;
+            let mut period = voice.synth.retune(voice.period as f64);
             if voice.arpeggio != 0 {
                 period = self.transpose(module, period, voice.arpeggio as f64);
             }
@@ -1475,6 +1498,7 @@ impl Player {
                 * (sample.global_volume as f32 / 64.0)
                 * instrument_volume
                 * swing
+                * voice.synth.gain()
                 * global;
             let silenced = voice.dying
                 || muted.get(voice.channel).copied().unwrap_or(false)
@@ -1544,6 +1568,8 @@ impl Player {
                 voice.dying = true;
             }
         }
+        // (The note as asked for: a synthetic instrument's scripts count from it.)
+        let pattern_note = note;
         let Some((sample_index, note)) = self.resolve(module, instrument, note) else { return };
         let sample = &module.samples[sample_index];
         let Some(period) = self.note_period(module, note, sample, sample.c5_speed, sample.finetune) else {
@@ -1557,7 +1583,7 @@ impl Player {
             channel: self.channels.len(),
             sample: sample_index,
             instrument: if module.use_instruments { instrument } else { 0 },
-            pattern_note: note,
+            pattern_note,
             in_sustain: song.waves[sample_index].sustain.is_some(),
             fade: 65536,
             fresh: true,

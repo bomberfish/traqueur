@@ -16,6 +16,7 @@ pub mod composer669;
 pub mod dsm;
 pub mod dsym;
 pub mod far;
+pub mod fc;
 pub mod gdm;
 pub mod imf;
 pub mod mtm;
@@ -88,6 +89,7 @@ pub const EXTENSIONS: &[&str] = &[
     "mod", "nst", "m15", "stk", "wow", "pt36", "ice", "st26", "s3m", "xm", "it", "mo3",
     // Amiga trackers.
     "med", "mmd0", "mmd1", "mmd2", "mmd3", "okt", "okta", "dbm", "dtm", "digi", "sfx", "sfx2", "dsym", "ims",
+    "fc", "fc13", "fc14", "smod",
     // PC trackers.
     "669", "amf", "dsm", "far", "gdm", "imf", "j2b", "mdl", "mtm", "psm", "ptm", "rtm", "stm", "stx", "ult",
     // Packed and wrapped.
@@ -150,6 +152,7 @@ fn load_plain(data: &[u8]) -> Result<Module> {
         dtm::load,
         digi::load,
         pt36::load,
+        fc::load,
         stm::load_stx,
         stm::load,
         // No signature from here on: recognised by their headers making sense.

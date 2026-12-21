@@ -32,7 +32,9 @@ const LETTERS: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 pub fn effect_letter(format: Format, cell: &Cell) -> Option<u8> {
     match format {
         Format::Mod | Format::Xm => {
-            (cell.effect != 0 || cell.param != 0).then(|| LETTERS[(cell.effect as usize).min(35)])
+            // (Effects beyond the letters, which converted formats use,
+            // show as a question mark.)
+            (cell.effect != 0 || cell.param != 0).then(|| LETTERS.get(cell.effect as usize).copied().unwrap_or(b'?'))
         }
         // 28 is `\`, OpenMPT's sliding `Zxx`.
         Format::S3m | Format::It => {
