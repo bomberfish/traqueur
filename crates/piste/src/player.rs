@@ -243,6 +243,23 @@ fn swap_in(song: &Song, voice: &mut Voice, past: u64) {
     }
 }
 
+/// ProTracker's arpeggio: the period `semitones` above the note whose
+/// period `period` is (the first at or above it in pitch). Past the top of
+/// the table ProTracker reads on into the next finetune's, playing period 0
+/// (the chip's longest) on the step where it lands on the padding.
+fn protracker_arpeggio(period: i32, semitones: i32, finetune: i8, wraparound: bool) -> i32 {
+    let key = (0..120).find(|&key| protracker_period(key, finetune) <= period).unwrap_or(119);
+    let mut target = key + semitones;
+    // Pattern notes C-5 + 24 and above, as ProTracker's table counts.
+    if wraparound && target >= 84 {
+        if target == 84 {
+            return 65536 * 4;
+        }
+        target -= 37;
+    }
+    protracker_period(target.clamp(0, 119), finetune)
+}
+
 /// ProTracker's period for a key (semitones up from C-0): its own table
 /// where it reaches, else the finetuned octave shifted into place.
 fn protracker_period(key: i32, finetune: i8) -> i32 {
@@ -1585,6 +1602,17 @@ impl Player {
             }
             voice.period = effects::bend(state.period, -state.vibrato_delta, rule);
             voice.arpeggio = state.arpeggio_semitones;
+            if voice.arpeggio != 0 && module.format == Format::Mod && module.pitch == Pitch::Family {
+                // ProTracker finds the note its period is in the table, and
+                // plays the table's period for the note so many above.
+                voice.period = protracker_arpeggio(
+                    voice.period,
+                    voice.arpeggio,
+                    state.finetune,
+                    self.quirks.has(Quirk::ArpeggioWraparound),
+                );
+                voice.arpeggio = 0;
+            }
             voice.c5_speed = state.c5_speed;
             voice.volume = if state.tremor_muted { 0 } else { (state.volume + state.tremolo_delta).clamp(0, 64) };
             voice.channel_volume = state.channel_volume;

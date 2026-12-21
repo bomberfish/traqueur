@@ -553,6 +553,7 @@ fn load_signed(data: &[u8]) -> Result<Module> {
         module.quirks.unset(Quirk::TempoOnSecondTick);
         module.quirks.unset(Quirk::SampleSwap);
         module.quirks.unset(Quirk::StackedOffset);
+        module.quirks.unset(Quirk::ArpeggioWraparound);
     }
     // Files with a channel count in their signature came from PC trackers.
     let generic = magic.ends_with(b"CHN") || magic.ends_with(b"CH") || magic.ends_with(b"CN") || magic.starts_with(b"TDZ");

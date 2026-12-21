@@ -123,10 +123,13 @@ pub enum Quirk {
     /// Scream Tracker: `Kxy` and `Lxy` leave out their volume slide on a
     /// row's first tick, fine or fast slides included.
     NoCombinedSlidesOnFirstTick,
+    /// ProTracker: an arpeggio past the top of its period table reads on
+    /// into the next finetune's, or plays period 0.
+    ArpeggioWraparound,
 }
 
 impl Quirk {
-    pub const ALL: [Quirk; 34] = [
+    pub const ALL: [Quirk; 35] = [
         Quirk::VblankTiming,
         Quirk::VblankSuspect,
         Quirk::TempoOnSecondTick,
@@ -161,6 +164,7 @@ impl Quirk {
         Quirk::OffsetWithoutInstrument,
         Quirk::St3PeriodLimits,
         Quirk::NoCombinedSlidesOnFirstTick,
+        Quirk::ArpeggioWraparound,
     ];
 
     /// A short name for display.
@@ -200,6 +204,7 @@ impl Quirk {
             Quirk::OffsetWithoutInstrument => "offset without instrument",
             Quirk::St3PeriodLimits => "ST3 period limits",
             Quirk::NoCombinedSlidesOnFirstTick => "Kxy/Lxy skip the first tick",
+            Quirk::ArpeggioWraparound => "arpeggio wraps round",
         }
     }
 }
@@ -223,6 +228,7 @@ impl Quirks {
                 Quirk::SampleSwap,
                 Quirk::RetriggerWithoutNote,
                 Quirk::StackedOffset,
+                Quirk::ArpeggioWraparound,
                 Quirk::NoSlideMemory,
                 Quirk::DelayBreakSkipsRow,
                 Quirk::LoopAfterDelaySkipsRow,
