@@ -13,7 +13,8 @@ const C5: u8 = 61;
 const CHANNELS: usize = 4;
 
 /// Sample 1 is a looped sine tuned to C-5; sample 2 a short burst of
-/// noise, a drum; sample 3 the sine again, tuned three semitones up.
+/// noise, a drum; sample 3 the sine again, tuned three semitones up;
+/// sample 4 a sine that is really an A, played where the pattern says C.
 fn module(speed: u32, tempo: u32, patterns: Vec<Vec<[Cell; CHANNELS]>>) -> Module {
     let mut module = Module::new(Format::It);
     module.channels = CHANNELS;
@@ -43,6 +44,12 @@ fn module(speed: u32, tempo: u32, patterns: Vec<Vec<[Cell; CHANNELS]>>) -> Modul
         sample(sine.clone(), looped, 8363),
         sample(burst, Loop::default(), 8363),
         sample(sine, looped, (8363.0 * 2f64.powf(3.0 / 12.0)) as u32),
+        // 8363 / 38 is 220 Hz.
+        sample(
+            (0..38).map(|i| ((i as f64 / 38.0 * std::f64::consts::TAU).sin() * 12000.0) as i16).collect(),
+            Loop { kind: LoopKind::Forward, start: 0, end: 38 },
+            8363,
+        ),
     ];
     module.orders = (0..patterns.len() as u16).collect();
     module.patterns = patterns
@@ -139,6 +146,10 @@ fn keys_take_in_each_samples_tuning() {
     // The sample tuned three up plays C major as E flat major.
     let analysis = analyse(&song(6, 125, vec![chords(C_MAJOR, 3, false); 6]), RATE);
     assert_eq!(key(&analysis), (3, false));
+    // And what each sample really is: written in C, played on a sample of
+    // an A at the speed meant for a C, it sounds in A.
+    let analysis = analyse(&song(6, 125, vec![chords(C_MAJOR, 4, false); 6]), RATE);
+    assert_eq!(key(&analysis), (9, false));
 }
 
 #[test]
@@ -384,9 +395,8 @@ fn keys_meet_half_way_and_the_incoming_song_glides_home() {
         frame += rendered.frames as u64;
         if let Some(mixing) = &decks.mixing {
             pitches.push((mixing.transition.out_pitch, mixing.transition.in_pitch));
-            if mixing.transition.stage == Stage::Overlap && mixing.incoming.is_some() && pitches.len() == 2 {
+            if let Some(into) = mixing.incoming.as_ref().filter(|_| pitches.len() == 2) {
                 // What the incoming song's voices really play: D, a tone down.
-                let into = mixing.incoming.as_ref().unwrap();
                 voices.extend(into.voices_sounding().map(|voice| voice.rate.round()));
             }
         }

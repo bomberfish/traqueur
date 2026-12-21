@@ -2,10 +2,13 @@
 //! fall, its key, how loud it is at either end, and where its music
 //! really ends.
 //!
-//! Nothing here listens for any of that. The song is played through with
-//! the mixer off ([`Player::skip_tick`]) and read off the sequencer: the
-//! rows give the tempo exactly, and the voices sounding on each tick give
-//! the pitches, with every sample's tuning, slide and vibrato in them.
+//! Hardly any of it is listened for. The song is played through with the
+//! mixer off ([`Player::skip_tick`]) and read off the sequencer: the rows
+//! give the tempo exactly, and the voices sounding on each tick the speed
+//! each sample is played at, every tuning, slide and vibrato included.
+//! What that speed sounds as depends on the sample, so each pitched
+//! sample's own period is found from its waveform. Only the loudness at
+//! either end is measured from a quick render.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -167,9 +170,50 @@ fn walk(song: &Arc<Song>, rate: u32, mut visit: impl FnMut(&Player, f64, f64, bo
     }
 }
 
-/// Semitones above C-5 of a voice playing at `rate` frames a second.
+/// Semitones above C-5 of a voice playing at `rate` frames a second, as
+/// the tracker numbers its notes.
 fn semitones(rate: f64) -> f64 {
     12.0 * (rate / C5).log2()
+}
+
+/// Middle C, in hertz.
+const MIDDLE_C: f64 = 261.625_565;
+
+/// The period, in frames, of a sample's own waveform, where it has a
+/// clear one (YIN: de Cheveigné and Kawahara's difference function). What
+/// a tracker calls a sample's C is only the speed it is played at: a
+/// sample of an A, untransposed, plays an A where the pattern says C.
+fn sample_period(song: &Song, sample: usize) -> Option<f64> {
+    const LENGTH: usize = 2048;
+    let (data, loop_start) = song.sample_wave(sample)?;
+    // The steady part: the loop, as often as it takes, or past the attack.
+    let excerpt: Vec<f32> = if let Some(start) = loop_start.filter(|start| data.len() - start >= 2) {
+        data[start..].iter().cycle().take(LENGTH).map(|value| *value as f32).collect()
+    } else if data.len() >= LENGTH / 2 {
+        let from = data.len() / 10;
+        data[from..data.len().min(from + LENGTH)].iter().map(|value| *value as f32).collect()
+    } else {
+        return None;
+    };
+    let window = excerpt.len() / 2;
+    let difference: Vec<f32> = (0..window)
+        .map(|lag| (0..window).map(|at| (excerpt[at] - excerpt[at + lag]).powi(2)).sum())
+        .collect();
+    // Normalised by the running mean, so that lag 0 does not win.
+    let mut normalised = vec![1.0f32; window];
+    let mut sum = 0.0;
+    for lag in 1..window {
+        sum += difference[lag];
+        normalised[lag] = if sum > 0.0 { difference[lag] * lag as f32 / sum } else { 1.0 };
+    }
+    let mut lag = (2..window - 1).find(|lag| normalised[*lag] < 0.15)?;
+    while lag + 1 < window - 1 && normalised[lag + 1] < normalised[lag] {
+        lag += 1;
+    }
+    let (before, at, after) = (normalised[lag - 1], normalised[lag], normalised[lag + 1]);
+    let bend = before - 2.0 * at + after;
+    let shift = if bend.abs() > 1e-9 { 0.5 * (before - after) / bend } else { 0.0 };
+    Some(lag as f64 + shift as f64)
 }
 
 /// Reads a song. `rate` should be the output rate it will be played at,
@@ -240,6 +284,12 @@ pub fn analyse(song: &Arc<Song>, rate: u32) -> Analysis {
             notes > 1 && (loops || seconds >= 0.15)
         })
         .collect();
+    // What each pitched sample really sounds: noise has no period.
+    let periods: Vec<Option<f64>> = pitched
+        .iter()
+        .enumerate()
+        .map(|(index, pitched)| if *pitched { sample_period(song, index) } else { None })
+        .collect();
 
     // Second pass: the pitches sounding, in tenths of a semitone above C,
     // for the opening minute, the whole and the closing minute.
@@ -251,10 +301,9 @@ pub fn analyse(song: &Arc<Song>, rate: u32) -> Analysis {
         }
         let regions = [start < KEY_WINDOW, true, start >= end - KEY_WINDOW];
         for voice in player.voices_sounding() {
-            if !pitched.get(voice.sample).copied().unwrap_or(false) {
-                continue;
-            }
-            let (pitch, weight) = (semitones(voice.rate), voice.level as f64 * length);
+            let Some(period) = periods.get(voice.sample).copied().flatten() else { continue };
+            let pitch = 12.0 * (voice.rate / period / MIDDLE_C).log2();
+            let weight = voice.level as f64 * length;
             let angle = pitch * std::f64::consts::TAU;
             tuning.0 += angle.cos() * weight;
             tuning.1 += angle.sin() * weight;
