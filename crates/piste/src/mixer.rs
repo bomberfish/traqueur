@@ -347,11 +347,12 @@ impl Filter {
     pub fn process(&mut self, samples: &mut [f32]) {
         let (a0, b0, b1) = (self.a0, self.b0, self.b1);
         let (mut y1, mut y2) = (self.y1, self.y2);
-        // What the filter remembers counts for at most twice full scale:
-        // with the resonance right up it rings, but does not run away.
+        // What the filter gives out, and so remembers, is at most twice
+        // full scale, as in Impulse Tracker's mixers: with the resonance
+        // right up it rings, but does not run away.
         const LIMIT: f32 = 65536.0;
         for sample in samples {
-            let y = *sample * a0 + y1.clamp(-LIMIT, LIMIT) * b0 + y2.clamp(-LIMIT, LIMIT) * b1;
+            let y = (*sample * a0 + y1 * b0 + y2 * b1).clamp(-LIMIT, LIMIT);
             y2 = y1;
             y1 = y;
             *sample = y;
