@@ -71,6 +71,8 @@ pub fn load(data: &[u8]) -> Result<Module> {
     module.linear_slides = true;
     module.old_effects = true;
     module.compatible_gxx = true;
+    // A tone portamento goes on until the next note or effect.
+    module.glide_carry = crate::module::GlideCarry::UntilNoteOrEffect;
     // Markers are kept inside the list, which is always this long.
     module.orders = orders(order_bytes, Some(0xFF), Some(0xFE));
     if order_bytes[restart] < pattern_count as u8 {
@@ -208,6 +210,7 @@ mod tests {
         assert_eq!(module.title, "a title");
         assert_eq!(module.message, "a title\nsecond line");
         assert_eq!((module.channels, module.initial_speed, module.initial_tempo), (8, 4, 78));
+        assert_eq!(module.glide_carry, crate::module::GlideCarry::UntilNoteOrEffect);
         assert_eq!(module.orders, vec![0]);
         assert_eq!((module.channel_settings[0].pan, module.channel_settings[1].pan), (0x30, 0xD0));
         let cells = &module.patterns[0].cells;

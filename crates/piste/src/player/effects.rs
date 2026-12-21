@@ -2,7 +2,7 @@
 //! and what they do on the first tick of a row and on the ticks after.
 
 use super::{Player, recall};
-use crate::module::{FirstTick, Format, NewNoteAction, VolCmd};
+use crate::module::{FirstTick, Format, GlideCarry, NewNoteAction, VolCmd};
 use crate::quirks::Quirk;
 use crate::song::{Song, TEMPO_UNIT};
 use crate::tables::{IT_VOLUME_PORTA, hertz_linear_slide, hertz_slide, modplug_slide, retrigger_volume, waveform};
@@ -682,6 +682,9 @@ impl Player {
                 self.note_slide_step(song, channel, up, retrigger);
             }
         }
+        if module.glide_carry != GlideCarry::None {
+            self.carry_glide(module, channel);
+        }
         if module.fast_portamentos {
             self.first_tick_portamento(module, channel);
         }
@@ -712,6 +715,32 @@ impl Player {
         if format == Format::It && state.cell.vol_cmd == VolCmd::TonePorta {
             glide(state, state.mem_tone_porta, rule);
         }
+    }
+
+    /// A row's first tick, in a song whose tone portamentos go on after
+    /// their rows: whether one goes on from here, and its first step if
+    /// portamentos move on this tick.
+    fn carry_glide(&mut self, module: &crate::module::Module, channel: usize) {
+        let state = &mut self.channels[channel];
+        let cell = state.cell;
+        if (1..=120).contains(&cell.note)
+            || (module.glide_carry == GlideCarry::UntilNoteOrEffect && cell.effect != 0)
+        {
+            state.glide_carries = false;
+        }
+        if gliding(state) {
+            state.glide_carries = true;
+        } else if state.glide_carries && module.fast_portamentos {
+            self.carried_glide_step(module, channel);
+        }
+    }
+
+    /// A step of a tone portamento carried on from an earlier row.
+    fn carried_glide_step(&mut self, module: &crate::module::Module, channel: usize) {
+        let rule = self.slides(module);
+        let glide = if module.format == Format::It { super::impulse::glide } else { tone_porta };
+        let state = &mut self.channels[channel];
+        glide(state, state.mem_tone_porta, rule);
     }
 
     /// The first tick of a row in a song whose vibrato sounds on it: from
@@ -932,6 +961,9 @@ impl Player {
         if format == Format::It {
             self.panbrello_offset(channel);
         }
+        if self.channels[channel].glide_carries && !gliding(&self.channels[channel]) {
+            self.carried_glide_step(module, channel);
+        }
 
         let period = self.clamp_period(module, self.channels[channel].period);
         self.channels[channel].period = period;
@@ -1075,6 +1107,11 @@ pub(super) fn bend(period: i32, amount: i32, rule: Slides) -> i32 {
         Slides::Hertz => hertz_slide(period, amount),
         Slides::HertzLinear => hertz_linear_slide(period, amount),
     }
+}
+
+/// The channel's row has a tone portamento, in either column.
+fn gliding(state: &super::Channel) -> bool {
+    matches!(state.fx, Fx::TonePorta(_) | Fx::TonePortaVol(_)) || state.cell.vol_cmd == VolCmd::TonePorta
 }
 
 /// Moves a channel's pitch towards the note it is gliding to.

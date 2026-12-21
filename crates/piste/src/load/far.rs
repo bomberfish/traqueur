@@ -75,6 +75,8 @@ pub fn load(data: &[u8]) -> Result<Module> {
     module.linear_slides = true;
     module.old_effects = true;
     module.compatible_gxx = true;
+    // A tone portamento goes on until the next note.
+    module.glide_carry = crate::module::GlideCarry::UntilNote;
     module.channel_settings = (0..CHANNELS)
         .map(|channel| ChannelSetting {
             pan: ((panning[channel] & 0x0F) << 4) + 8,
@@ -257,6 +259,7 @@ mod tests {
         assert_eq!(module.title, "demo song");
         assert_eq!(module.message, "hello");
         assert_eq!((module.channels, module.initial_speed, module.initial_tempo), (16, 4, 80));
+        assert_eq!(module.glide_carry, crate::module::GlideCarry::UntilNote);
         assert_eq!(module.orders, vec![1, ORDER_SKIP, 1]);
         assert_eq!(module.channel_settings[3].pan, 0x38);
         assert_eq!(module.patterns.len(), 2);

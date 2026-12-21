@@ -87,6 +87,8 @@ struct Channel {
     mem_fine_vol_up: u8,
     mem_fine_vol_down: u8,
     mem_volcol_slide: u8,
+    /// A tone portamento goes on after its row (see `GlideCarry`).
+    glide_carries: bool,
     /// A note slide's speed and step, and the ticks to its next step.
     mem_note_slide: u8,
     note_slide_countdown: u8,
@@ -2221,6 +2223,40 @@ mod tests {
         };
         assert_eq!(level_after(false), 0.0);
         assert!(level_after(true) > 0.05);
+    }
+
+    #[test]
+    fn a_tone_portamento_may_go_on_after_its_row() {
+        use crate::module::GlideCarry;
+        // C-5, then a slow glide to C-6, then rows with no glide of their
+        // own: a volume, and then a note of its own or another effect.
+        let glide = Cell { effect: 7, param: 0x01, ..note(73) };
+        let volume = Cell { vol_cmd: VolCmd::Volume, vol: 40, ..Cell::default() };
+        let period_after = |carry: GlideCarry, last: Cell| {
+            let cells = vec![note(61), glide, volume, last, Cell::default()];
+            let mut module = module(Format::It, cells);
+            module.glide_carry = carry;
+            let mut player = Player::new(Song::new(module), 48_000);
+            let mut periods = Vec::new();
+            for _ in 0..5 {
+                run(&mut player, 6);
+                periods.push(player.channels[0].period);
+            }
+            periods
+        };
+        let speed = Cell { effect: 1, param: 6, ..Cell::default() };
+        // Without carrying, the pitch rests once the glide's row is over.
+        let held = period_after(GlideCarry::None, Cell::default());
+        assert!(held[1] < held[0] && held[2] == held[1] && held[4] == held[1], "{held:?}");
+        // Carried on through rows without a note...
+        let carried = period_after(GlideCarry::UntilNote, speed);
+        assert!(carried[2] < carried[1] && carried[3] < carried[2] && carried[4] < carried[3], "{carried:?}");
+        // ...until a note.
+        let stopped = period_after(GlideCarry::UntilNote, note(61));
+        assert_eq!(stopped[4], stopped[3]);
+        // Composer 669: an effect stops it too.
+        let stopped = period_after(GlideCarry::UntilNoteOrEffect, speed);
+        assert!(stopped[2] < stopped[1] && stopped[4] == stopped[2], "{stopped:?}");
     }
 
     #[test]

@@ -329,6 +329,21 @@ pub enum Pitch {
     OctavePeriods,
 }
 
+/// Whether a tone portamento goes on by itself on the rows after its own,
+/// at the speed it last had.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GlideCarry {
+    /// It stops with its row.
+    #[default]
+    None,
+    /// It goes on until the channel's next note (Farandole Composer,
+    /// UltraTracker).
+    UntilNote,
+    /// It goes on until the channel's next note or any other effect
+    /// (Composer 669).
+    UntilNoteOrEffect,
+}
+
 /// How a pan position divides a voice between left and right.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PanLaw {
@@ -457,6 +472,8 @@ pub struct Module {
     /// A retrigger (`E9x`, `Qxy`) starts a channel's last note over even
     /// when it has played to its end (OctaMED).
     pub retrigger_restarts_ended_notes: bool,
+    /// Whether a tone portamento goes on by itself after its row.
+    pub glide_carry: GlideCarry,
     /// The lowest and highest period a channel may reach, in the player's
     /// units (four to an Amiga period), for formats with limits of their
     /// own. Applied whatever `amiga_limits` says.
@@ -525,6 +542,7 @@ impl Module {
             lone_instrument_restarts_envelopes: false,
             note_slides_on_first_tick: false,
             retrigger_restarts_ended_notes: false,
+            glide_carry: GlideCarry::None,
             period_limits: None,
             st2_tempo: false,
             amiga_limits: false,

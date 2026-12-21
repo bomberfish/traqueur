@@ -166,6 +166,8 @@ pub fn load(data: &[u8]) -> Result<Module> {
     module.title = padded_text(title);
     module.old_effects = true;
     module.compatible_gxx = true;
+    // A tone portamento goes on until the next note.
+    module.glide_carry = crate::module::GlideCarry::UntilNote;
     let lines: Vec<String> = reader.bytes(message_lines * 32)?.chunks(32).map(padded_text).collect();
     module.message = lines.join("\n").trim_end().to_string();
 
@@ -340,6 +342,7 @@ mod tests {
     fn loads_a_small_file() {
         let module = load(&demo()).unwrap();
         assert_eq!(module.type_name, "ult");
+        assert_eq!(module.glide_carry, crate::module::GlideCarry::UntilNote);
         assert_eq!(module.tracker, "UltraTracker 1.6");
         assert_eq!(module.title, "demo");
         assert_eq!(module.message, "a line");
