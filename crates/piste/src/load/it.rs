@@ -860,16 +860,15 @@ fn read_envelope(reader: &mut Reader, centre: i16) -> Result<Envelope> {
         sustain: None,
     };
     if let Some(last) = envelope.points.len().checked_sub(1) {
-        // Out-of-range loop points are pulled in, as libopenmpt does.
-        let span = |start: u8, end: u8| {
-            let end = (end as usize).min(last) as u8;
-            (start.min(end), end)
-        };
+        // Impulse Tracker loops back when the envelope passes the loop's
+        // end; one ending beyond the last point is never passed, and the
+        // envelope plays out as if it had no loop.
+        let span = |start: u8, end: u8| ((end as usize) <= last).then(|| (start.min(end), end));
         if flags & 0x02 != 0 {
-            envelope.loop_ = Some(span(loop_start, loop_end));
+            envelope.loop_ = span(loop_start, loop_end);
         }
         if flags & 0x04 != 0 {
-            envelope.sustain = Some(span(sustain_start, sustain_end));
+            envelope.sustain = span(sustain_start, sustain_end);
         }
     }
     Ok(envelope)
@@ -2108,7 +2107,7 @@ mod tests {
         let point = |tick, value| EnvelopePoint { tick, value };
         assert_eq!(volume.points, vec![point(0, 64), point(10, 32), point(40, 0)]);
         assert_eq!(volume.loop_, Some((0, 1)));
-        assert_eq!(volume.sustain, Some((1, 2))); // end pulled in from 9
+        assert_eq!(volume.sustain, None); // ends at 9, past the last point: never passed
         let panning = &instrument.panning_envelope;
         assert!(panning.enabled && panning.carry);
         assert_eq!(panning.points, vec![point(0, 0), point(20, 64)]);
