@@ -487,6 +487,7 @@ impl Player {
             },
             Fx::FineVolUp(p) => state.volume = (state.volume + p as i32).min(64),
             Fx::FineVolDown(p) => state.volume = (state.volume - p as i32).max(0),
+            Fx::TonePortaVol(_) | Fx::VibratoVol(_) if self.quirks.has(Quirk::NoCombinedSlidesOnFirstTick) => {}
             Fx::VolSlide(p) | Fx::TonePortaVol(p) | Fx::VibratoVol(p) => {
                 let step = match (format, p) {
                     // Impulse Tracker's slides by fifteen run on every

@@ -120,10 +120,13 @@ pub enum Quirk {
     /// Scream Tracker: the pitch heard never goes above period 64, though
     /// the channel's own period may, and slides stop at period 32767.
     St3PeriodLimits,
+    /// Scream Tracker: `Kxy` and `Lxy` leave out their volume slide on a
+    /// row's first tick, fine or fast slides included.
+    NoCombinedSlidesOnFirstTick,
 }
 
 impl Quirk {
-    pub const ALL: [Quirk; 33] = [
+    pub const ALL: [Quirk; 34] = [
         Quirk::VblankTiming,
         Quirk::VblankSuspect,
         Quirk::TempoOnSecondTick,
@@ -157,6 +160,7 @@ impl Quirk {
         Quirk::StackedOffset,
         Quirk::OffsetWithoutInstrument,
         Quirk::St3PeriodLimits,
+        Quirk::NoCombinedSlidesOnFirstTick,
     ];
 
     /// A short name for display.
@@ -195,6 +199,7 @@ impl Quirk {
             Quirk::StackedOffset => "9xx stacks",
             Quirk::OffsetWithoutInstrument => "offset without instrument",
             Quirk::St3PeriodLimits => "ST3 period limits",
+            Quirk::NoCombinedSlidesOnFirstTick => "Kxy/Lxy skip the first tick",
         }
     }
 }
@@ -222,7 +227,7 @@ impl Quirks {
                 Quirk::DelayBreakSkipsRow,
                 Quirk::LoopAfterDelaySkipsRow,
             ],
-            Format::S3m => &[Quirk::SharedEffectMemory, Quirk::OffsetWithoutInstrument, Quirk::St3PeriodLimits],
+            Format::S3m => &[Quirk::SharedEffectMemory, Quirk::OffsetWithoutInstrument, Quirk::St3PeriodLimits, Quirk::NoCombinedSlidesOnFirstTick],
             Format::Xm => &[
                 Quirk::LoopAfterDelaySkipsRow,
                 Quirk::LoopRestartsNextPattern,
