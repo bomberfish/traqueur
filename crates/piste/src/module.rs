@@ -447,7 +447,8 @@ pub struct Module {
     /// In a song with instruments, an instrument number with no note
     /// beside it starts the sounding note's envelopes and fade over, and
     /// brings back the default volume of the sample that is sounding
-    /// rather than that of the instrument named (OctaMED).
+    /// rather than that of the instrument named (OctaMED). Beside a note
+    /// glided to, it starts them over too.
     pub lone_instrument_restarts_envelopes: bool,
     /// Note slides ([`EFFECT_NOTE_SLIDE_UP`] and the rest) take their
     /// first step on the first tick of a row, and further steps on every

@@ -1306,8 +1306,8 @@ impl Player {
                     state.surround = false;
                 }
             }
-            if module.lone_instrument_restarts_envelopes && module.use_instruments && !has_note {
-                self.lone_instrument(module, channel);
+            if module.lone_instrument_restarts_envelopes && module.use_instruments && (!has_note || glide) {
+                self.lone_instrument(module, channel, !has_note);
             }
             // An instrument number beside a sounding note starts its
             // envelopes over (FastTracker's "ghost" instruments).
@@ -1371,12 +1371,13 @@ impl Player {
         }
     }
 
-    /// An instrument number with no note, in a song where that starts the
-    /// sounding note's envelopes and fade over: the note keeps its sample,
-    /// whose default volume returns.
-    fn lone_instrument(&mut self, module: &Module, channel: usize) {
+    /// An instrument number with no note (or with one glided to), in a
+    /// song where that starts the sounding note's envelopes and fade
+    /// over: the note keeps its sample, whose default volume returns when
+    /// there is no note.
+    fn lone_instrument(&mut self, module: &Module, channel: usize, default_volume: bool) {
         let state = &mut self.channels[channel];
-        if let Some(sample) = module.samples.get(state.sample) {
+        if let Some(sample) = module.samples.get(state.sample).filter(|_| default_volume) {
             state.volume = sample.volume as i32;
         }
         let voice = &mut self.voices[channel];
@@ -2196,6 +2197,30 @@ mod tests {
         };
         assert_eq!(play(false), (false, false));
         assert_eq!(play(true), (false, true));
+    }
+
+    #[test]
+    fn an_instrument_number_beside_a_glide_may_start_envelopes_over() {
+        use crate::module::{Envelope, EnvelopePoint, Instrument};
+        // An envelope that falls silent in two ticks; a second note,
+        // glided to with the instrument number beside it, a row later.
+        let level_after = |restart: bool| {
+            let cells = vec![note(49), Cell { effect: 3, param: 0xFF, ..note(54) }, Cell::default()];
+            let envelope = Envelope {
+                enabled: true,
+                points: vec![EnvelopePoint { tick: 0, value: 64 }, EnvelopePoint { tick: 2, value: 0 }],
+                ..Envelope::default()
+            };
+            let mut module = with_instrument(module(Format::Mod, cells), Instrument { volume_envelope: envelope, ..Instrument::default() });
+            module.lone_instrument_restarts_envelopes = restart;
+            let mut player = Player::new(Song::new(module), 48_000);
+            player.set_amiga(Amiga::Off);
+            render(&mut player, 960 * 7);
+            let (left, _) = render(&mut player, 960);
+            left.iter().fold(0f32, |peak, sample| peak.max(sample.abs()))
+        };
+        assert_eq!(level_after(false), 0.0);
+        assert!(level_after(true) > 0.05);
     }
 
     #[test]
