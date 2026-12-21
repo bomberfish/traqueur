@@ -66,9 +66,9 @@ SB16 driver lacks:
 Like the trackers themselves, piste steps through IT, XM and S3M samples
 in 16.16 fixed point, from whole-hertz frequencies. IT notes and linear
 slides come from Impulse Tracker's own tables, and S3M samples are stepped
-at Scream Tracker's own Sound Blaster rate. Schism Tracker's files play
-as Impulse Tracker plays them, whichever release saved them. So long notes stay in phase
-with the original players instead of drifting ahead.
+at Scream Tracker's own Sound Blaster rate. So long notes stay in phase
+with the original players instead of drifting ahead. Schism Tracker's IT
+files play as Impulse Tracker plays them, whichever release saved them.
 
 The 36 IT files that test the resonant filter, macros or envelopes were
 also rendered with Impulse Tracker's SB16 MMX driver, which filters as IT
