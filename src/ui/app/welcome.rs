@@ -18,6 +18,24 @@ const BAYER: [[u8; 8]; 8] = [
     [63, 31, 55, 23, 61, 29, 53, 21],
 ];
 
+/// The beam's trace: two beating sines, tapering towards the edge of
+/// the screen, as a height in [-1, 1] at `x`.
+fn trace_height(x: f32, time: f32) -> f32 {
+    let envelope = (1.0 - x * x).max(0.0).powf(0.8);
+    envelope
+        * (0.42 * (x * 5.2 + time * 1.7).sin() + 0.22 * (x * 11.0 - time * 2.6).sin())
+        * (0.75 + 0.25 * (time * 0.6).sin())
+}
+
+/// Brightness of the beam alone at normalised `(x, y)`.
+fn beam(x: f32, y: f32, time: f32) -> f32 {
+    if x * x + y * y > 1.0 {
+        return 0.0;
+    }
+    let distance = (y - trace_height(x, time)).abs();
+    (-(distance / 0.07).powi(2)).exp()
+}
+
 /// Brightness of a round oscilloscope tube at normalised `(x, y)` in
 /// [-1, 1] (y down): a beam tracing two beating sines, a soft phosphor
 /// bloom around it, and the rim of the glass.
@@ -26,12 +44,7 @@ pub(super) fn tube(x: f32, y: f32, time: f32) -> f32 {
     if r > 1.0 {
         return 0.0;
     }
-    // The trace tapers towards the edge of the screen.
-    let envelope = (1.0 - x * x).max(0.0).powf(0.8);
-    let wave = envelope
-        * (0.42 * (x * 5.2 + time * 1.7).sin() + 0.22 * (x * 11.0 - time * 2.6).sin())
-        * (0.75 + 0.25 * (time * 0.6).sin());
-    let distance = (y - wave).abs();
+    let distance = (y - trace_height(x, time)).abs();
     let beam = (-(distance / 0.07).powi(2)).exp();
     let bloom = (-(distance / 0.32).powi(2)).exp() * 0.42;
     let rim = (-((r - 0.96) / 0.035).powi(2)).exp() * 0.75;
@@ -44,18 +57,29 @@ pub(super) fn tube(x: f32, y: f32, time: f32) -> f32 {
 pub(super) enum Lit {
     Dim,
     Dense,
-    /// Colour fringes, where the red or blue image of the tube lands
-    /// apart from the rest, as through a cheap lens.
-    Red,
-    Blue,
-    Both,
+    /// A colour fringe of the trace, in the given channel's colour: the
+    /// beam's images in each colour land apart, as through a cheap lens.
+    Fringe(u8),
 }
+
+/// The trace's coloured images, nearest the trace first: how much each is
+/// scaled from the centre and shifted in time, and the channel colour it
+/// is drawn in (0 to 6: blue, aqua, green, yellow, orange, red, purple).
+const FRINGES: [(f32, f32, u8); 7] = [
+    (-0.03, -0.05, 4),
+    (0.03, 0.05, 1),
+    (-0.06, -0.10, 5),
+    (0.06, 0.10, 0),
+    (-0.09, -0.15, 3),
+    (0.09, 0.15, 6),
+    (0.0, 0.2, 2),
+];
 
 /// Which cells of an `n`x`n` grid are lit and how: ordered dithering of
 /// [`tube`], with colour fringes around the trace when `fringe` is set.
+/// Only the trace fringes, never the glass or its rim, and only where the
+/// plain trace is not at its densest.
 pub(super) fn logo_cells(n: usize, time: f32, fringe: bool) -> Vec<(usize, usize, Lit)> {
-    // How far the red and blue images spread from the centre, at the rim.
-    const SPREAD: f32 = 0.07;
     let mut out = Vec::new();
     for cell_y in 0..n {
         for cell_x in 0..n {
@@ -63,25 +87,22 @@ pub(super) fn logo_cells(n: usize, time: f32, fringe: bool) -> Vec<(usize, usize
             let y = (cell_y as f32 + 0.5) / n as f32 * 2.0 - 1.0;
             let threshold = (BAYER[cell_y % 8][cell_x % 8] as f32 + 0.5) / 64.0;
             let brightness = tube(x, y, time);
-            if brightness > threshold {
-                out.push((cell_x, cell_y, if brightness > 0.7 { Lit::Dense } else { Lit::Dim }));
-                continue;
+            let plain = (brightness > threshold).then_some(if brightness > 0.7 { Lit::Dense } else { Lit::Dim });
+            if fringe && plain != Some(Lit::Dense) {
+                // The nearest coloured image to land here, where it stands
+                // out from the plain trace.
+                let here = beam(x, y, time);
+                let coloured = FRINGES.iter().find(|&&(scale, shift, _)| {
+                    let shifted = beam(x * (1.0 + scale), y * (1.0 + scale), time + shift);
+                    shifted > threshold.max(0.2) && shifted > here + 0.1
+                });
+                if let Some(&(_, _, hue)) = coloured {
+                    out.push((cell_x, cell_y, Lit::Fringe(hue)));
+                    continue;
+                }
             }
-            if !fringe {
-                continue;
-            }
-            // The red image is larger than the rest, the blue smaller, and
-            // a little out of step in time, so the fringes shimmer.
-            // Only edges fringe: where the shifted image is clearly
-            // brighter, not the faint glow evenly everywhere.
-            let fringes = |shifted: f32| shifted > threshold && shifted > brightness + 0.12;
-            let red = fringes(tube(x * (1.0 - SPREAD), y * (1.0 - SPREAD), time - 0.04));
-            let blue = fringes(tube(x * (1.0 + SPREAD), y * (1.0 + SPREAD), time + 0.04));
-            match (red, blue) {
-                (true, true) => out.push((cell_x, cell_y, Lit::Both)),
-                (true, false) => out.push((cell_x, cell_y, Lit::Red)),
-                (false, true) => out.push((cell_x, cell_y, Lit::Blue)),
-                (false, false) => {}
+            if let Some(lit) = plain {
+                out.push((cell_x, cell_y, lit));
             }
         }
     }
@@ -151,7 +172,7 @@ impl Traqueur {
         // edges.
         let cells = logo_cells(N, self.started.elapsed().as_secs_f32(), self.cfg.config.ui.channel_colours);
         let (dim, bright) = (t.fg_faint, t.accent);
-        let (red, blue, both) = (t.red.opacity(0.8), t.blue.opacity(0.8), t.purple.opacity(0.8));
+        let hues: Vec<Hsla> = (0..7).map(|hue| t.channel(hue, true)).collect();
         let cell = px(2.);
         let logo = canvas(
             |_, _, _| (),
@@ -161,9 +182,7 @@ impl Traqueur {
                     let colour = match lit {
                         Lit::Dim => dim,
                         Lit::Dense => bright,
-                        Lit::Red => red,
-                        Lit::Blue => blue,
-                        Lit::Both => both,
+                        Lit::Fringe(hue) => hues[hue as usize % hues.len()],
                     };
                     window.paint_quad(fill(Bounds::new(origin, size(cell, cell)), colour));
                 }
@@ -294,17 +313,26 @@ mod tests {
             assert!(x * x + y * y <= 1.0);
         }
         assert!(cells.iter().any(|(_, _, lit)| *lit == Lit::Dense));
-        assert!(!cells.iter().any(|(_, _, lit)| matches!(lit, Lit::Red | Lit::Blue | Lit::Both)));
+        assert!(!cells.iter().any(|(_, _, lit)| matches!(lit, Lit::Fringe(_))));
     }
 
     #[test]
-    fn colour_fringes_only_add_cells() {
+    fn only_the_trace_fringes_in_channel_colours() {
         let plain = logo_cells(56, 1.0, false);
         let fringed = logo_cells(56, 1.0, true);
-        // Every plain cell is still there, unchanged, and fringes of both
-        // colours appear beside them.
-        assert!(plain.iter().all(|cell| fringed.contains(cell)));
-        assert!(fringed.iter().any(|(_, _, lit)| *lit == Lit::Red));
-        assert!(fringed.iter().any(|(_, _, lit)| *lit == Lit::Blue));
+        // The trace's densest cells stay as they are.
+        assert!(plain.iter().filter(|(_, _, lit)| *lit == Lit::Dense).all(|cell| fringed.contains(cell)));
+        // Fringes come in several colours, and all lie near the trace,
+        // well inside the rim.
+        let hues: std::collections::HashSet<u8> =
+            fringed.iter().filter_map(|(_, _, lit)| if let Lit::Fringe(hue) = lit { Some(*hue) } else { None }).collect();
+        assert!(hues.len() >= 4, "{hues:?}");
+        for (x, y, lit) in &fringed {
+            if matches!(lit, Lit::Fringe(_)) {
+                let (x, y) = ((*x as f32 + 0.5) / 28.0 - 1.0, (*y as f32 + 0.5) / 28.0 - 1.0);
+                assert!(x * x + y * y < 0.9, "({x}, {y})");
+                assert!((y - trace_height(x, 1.0)).abs() < 0.3, "({x}, {y})");
+            }
+        }
     }
 }
