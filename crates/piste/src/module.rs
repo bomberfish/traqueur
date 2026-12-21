@@ -367,8 +367,8 @@ pub enum GlideCarry {
     /// It goes on until the channel's next note (Farandole Composer,
     /// UltraTracker).
     UntilNote,
-    /// It goes on until the channel's next note or any other effect
-    /// (Composer 669).
+    /// It goes on until the channel's next note or any other effect, and
+    /// so do portamentos up and down (Composer 669).
     UntilNoteOrEffect,
 }
 
@@ -404,6 +404,10 @@ pub enum Vibrato {
     /// over 2 to the power `shift`; with `rests`, no vibrato at all on a
     /// row's first tick (DigiTrakker: 6; DigiBooster Pro: 7, resting).
     Plain { shift: u8, rests: bool },
+    /// On every other tick, counted from the note, the frequency rises by
+    /// the depth (four to a parameter step) times `hertz`; on the rest it
+    /// is as it was (Composer 669: 167).
+    Alternating { hertz: u16 },
 }
 
 /// How a pan position divides a voice between left and right.
@@ -540,6 +544,11 @@ pub struct Module {
     pub arpeggio: Arpeggio,
     /// How a vibrato moves, for formats under Impulse Tracker's effects.
     pub vibrato: Vibrato,
+    /// Under Impulse Tracker's effects, pitch slides and vibrato move the
+    /// frequency by a fixed number of hertz to a unit of slide (a quarter
+    /// of a portamento's parameter step), numerator over denominator,
+    /// whatever the pitch (Composer 669, Farandole Composer).
+    pub slide_hertz: Option<(u32, u32)>,
     /// The lowest and highest period a channel may reach, in the player's
     /// units (four to an Amiga period), for formats with limits of their
     /// own. Applied whatever `amiga_limits` says.
@@ -611,6 +620,7 @@ impl Module {
             glide_carry: GlideCarry::None,
             arpeggio: Arpeggio::Family,
             vibrato: Vibrato::Family,
+            slide_hertz: None,
             period_limits: None,
             st2_tempo: false,
             amiga_limits: false,

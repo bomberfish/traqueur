@@ -912,6 +912,14 @@ impl Player {
         let module = &song.module;
         let first_tick = self.tick == 0;
         let state = &mut self.channels[channel];
+        if let crate::module::Vibrato::Alternating { hertz } = module.vibrato {
+            // In hertz, as slide units.
+            let (numerator, denominator) = module.slide_hertz.unwrap_or((1, 1));
+            let rise = state.vibrato_depth as i64 * hertz as i64 * denominator as i64 / numerator.max(1) as i64;
+            state.vibrato_delta = if state.vibrato_position & 1 != 0 { -(rise as i32) } else { 0 };
+            state.vibrato_position = state.vibrato_position.wrapping_add(1);
+            return;
+        }
         if let crate::module::Vibrato::Plain { shift, rests } = module.vibrato {
             if first_tick && rests {
                 return;

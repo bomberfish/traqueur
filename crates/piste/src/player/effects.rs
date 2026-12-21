@@ -752,30 +752,35 @@ impl Player {
         }
     }
 
-    /// A row's first tick, in a song whose tone portamentos go on after
-    /// their rows: whether one goes on from here, and its first step if
-    /// portamentos move on this tick.
+    /// A row's first tick, in a song whose slides go on after their rows:
+    /// which one goes on from here, and its first step if slides move on
+    /// this tick.
     fn carry_glide(&mut self, module: &crate::module::Module, channel: usize) {
         let state = &mut self.channels[channel];
         let cell = state.cell;
-        if (1..=120).contains(&cell.note)
-            || (module.glide_carry == GlideCarry::UntilNoteOrEffect && cell.effect != 0)
-        {
-            state.glide_carries = false;
+        let every_slide = module.glide_carry == GlideCarry::UntilNoteOrEffect;
+        if (1..=120).contains(&cell.note) || (every_slide && cell.effect != 0) {
+            state.carried = None;
         }
-        if gliding(state) {
-            state.glide_carries = true;
-        } else if state.glide_carries && module.fast_portamentos {
-            self.carried_glide_step(module, channel);
+        match state.fx {
+            _ if gliding(state) => state.carried = Some(Fx::TonePorta(0)),
+            fx @ (Fx::PortaUp(_) | Fx::PortaDown(_)) if every_slide => state.carried = Some(fx),
+            _ if state.carried.is_some() && module.fast_portamentos => self.carried_glide_step(module, channel),
+            _ => {}
         }
     }
 
-    /// A step of a tone portamento carried on from an earlier row.
+    /// A step of a slide carried on from an earlier row.
     fn carried_glide_step(&mut self, module: &crate::module::Module, channel: usize) {
         let rule = self.slides(module);
         let glide = if module.format == Format::It { super::impulse::glide } else { tone_porta };
         let state = &mut self.channels[channel];
-        glide(state, state.mem_tone_porta, rule);
+        match state.carried {
+            Some(Fx::PortaUp(p)) => state.period = bend(state.period, p as i32 * 4, rule),
+            Some(Fx::PortaDown(p)) => state.period = bend(state.period, -(p as i32 * 4), rule),
+            Some(_) => glide(state, state.mem_tone_porta, rule),
+            None => {}
+        }
     }
 
     /// The first tick of a row in a song whose vibrato sounds on it: from
@@ -998,7 +1003,8 @@ impl Player {
         if format == Format::It {
             self.panbrello_offset(channel);
         }
-        if self.channels[channel].glide_carries && !gliding(&self.channels[channel]) {
+        let state = &self.channels[channel];
+        if state.carried.is_some() && !gliding(state) && !matches!(fx, Fx::PortaUp(_) | Fx::PortaDown(_)) {
             self.carried_glide_step(module, channel);
         }
 
@@ -1197,12 +1203,19 @@ pub(super) enum Slides {
     Hertz,
     /// Impulse Tracker's linear slides, on hertz held the same way.
     HertzLinear,
+    /// So many hertz to a unit of slide, numerator over denominator, on
+    /// hertz held the same way.
+    HertzSteps(u32, u32),
 }
 
 /// A period after a pitch slide of `amount` (positive raises the pitch).
 pub(super) fn bend(period: i32, amount: i32, rule: Slides) -> i32 {
     match rule {
         Slides::Periods => period - amount,
+        Slides::HertzSteps(numerator, denominator) => {
+            let hertz = amount as i64 * numerator as i64 / denominator.max(1) as i64;
+            (period as i64 - hertz).clamp(-(i32::MAX as i64), -1) as i32
+        }
         Slides::ModPlug => modplug_slide(period, amount),
         Slides::Hertz => hertz_slide(period, amount),
         Slides::HertzLinear => hertz_linear_slide(period, amount),
@@ -1248,6 +1261,17 @@ mod tests {
         assert_eq!(slide(0x05, false, false, false), -5);
         assert_eq!(slide(0x35, false, false, false), 3);
         assert_eq!(slide(0x30, true, false, false), 0);
+    }
+
+    #[test]
+    fn slides_that_add_hertz() {
+        // 36318/1024 Hz a unit: a slide up of 4 units from 8363 Hz adds
+        // 141 Hz (held negated); down, it takes as much away.
+        let rule = Slides::HertzSteps(36318, 1024);
+        assert_eq!(bend(-8363, 4, rule), -8504);
+        assert_eq!(bend(-8363, -4, rule), -8222);
+        // Never through zero.
+        assert_eq!(bend(-100, -40, rule), -1);
     }
 
     #[test]

@@ -87,8 +87,9 @@ struct Channel {
     mem_fine_vol_up: u8,
     mem_fine_vol_down: u8,
     mem_volcol_slide: u8,
-    /// A tone portamento goes on after its row (see `GlideCarry`).
-    glide_carries: bool,
+    /// The slide that goes on after its row (see `GlideCarry`): a tone
+    /// portamento, or a portamento with its parameter.
+    carried: Option<Fx>,
     /// Its note was reversed by an effect that a note on the channel or
     /// its partner undoes.
     reversed_until_note: bool,
@@ -949,7 +950,9 @@ impl Player {
     }
 
     fn slides(&self, module: &Module) -> Slides {
-        if self.modplug_periods(module) {
+        if let (Some((numerator, denominator)), true) = (module.slide_hertz, self.hertz(module)) {
+            Slides::HertzSteps(numerator, denominator)
+        } else if self.modplug_periods(module) {
             Slides::ModPlug
         } else if self.hertz(module) {
             if module.linear_slides { Slides::HertzLinear } else { Slides::Hertz }
@@ -2429,6 +2432,39 @@ mod tests {
         // ProTracker's C-5 periods (in quarters): 428, and three eighths
         // of a semitone flat, 437 and a half (half of finetune -3's 875).
         assert_eq!((period(0), period(-3)), (428 * 4, 875 * 2));
+    }
+
+    #[test]
+    fn composer_669_slides_and_vibrato() {
+        use crate::module::{GlideCarry, Vibrato};
+        let hertz = |player: &Player| -player.channels[0].period;
+        // A portamento up of 4 units of 5 Hz on every tick, carried on to
+        // the next row, which has none, and stopped by an effect.
+        let cells = vec![Cell { effect: 6, param: 4, ..note(61) }, Cell::default(), effect(1, 4)];
+        let mut slides = module(Format::It, cells);
+        (slides.slide_hertz, slides.fast_portamentos, slides.glide_carry) = (Some((5, 1)), true, GlideCarry::UntilNoteOrEffect);
+        let mut player = Player::new(Song::new(slides), 48_000);
+        let start = crate::tables::hertz_note(60, 8363);
+        run(&mut player, 6);
+        assert_eq!(hertz(&player), start + 6 * 80);
+        run(&mut player, 6);
+        assert_eq!(hertz(&player), start + 12 * 80);
+        run(&mut player, 6);
+        assert_eq!(hertz(&player), start + 12 * 80);
+
+        // The vibrato: up by depth times 167 Hz on every other tick.
+        let cells = vec![Cell { effect: 8, param: 0x11, ..note(61) }];
+        let mut vibrato = module(Format::It, cells);
+        (vibrato.slide_hertz, vibrato.vibrato) = (Some((5, 1)), Vibrato::Alternating { hertz: 167 });
+        let mut player = Player::new(Song::new(vibrato), 48_000);
+        let deltas: Vec<i32> = (0..4)
+            .map(|_| {
+                player.next_tick();
+                player.channels[0].vibrato_delta
+            })
+            .collect();
+        // Depth 4 (one step) times 167 Hz, in units of 5 Hz.
+        assert_eq!(deltas, [0, -133, 0, -133]);
     }
 
     #[test]
