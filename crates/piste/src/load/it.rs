@@ -260,6 +260,19 @@ pub fn load(data: &[u8]) -> Result<Module> {
     let packed: Vec<Option<(usize, &[u8])>> =
         pattern_offsets.iter().take(pattern_count).map(|offset| locate_pattern(&file, *offset)).collect();
 
+    // A pattern that is there but claims no rows, or too many, does not
+    // exist as far as playing goes: the orders that name it are passed
+    // over, like the `+++` marker.
+    for order in &mut module.orders {
+        let absent = pattern_offsets
+            .get(*order as usize)
+            .filter(|_| (*order as usize) < pattern_count)
+            .is_some_and(|offset| pattern_is_absent(&file, *offset));
+        if absent {
+            *order = ORDER_SKIP;
+        }
+    }
+
     // The channel count is libopenmpt's: one more than the highest channel
     // that any stored pattern gives a note, instrument, volume or effect
     // (repeating the previous value does not count), at least 1, and at
@@ -800,9 +813,7 @@ fn read_envelope(reader: &mut Reader, centre: i16) -> Result<Envelope> {
             continue;
         }
         let previous = points.last().map_or(0, |point| point.tick);
-        if index == 0 {
-            tick = 0;
-        } else if tick < previous {
+        if index > 0 && tick < previous {
             // MPT 1.07 could lose the high byte of a position (NoGap.it);
             // libopenmpt restores it. Failing that, never go backwards.
             if tick & 0xFF00 == 0 {
@@ -814,6 +825,11 @@ fn read_envelope(reader: &mut Reader, centre: i16) -> Result<Envelope> {
             tick = tick.max(previous);
         }
         points.push(EnvelopePoint { tick, value: (value as i16 + centre).clamp(0, 64) as u8 });
+    }
+    // An envelope starts at tick 0 wherever its first point claims to be;
+    // the points after it were judged against that claim.
+    if let Some(first) = points.first_mut() {
+        first.tick = 0;
     }
     reader.skip(1)?;
 
@@ -1233,6 +1249,20 @@ fn locate_pattern<'a>(file: &Reader<'a>, offset: usize) -> Option<(usize, &'a [u
         return None;
     }
     Some((rows, reader.bytes_lenient(packed_length)))
+}
+
+/// Whether the pattern at `offset` is stored with a row count no pattern
+/// can have (or is cut off before it says). Unlike a pattern with no
+/// offset, or one past the end of the file, such a pattern is not an empty
+/// one: it is not there at all.
+fn pattern_is_absent(file: &Reader, offset: usize) -> bool {
+    if offset == 0 {
+        return false;
+    }
+    let Ok(mut reader) = file.at(offset) else { return false };
+    let _ = reader.u16le();
+    let rows = reader.u16le().unwrap_or(0) as usize;
+    reader.skip(4).is_err() || !(1..=MAX_ROWS).contains(&rows)
 }
 
 /// A volume column byte as a command and its value.
