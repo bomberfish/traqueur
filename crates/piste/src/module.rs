@@ -57,7 +57,8 @@ pub enum VolCmd {
 /// the letters `0-9A-Z` (effect 0 with parameter 0 is "nothing"); for S3M
 /// and IT, 1..=26 for `A-Z` and 0 for "nothing". MOD has a few more, which
 /// only converted formats use: [`EFFECT_SYNTH_PORTA`], [`EFFECT_RETUNE`],
-/// [`EFFECT_TEMPO`] and [`EFFECT_PARAMETER_LOW`].
+/// [`EFFECT_TEMPO`] and [`EFFECT_PARAMETER_LOW`]; and every family but
+/// XM's has the note slides from [`EFFECT_NOTE_SLIDE_UP`] on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Cell {
     pub note: u8,
@@ -86,6 +87,20 @@ pub const EFFECT_TEMPO: u8 = 38;
 /// MOD-family effect beyond the letters: the low byte of the parameter
 /// of the effect above it. It does nothing by itself.
 pub const EFFECT_PARAMETER_LOW: u8 = 39;
+
+/// Effect beyond the letters, in every family but FastTracker's: slides
+/// the note up by whole semitones. The parameter's high nibble is how
+/// many ticks apart the steps fall, its low nibble how many semitones
+/// make a step; a nibble left at 0 keeps the channel's last. The first
+/// step comes that many ticks into the row (but see
+/// [`Module::note_slides_on_first_tick`]).
+pub const EFFECT_NOTE_SLIDE_UP: u8 = 40;
+/// As [`EFFECT_NOTE_SLIDE_UP`], down.
+pub const EFFECT_NOTE_SLIDE_DOWN: u8 = 41;
+/// As [`EFFECT_NOTE_SLIDE_UP`], starting the sample over at each step.
+pub const EFFECT_NOTE_SLIDE_UP_RETRIGGER: u8 = 42;
+/// As [`EFFECT_NOTE_SLIDE_DOWN`], starting the sample over at each step.
+pub const EFFECT_NOTE_SLIDE_DOWN_RETRIGGER: u8 = 43;
 
 impl Cell {
     pub fn is_empty(&self) -> bool {
@@ -434,6 +449,10 @@ pub struct Module {
     /// brings back the default volume of the sample that is sounding
     /// rather than that of the instrument named (OctaMED).
     pub lone_instrument_restarts_envelopes: bool,
+    /// Note slides ([`EFFECT_NOTE_SLIDE_UP`] and the rest) take their
+    /// first step on the first tick of a row, and further steps on every
+    /// tick after it only at a speed of 1 (Oktalyzer).
+    pub note_slides_on_first_tick: bool,
     /// The lowest and highest period a channel may reach, in the player's
     /// units (four to an Amiga period), for formats with limits of their
     /// own. Applied whatever `amiga_limits` says.
@@ -500,6 +519,7 @@ impl Module {
             first_tick_vibrato: FirstTick::Family,
             envelopes_skip_first_tick: false,
             lone_instrument_restarts_envelopes: false,
+            note_slides_on_first_tick: false,
             period_limits: None,
             st2_tempo: false,
             amiga_limits: false,

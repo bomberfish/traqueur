@@ -86,6 +86,10 @@ pub(super) enum Fx {
     Retune(u8),
     /// A tempo of any size: see [`EFFECT_TEMPO`](crate::module::EFFECT_TEMPO).
     WideTempo(u8),
+    /// A slide by whole semitones, up or down, starting the sample over
+    /// at each step or not: see
+    /// [`EFFECT_NOTE_SLIDE_UP`](crate::module::EFFECT_NOTE_SLIDE_UP).
+    NoteSlide { parameter: u8, up: bool, retrigger: bool },
 }
 
 /// The fastest tempo an effect can ask for.
@@ -126,6 +130,21 @@ fn decode_special(parameter: u8) -> Fx {
 /// Turns a format's effect number and parameter into an [`Fx`].
 pub(super) fn decode(format: Format, effect: u8, parameter: u8) -> Fx {
     let bcd = (parameter >> 4) * 10 + (parameter & 15);
+    if format != Format::Xm {
+        use crate::module::{
+            EFFECT_NOTE_SLIDE_DOWN, EFFECT_NOTE_SLIDE_DOWN_RETRIGGER, EFFECT_NOTE_SLIDE_UP, EFFECT_NOTE_SLIDE_UP_RETRIGGER,
+        };
+        let (up, retrigger) = match effect {
+            EFFECT_NOTE_SLIDE_UP => (true, false),
+            EFFECT_NOTE_SLIDE_DOWN => (false, false),
+            EFFECT_NOTE_SLIDE_UP_RETRIGGER => (true, true),
+            EFFECT_NOTE_SLIDE_DOWN_RETRIGGER => (false, true),
+            _ => (false, false),
+        };
+        if (EFFECT_NOTE_SLIDE_UP..=EFFECT_NOTE_SLIDE_DOWN_RETRIGGER).contains(&effect) {
+            return Fx::NoteSlide { parameter, up, retrigger };
+        }
+    }
     match format {
         Format::Mod | Format::Xm => {
             let extended = format == Format::Xm;
@@ -650,6 +669,19 @@ impl Player {
         if format == Format::It {
             self.panbrello_offset(channel);
         }
+        if let Fx::NoteSlide { parameter, up, retrigger } = fx {
+            let state = &mut self.channels[channel];
+            if parameter & 0xF0 != 0 {
+                state.mem_note_slide = parameter & 0xF0 | state.mem_note_slide & 0x0F;
+            }
+            if parameter & 0x0F != 0 {
+                state.mem_note_slide = state.mem_note_slide & 0xF0 | parameter & 0x0F;
+            }
+            state.note_slide_countdown = state.mem_note_slide >> 4;
+            if module.note_slides_on_first_tick {
+                self.note_slide_step(song, channel, up, retrigger);
+            }
+        }
         if module.fast_portamentos {
             self.first_tick_portamento(module, channel);
         }
@@ -883,6 +915,18 @@ impl Player {
                     self.key_off(song, channel);
                 }
             }
+            Fx::NoteSlide { up, retrigger, .. } => {
+                let state = &mut self.channels[channel];
+                let due = if module.note_slides_on_first_tick {
+                    state.mem_note_slide >> 4 == 1
+                } else {
+                    state.note_slide_countdown = state.note_slide_countdown.wrapping_sub(1);
+                    state.note_slide_countdown == 0
+                };
+                if due {
+                    self.note_slide_step(song, channel, up, retrigger);
+                }
+            }
             _ => {}
         }
         if format == Format::It {
@@ -891,6 +935,35 @@ impl Player {
 
         let period = self.clamp_period(module, self.channels[channel].period);
         self.channels[channel].period = period;
+    }
+
+    /// One step of a note slide: the pitch moves to the note so many
+    /// semitones from the one nearest below it.
+    fn note_slide_step(&mut self, song: &Song, channel: usize, up: bool, retrigger: bool) {
+        let module = &song.module;
+        let state = &self.channels[channel];
+        let Some(sample) = module.samples.get(state.sample) else { return };
+        let (c5_speed, finetune, period) = (state.c5_speed, state.finetune, state.period);
+        let period_of = |note: i32| self.note_period(module, note as u8, sample, c5_speed, finetune);
+        // The lowest note whose period is no longer than the channel's.
+        let (mut low, mut high) = (1i32, 121i32);
+        while low < high {
+            let middle = (low + high) / 2;
+            match period_of(middle) {
+                Some(at) if at <= period => high = middle,
+                _ => low = middle + 1,
+            }
+        }
+        let steps = (state.mem_note_slide & 0x0F) as i32;
+        let note = (low + if up { steps } else { -steps }).clamp(1, 120);
+        let Some(period) = period_of(note) else { return };
+        let period = self.clamp_period(module, period);
+        let state = &mut self.channels[channel];
+        state.period = period;
+        state.note_slide_countdown = state.mem_note_slide >> 4;
+        if retrigger {
+            self.retrigger(song, channel);
+        }
     }
 
     fn vibrato(&mut self, song: &Song, channel: usize, fine: bool) {

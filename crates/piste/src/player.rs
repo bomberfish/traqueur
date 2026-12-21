@@ -87,6 +87,9 @@ struct Channel {
     mem_fine_vol_up: u8,
     mem_fine_vol_down: u8,
     mem_volcol_slide: u8,
+    /// A note slide's speed and step, and the ticks to its next step.
+    mem_note_slide: u8,
+    note_slide_countdown: u8,
     /// Scream Tracker keeps one memory for nearly every effect.
     mem_shared: u8,
     high_offset: u32,
@@ -2134,6 +2137,42 @@ mod tests {
         assert_eq!(pitch(&player), 2789.0);
         run(&mut player, 6);
         assert_eq!(pitch(&player), 2786.0);
+    }
+
+    #[test]
+    fn note_slides_step_by_semitones() {
+        use crate::module::{EFFECT_NOTE_SLIDE_DOWN, EFFECT_NOTE_SLIDE_UP, EFFECT_NOTE_SLIDE_UP_RETRIGGER};
+        // The note the channel's pitch stands at after the first row of
+        // C-5 beside a note slide, with or without Oktalyzer's rule.
+        let after = |format: Format, effect: u8, param: u8, first_tick: bool| {
+            let cells = vec![Cell { effect, param, ..note(61) }, Cell::default()];
+            let mut module = module(format, cells);
+            module.note_slides_on_first_tick = first_tick;
+            let mut player = Player::new(Song::new(module), 48_000);
+            run(&mut player, 6);
+            let state = &player.channels[0];
+            let sample = &player.song.module.samples[0];
+            (1..=120u8).find(|&key| player.note_period(&player.song.module, key, sample, 8363, 0) == Some(state.period))
+        };
+        for format in [Format::Mod, Format::S3m, Format::It] {
+            // Every third tick, two semitones: once in a row of six ticks.
+            assert_eq!(after(format, EFFECT_NOTE_SLIDE_UP, 0x32, false), Some(63), "{format:?}");
+            // Every tick but the first.
+            assert_eq!(after(format, EFFECT_NOTE_SLIDE_DOWN, 0x11, false), Some(56), "{format:?}");
+        }
+        // Oktalyzer: at speed 1, on every tick; otherwise once, at once.
+        assert_eq!(after(Format::It, EFFECT_NOTE_SLIDE_UP, 0x11, true), Some(67));
+        assert_eq!(after(Format::It, EFFECT_NOTE_SLIDE_DOWN, 0x53, true), Some(58));
+
+        // A step with retrigger starts the sample over.
+        let cells = vec![Cell { effect: EFFECT_NOTE_SLIDE_UP_RETRIGGER, param: 0x21, ..note(61) }, Cell::default()];
+        let mut player = Player::new(Song::new(module(Format::It, cells)), 48_000);
+        run(&mut player, 1);
+        // (Rendering plays the second tick.)
+        render(&mut player, 100);
+        assert!(player.voices[0].cursor.position > 0);
+        player.next_tick();
+        assert_eq!(player.voices[0].cursor.position, 0);
     }
 
     #[test]

@@ -306,6 +306,9 @@ pub fn load(data: &[u8]) -> Result<Module> {
     module.pitch = crate::module::Pitch::ProTracker;
     // Portamentos slide on every tick of a row, the first included.
     module.fast_portamentos = true;
+    // A note slide steps on the first tick, and on every tick after only
+    // at speed 1 (`D`, `U`; `L` and `H` step once).
+    module.note_slides_on_first_tick = true;
     Ok(module)
 }
 
@@ -343,6 +346,7 @@ mod tests {
         cells[2] = [13, 0, 28, 5]; // note on a hardware channel, speed 5
         cells[5 + 3] = [0, 0, 27, 0]; // release
         cells[5 + 4] = [0, 0, 1, 7];
+        cells[5 + 2] = [0, 0, 21, 3]; // a note slide down, once
         body.extend(cells.iter().flatten());
         file.extend(chunk(b"PBOD", &body));
         file.extend(chunk(b"SBOD", &[1, 2, 3, 4, 5, 6, 7, 8]));
@@ -353,7 +357,7 @@ mod tests {
     fn loads_a_tiny_file() {
         let module = load(&tiny()).unwrap();
         assert_eq!((module.format, module.type_name.as_str()), (Format::It, "okt"));
-        assert!(module.fast_portamentos);
+        assert!(module.fast_portamentos && module.note_slides_on_first_tick);
         assert_eq!(module.channels, 5);
         assert_eq!(module.channel_settings.iter().map(|setting| setting.pan).collect::<Vec<_>>(), [64, 64, 192, 192, 64]);
         assert_eq!(module.orders, [0, 0]);
@@ -372,6 +376,8 @@ mod tests {
         assert_eq!((cell.note, cell.instrument, cell.effect, cell.param), (61, 1, 1, 5));
         assert_eq!(pattern.cells[5 + 3].note, NOTE_OFF);
         assert_eq!((pattern.cells[5 + 4].effect, pattern.cells[5 + 4].param), (6, 7));
+        let slide = pattern.cells[5 + 2];
+        assert_eq!((slide.effect, slide.param), (crate::module::EFFECT_NOTE_SLIDE_DOWN, 0x53));
 
         assert_eq!(module.samples.len(), 37);
         let sample = &module.samples[0];

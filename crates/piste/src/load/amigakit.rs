@@ -610,6 +610,8 @@ impl Event {
             Fx::GlobalVolSlide => 23,
             Fx::Panning => 24,
             Fx::Panbrello => 25,
+            Fx::NoteSlideUp => crate::module::EFFECT_NOTE_SLIDE_UP,
+            Fx::NoteSlideDown => crate::module::EFFECT_NOTE_SLIDE_DOWN,
             // No letter, or (echo macros) one that would mean something
             // else to the player.
             Fx::None
@@ -620,8 +622,6 @@ impl Event {
             | Fx::EnvelopePosition
             | Fx::Macro
             | Fx::Dummy
-            | Fx::NoteSlideUp
-            | Fx::NoteSlideDown
             | Fx::Echo
             | Fx::Reverse => 0,
         };
