@@ -23,8 +23,9 @@ const LOWEST: i32 = 12;
 const HIGHEST: i32 = 131;
 /// The highest period a downward slide reaches.
 const LONGEST_PERIOD: i32 = 31999;
-/// The note an arpeggio cannot go above.
-const ARPEGGIO_TOP: i32 = 109;
+/// Where an arpeggio's place in FastTracker's period table (sixteen to a
+/// note, finetune included) runs off its top.
+const ARPEGGIO_TOP: i32 = 8 * 12 * 16 + 14;
 
 /// What a FastTracker channel keeps beyond the shared state.
 #[derive(Clone, Copy, Debug, Default)]
@@ -611,8 +612,12 @@ impl Player {
                 // have done to the pitch.
                 let note = note_of(linear, period, finetune) + offset;
                 period = period_of(linear, note - 13, finetune);
-                if note >= ARPEGGIO_TOP {
-                    period = period.max(period_of(linear, ARPEGGIO_TOP - 13, 0));
+                // Past the top of its table (as FastTracker misjudges
+                // it), the arpeggio reads the table's last entry: B-7 a
+                // sixteenth of a semitone short of the next finetune.
+                let index = (note - 13) * 16 + (finetune >> 3) + 16;
+                if index >= ARPEGGIO_TOP {
+                    period = period_of(linear, 95, 15 * 8);
                 }
             }
         }
