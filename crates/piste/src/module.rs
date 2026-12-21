@@ -295,6 +295,25 @@ impl Default for ChannelSetting {
     }
 }
 
+/// How notes become pitch, where a format has its own rule rather than
+/// its rule family's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pitch {
+    /// The family's own: ProTracker's, Scream Tracker's, FastTracker's or
+    /// Impulse Tracker's arithmetic.
+    #[default]
+    Family,
+    /// ProTracker's tuned period table and PAL clock, under other effect
+    /// rules (Oktalyzer).
+    ProTracker,
+    /// ProTracker's tuned periods with the sample rate applied after
+    /// (Digital Tracker): slides move as far whatever the rate.
+    TunedPeriods,
+    /// Scream Tracker's periods, an octave down, the sample rate applied
+    /// after (DigiTrakker).
+    OctavePeriods,
+}
+
 /// How a pan position divides a voice between left and right.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PanLaw {
@@ -429,6 +448,8 @@ pub struct Module {
     pub amiga: bool,
     /// How a pan position divides a voice between left and right.
     pub pan_law: PanLaw,
+    /// How notes become pitch.
+    pub pitch: Pitch,
     /// IT: the song's own MIDI macros, when it brings any.
     pub macros: Option<Macros>,
     /// The quirks of the tracker that made the file.
@@ -484,6 +505,7 @@ impl Module {
             amiga_limits: false,
             amiga: false,
             pan_law: if format == Format::Xm { PanLaw::EqualPower } else { PanLaw::Linear },
+            pitch: Pitch::Family,
             macros: None,
             quirks: crate::quirks::Quirks::of(format),
             rows_per_beat: 4,

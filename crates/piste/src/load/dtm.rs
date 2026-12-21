@@ -5,11 +5,10 @@
 //!
 //! The file is the signature `D.T.`, a header and IFF-like chunks.
 //! libopenmpt plays the format by Impulse Tracker's rules with Amiga
-//! slides, and so does this loader. Two things are folded into the data
-//! because the player has no setting for them: a sample's finetune goes
-//! into its rate, vibrato is a quarter as deep as ProTracker's, which is
-//! what Impulse Tracker's vibrato without "old effects" comes to, and
-//! songs with samples of high rates play with linear slides.
+//! slides, and so does this loader, with Digital Tracker's own pitch
+//! (`Pitch::TunedPeriods`: ProTracker's finetuned periods, the sample's
+//! rate applied after). Vibrato is a quarter as deep as ProTracker's,
+//! which is what Impulse Tracker's vibrato without "old effects" comes to.
 
 use crate::load::amigakit::{
     Cursor, Event, Fx, PADDING, amiga_panning, chunk, chunks, clip_loop, decode_sample, mod_effect, mod_entry, text, vol,
@@ -23,10 +22,6 @@ use crate::module::{
 const MAX_SAMPLES: usize = 3999;
 const MAX_ROWS: usize = 4096;
 
-/// Sample rates above this make a song play with linear slides; see
-/// [`load`].
-const HIGH_RATE: u32 = 20_000;
-
 /// Cells as ProTracker stores them.
 const LAYOUT_PROTRACKER: u32 = 0;
 /// Digital Tracker 2.04: a note byte, and volume, instrument and effect
@@ -34,10 +29,6 @@ const LAYOUT_PROTRACKER: u32 = 0;
 const LAYOUT_204: u32 = u32::from_be_bytes(*b"2.04");
 /// Digital Home Studio: per channel, events with the ticks between them.
 const LAYOUT_206: u32 = u32::from_be_bytes(*b"2.06");
-
-/// Periods of C at each finetune (0..=7, then -8..=-1), for folding a
-/// finetune into a sample rate.
-const TUNED_C: [u32; 16] = [1712, 1700, 1688, 1676, 1664, 1652, 1640, 1628, 1814, 1800, 1788, 1774, 1762, 1750, 1736, 1724];
 
 /// A 50-byte sample header.
 #[derive(Clone, Default)]
@@ -48,6 +39,8 @@ struct Header {
     loop_: Option<(u32, u32)>,
     volume: u8,
     c5_speed: u32,
+    /// ProTracker's finetune, -8..=7.
+    finetune: i8,
     stereo: bool,
     bits16: bool,
     vibrato: AutoVibrato,
@@ -76,7 +69,6 @@ fn read_header(raw: &[u8], forced_rate: u32, layout: u32) -> Header {
         c5_speed *= 2f64.powf((48.0 - transpose as f64) / 12.0);
     }
     let c5_speed = c5_speed.round().clamp(0.0, u32::MAX as f64) as u32;
-    let c5_speed = (c5_speed as u64 * 1712 / TUNED_C[(finetune & 0x0F) as usize] as u64).min(u32::MAX as u64) as u32;
 
     // Lengths are in bytes.
     for _ in 0..stereo as u32 + bits16 as u32 {
@@ -90,6 +82,7 @@ fn read_header(raw: &[u8], forced_rate: u32, layout: u32) -> Header {
         loop_: (loop_end > loop_start.saturating_add(1)).then_some((loop_start, loop_end)),
         volume,
         c5_speed,
+        finetune: (((finetune & 0x0F) as i8) << 4) >> 4,
         stereo,
         bits16,
         ..Header::default()
@@ -408,6 +401,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
                 data: header.data,
                 right: header.right,
                 c5_speed: if header.c5_speed != 0 { header.c5_speed } else { 8363 },
+                finetune: header.finetune,
                 volume: header.volume,
                 global_volume: 64,
                 vibrato: header.vibrato,
@@ -415,15 +409,6 @@ pub fn load(data: &[u8]) -> Result<Module> {
             }
         })
         .collect();
-
-    // Digital Tracker slides and tunes by ProTracker's periods whatever a
-    // sample's rate. The player's Amiga slides work on periods scaled by
-    // the rate, which is the same thing only for samples recorded near
-    // 8363 Hz; for the high rates the Falcon allowed, they would slide
-    // several times too fast and tune notes too coarsely. Songs with such
-    // samples are played with linear slides instead, which keeps every
-    // note in tune and slides at about the right pace.
-    let linear_slides = samples.iter().any(|sample| !sample.data.is_empty() && sample.c5_speed > HIGH_RATE);
 
     let mut module = Module::new(Format::It);
     module.type_name = "dtm".to_string();
@@ -455,7 +440,9 @@ pub fn load(data: &[u8]) -> Result<Module> {
     module.set_initial_tempo(tempo as f64 + tempo_fraction);
     module.global_volume = global_volume;
     module.mix_volume = mix_volume;
-    module.linear_slides = linear_slides;
+    // Periods come from ProTracker's tuned table, the sample's rate
+    // applied after: slides move as far whatever the rate.
+    module.pitch = crate::module::Pitch::TunedPeriods;
     module.compatible_gxx = true;
     // Not "old effects": see the note on vibrato at the top.
     module.old_effects = false;
@@ -553,8 +540,9 @@ mod tests {
         assert_eq!(mono.loop_, Loop { kind: LoopKind::Forward, start: 2, end: 6 });
         let wide = &module.samples[1];
         assert_eq!((wide.data.as_slice(), wide.right.as_slice()), (&[0x100i16, 0x300][..], &[0x200i16, 0x400][..]));
-        // Finetune +1 is folded into the rate.
-        assert_eq!(wide.c5_speed, 44100 * 1712 / 1700);
+        // The rate as given, and finetune +1 kept apart for the periods.
+        assert_eq!((wide.c5_speed, wide.finetune), (44100, 1));
+        assert_eq!(module.pitch, crate::module::Pitch::TunedPeriods);
     }
 
     #[test]

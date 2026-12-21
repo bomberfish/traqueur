@@ -18,10 +18,9 @@ use crate::module::{ChannelSetting, Format, Loop, LoopKind, Module, NOTE_OFF, OR
 const SLOTS: usize = 36;
 const MAX_ROWS: usize = 4096;
 /// Oktalyzer plays by ProTracker's periods on a PAL Amiga, which puts C-5
-/// at 8287 Hz. The player works periods out from this rate instead,
-/// rounding each down; 8285 is the rate at which the notes it arrives at
-/// lie closest to ProTracker's over the format's three octaves.
-const C5_SPEED: u32 = 8285;
+/// at 8287 Hz; the module says so (`Pitch::ProTracker`), and the rate is
+/// what a sample is shown with.
+const C5_SPEED: u32 = 8287;
 
 /// A 32-byte sample header.
 struct Header {
@@ -304,6 +303,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
     // Slides stop at the edge of the Amiga's range (as near as the player's
     // limits for this family come to it).
     module.amiga_limits = true;
+    module.pitch = crate::module::Pitch::ProTracker;
     Ok(module)
 }
 

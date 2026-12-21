@@ -20,7 +20,7 @@ use voice::{EnvelopeCursor, Voice};
 use crate::mixer::{self, FRAC_BITS, Interpolation};
 use crate::module::{
     Cell, DuplicateAction, DuplicateCheck, Format, Module, NOTE_CUT, NOTE_FADE, NOTE_OFF, NewNoteAction,
-    ORDER_END, ORDER_SKIP, PanLaw, Sample, VolCmd,
+    ORDER_END, ORDER_SKIP, PanLaw, Pitch, Sample, VolCmd,
 };
 use crate::paula::Amiga;
 use crate::quirks::{Quirk, Quirks};
@@ -221,6 +221,17 @@ pub struct Player {
     seconds: f64,
     random: u32,
     audition: Option<usize>,
+}
+
+/// ProTracker's period for a key (semitones up from C-0): its own table
+/// where it reaches, else the finetuned octave shifted into place.
+fn protracker_period(key: i32, finetune: i8) -> i32 {
+    if finetune == 0 && (36..108).contains(&key) {
+        PROTRACKER_NOTES[(key - 36) as usize] as i32 * 4
+    } else {
+        let base = PROTRACKER_PERIODS[(finetune & 15) as usize][(key % 12) as usize] as u64;
+        (((base << 5) >> (key / 12)) as i32).max(1)
+    }
 }
 
 impl Player {
@@ -922,7 +933,7 @@ impl Player {
     /// still lower. (ModPlug Tracker used periods: Scream Tracker's for a
     /// song with Amiga slides, its own for linear ones.)
     fn hertz(&self, module: &Module) -> bool {
-        module.format == Format::It && !self.quirks.has(Quirk::ModPlugPeriods)
+        module.format == Format::It && module.pitch == Pitch::Family && !self.quirks.has(Quirk::ModPlugPeriods)
     }
 
     fn slides(&self, module: &Module) -> Slides {
@@ -939,6 +950,22 @@ impl Player {
     /// is out of the format's range.
     fn note_period(&self, module: &Module, note: u8, sample: &Sample, c5_speed: u32, finetune: i8) -> Option<i32> {
         let key = note as i32 - 1;
+        if !(0..120).contains(&key) {
+            return None;
+        }
+        let fine = (finetune & 15) as usize;
+        match module.pitch {
+            Pitch::Family => {}
+            Pitch::ProTracker => return Some(protracker_period(key, finetune)),
+            Pitch::TunedPeriods => {
+                let base = PROTRACKER_PERIODS[fine][(key % 12) as usize] as u64;
+                return Some((((base << 5) >> (key / 12)) as i32).max(1));
+            }
+            Pitch::OctavePeriods => {
+                let base = OCTAVE_PERIODS[(key % 12) as usize] as u64;
+                return Some((((base << 4) >> (key / 12)) as i32).max(1));
+            }
+        }
         match module.format {
             Format::Xm => {
                 let real = key - XM_NOTE_OFFSET + sample.relative_note as i32;
@@ -957,16 +984,7 @@ impl Player {
                 Some((((OCTAVE_PERIODS[(key % 12) as usize] << 5) >> (key / 12)) as i32).max(1))
             }
             Format::It if self.hertz(module) => Some(-hertz_note(key, c5_speed)),
-            Format::Mod => {
-                // ProTracker's own tables: the plain one where it reaches,
-                // else the finetuned octave shifted into place.
-                if finetune == 0 && (36..108).contains(&key) {
-                    Some(PROTRACKER_NOTES[(key - 36) as usize] as i32 * 4)
-                } else {
-                    let base = PROTRACKER_PERIODS[(finetune & 15) as usize][(key % 12) as usize] as u64;
-                    Some((((base << 5) >> (key / 12)) as i32).max(1))
-                }
-            }
+            Format::Mod => Some(protracker_period(key, finetune)),
             _ => {
                 // Scream Tracker's whole-number arithmetic, remainder dropped.
                 let base = (OCTAVE_PERIODS[(key % 12) as usize] as u64) << 5;
@@ -978,6 +996,13 @@ impl Player {
 
     /// Playback rate in Hz for a period.
     fn frequency(&self, module: &Module, period: f64, c5_speed: u32) -> f64 {
+        match module.pitch {
+            Pitch::Family => {}
+            _ if period <= 0.0 => return 0.0,
+            Pitch::ProTracker => return PAL_CLOCK / period,
+            Pitch::TunedPeriods => return c5_speed as f64 * 1712.0 / period,
+            Pitch::OctavePeriods => return c5_speed as f64 * 856.0 / period,
+        }
         match module.format {
             Format::Xm if module.linear_slides => 8363.0 * 2f64.powf((4608.0 - period) / 768.0),
             Format::It if self.modplug_periods(module) => {
@@ -1763,6 +1788,28 @@ mod tests {
                 assert!((ratio - 2.0).abs() < 0.03, "{format:?} linear={linear}: {ratio}");
             }
         }
+    }
+
+    #[test]
+    fn formats_with_their_own_periods_keep_them() {
+        // Under Impulse Tracker's effects, three pitch rules: ProTracker's
+        // table, ProTracker's periods with the rate applied after, and
+        // Scream Tracker's an octave down with the rate applied after.
+        use crate::module::Pitch;
+        let frequency = |pitch: Pitch, c5_speed: u32| {
+            let mut module = module(Format::It, vec![note(61)]);
+            module.pitch = pitch;
+            module.samples[0].c5_speed = c5_speed;
+            let player = Player::new(Song::new(module), 48_000);
+            let sample = &player.song.module.samples[0];
+            let period = player.note_period(&player.song.module, 61, sample, c5_speed, 0).unwrap();
+            player.frequency(&player.song.module, period as f64, c5_speed)
+        };
+        // C-5 is ProTracker's C-3: 8287 Hz on a PAL Amiga, whatever the rate.
+        assert!((frequency(Pitch::ProTracker, 22050) - 8287.0).abs() < 1.0);
+        // The other two play C-5 at the sample's own rate.
+        assert!((frequency(Pitch::TunedPeriods, 22050) - 22050.0).abs() < 1.0);
+        assert!((frequency(Pitch::OctavePeriods, 16726) - 16726.0).abs() < 1.0);
     }
 
     #[test]

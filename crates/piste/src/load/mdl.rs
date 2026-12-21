@@ -33,23 +33,16 @@
 //! - channel and pattern names, and the composer (appended to the message
 //!   as a line instead).
 //!
-//! Three things Digitrakker does differently from Impulse Tracker are
-//! approximated in the data, since the player has no rules of its own for
-//! this format:
+//! Digitrakker's pitch works on periods that do not depend on the
+//! sample's rate (C-5 is always period 856), which the module declares as
+//! `Pitch::OctavePeriods`. Other things it does differently from Impulse
+//! Tracker are approximated in the data:
 //!
 //! - Pitch envelopes are 3/8 as deep as Impulse Tracker's, so their values
 //!   are scaled towards the centre on load.
 //! - A volume envelope that reaches its end holds its last value; only a
 //!   key-off starts the fade-out. Envelopes without a loop therefore get one
 //!   on their last point, which makes Impulse Tracker's rules do the same.
-//! - Pitch slides and vibrato work on periods that do not depend on the
-//!   sample's rate: C-5 is always period 856. Impulse Tracker's Amiga
-//!   slides give exactly that for a sample whose `c5_speed` is 16726 Hz
-//!   (Digitrakker's default, 8363 Hz at C-4) and are off by the ratio for
-//!   any other rate, while its linear slides are independent of the rate
-//!   but follow a different curve. `linear_slides` stays off when at least
-//!   half the samples are within a factor of [`NEAR`] of that rate and none
-//!   is further off than a factor of [`FAR`]; otherwise it is switched on.
 //! - A tempo below 32 would be a tempo slide to Impulse Tracker, so the
 //!   "set tempo" effect is raised to 32 (as OpenMPT does when editing).
 
@@ -65,13 +58,6 @@ const MAX_CHANNELS: usize = 32;
 const INFO_SIZE: usize = 91;
 const SAMPLE_HEADER_SIZE: usize = 14;
 const ENVELOPE_SIZE: usize = 33;
-/// The sample rate at C-5 for which Impulse Tracker's Amiga slides equal
-/// Digitrakker's.
-const NATURAL_C5_SPEED: f64 = 16726.0;
-/// Within this factor of it a sample's slides are about right.
-const NEAR: f64 = 1.5;
-/// Beyond this factor they are badly wrong.
-const FAR: f64 = 4.0;
 
 /// The first chunk named `id`, as libopenmpt picks it.
 fn find_chunk<'a>(chunks: &[([u8; 2], &'a [u8])], id: &[u8; 2]) -> Option<Data<'a>> {
@@ -149,20 +135,10 @@ pub fn load(data: &[u8]) -> Result<Module> {
     read_samples(&chunks, version, &mut module);
     read_instruments(&chunks, &mut module);
     read_patterns(&chunks, version, &mut module);
-    module.linear_slides = !amiga_slides_fit(&module.samples);
+    // Scream Tracker's periods an octave down, the sample's rate applied
+    // after: Digitrakker's slides do not depend on the rate.
+    module.pitch = crate::module::Pitch::OctavePeriods;
     Ok(module)
-}
-
-/// Whether Impulse Tracker's Amiga slides are a fair stand-in for
-/// Digitrakker's, given the samples' rates (see the module documentation).
-fn amiga_slides_fit(samples: &[Sample]) -> bool {
-    let within = |sample: &&Sample, factor: f64| {
-        let ratio = sample.c5_speed as f64 / NATURAL_C5_SPEED;
-        (1.0 / factor..=factor).contains(&ratio)
-    };
-    let used: Vec<&Sample> = samples.iter().filter(|sample| !sample.data.is_empty()).collect();
-    let near = used.iter().filter(|sample| within(sample, NEAR)).count();
-    near * 2 >= used.len() && used.iter().all(|sample| within(sample, FAR))
 }
 
 /// Widens the channel count to cover every channel a pattern has a track on.
@@ -800,6 +776,7 @@ mod tests {
         assert_eq!(lead.volume_envelope.loop_, Some((2, 2)));
         // 22050 Hz at C-5 is close enough to Digitrakker's own rate.
         assert!(!module.linear_slides);
+        assert_eq!(module.pitch, crate::module::Pitch::OctavePeriods);
 
         assert_eq!(module.patterns.len(), 1);
         let pattern = &module.patterns[0];
@@ -840,18 +817,6 @@ mod tests {
         assert_eq!((cmd.vol_cmd, cmd.vol, cmd.fx, cmd.param), (1, 64, Fx::Speed, 6));
     }
 
-    #[test]
-    fn slide_mode_follows_the_sample_rates() {
-        let sample = |c5_speed| Sample { data: vec![0; 4], c5_speed, ..Sample::default() };
-        assert!(amiga_slides_fit(&[]));
-        assert!(amiga_slides_fit(&[sample(16726), sample(22050)]));
-        // One sample somewhat off among natural ones is tolerated.
-        assert!(amiga_slides_fit(&[sample(16726), sample(16726), sample(44100)]));
-        assert!(!amiga_slides_fit(&[sample(16726), sample(44100), sample(48000)]));
-        assert!(!amiga_slides_fit(&[sample(16726), sample(16726), sample(88200)]));
-        // Samples without data do not count.
-        assert!(amiga_slides_fit(&[sample(16726), Sample { c5_speed: 200_000, ..Sample::default() }]));
-    }
 
     #[test]
     fn pitch_envelope_scaling() {
