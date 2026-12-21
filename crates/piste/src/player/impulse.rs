@@ -954,8 +954,10 @@ impl Player {
         }
         let wave = impulse_waveform(state.vibrato_wave, state.vibrato_position, &mut self.random);
         let depth = state.vibrato_depth as i32;
-        // How far the pitch rises, in the units slides use.
-        let amount = if module.old_effects { -(wave * depth) / 32 } else { wave * depth / 64 };
+        // How far the pitch rises, in the units slides use, rounded to
+        // the nearest (half up) as Impulse Tracker does: "old effects"
+        // doubles the depth and turns the wave upside down.
+        let amount = if module.old_effects { -((wave * depth * 8 + 128) >> 8) } else { (wave * depth * 4 + 128) >> 8 };
         // A vibrato in each column makes two of these in a tick, and
         // both count.
         state.vibrato_delta -= amount;

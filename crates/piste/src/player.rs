@@ -3610,9 +3610,10 @@ mod tests {
                 })
                 .collect::<Vec<i32>>()
         };
-        assert_eq!(play(false), [22, 42, 55, 60, 55]);
+        // Each step is rounded: 24 * 60 / 64 = 22.5 makes 23.
+        assert_eq!(play(false), [23, 42, 55, 60, 55]);
         // "Old effects": still on the first tick, twice as deep, inverted.
-        assert_eq!(play(true), [0, -45, -84, -110, -120]);
+        assert_eq!(play(true), [0, -45, -84, -111, -120]);
 
         // ModPlug Tracker's own vibrato starts at the bottom of its swing.
         let mut module = module(Format::It, cells.clone());
