@@ -258,9 +258,10 @@ mod tests {
         let song = Song::new(module);
         assert_eq!(song.sample_wave(0), Some((&data[..], None)));
         assert_eq!(song.sample_wave(1), Some((&data[..6], Some(2))));
-        // There and back: 6 7 8, the end held, then 8 7 back towards 6.
+        // Up to 8, then Impulse Tracker's cycle: 9 (the frame after the
+        // loop, read at the turn), 8, 7, 7 (twice at the bottom), 8.
         let (frames, start) = song.sample_wave(2).unwrap();
-        assert_eq!((frames, start), (&[0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 7][..], Some(6)));
+        assert_eq!((frames, start), (&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 8, 7, 7, 8][..], Some(9)));
         assert_eq!(song.sample_wave(3), None);
     }
 }

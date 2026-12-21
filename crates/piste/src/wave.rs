@@ -76,16 +76,16 @@ impl Wave {
 
         // The loop as it plays, as a forward run of frames.
         let body = &frames[start as usize..end as usize];
+        if loop_.kind == LoopKind::PingPong && turn == Turn::OnLastFrame {
+            return Wave::build_impulse(frames, start, end);
+        }
         let mut unrolled: Vec<i16> = body.to_vec();
         if loop_.kind == LoopKind::PingPong {
             // The way back mirrors the position about the loop's end: the
             // frame at the end itself (held from the last one), then back
             // down to the frame after the start, where the forward run
-            // resumes. A cycle is exactly twice the loop. Impulse Tracker
-            // turns on the last frame instead, a cycle one frame shorter.
-            if turn == Turn::AtEnd {
-                unrolled.push(body[body.len() - 1]);
-            }
+            // resumes. A cycle is exactly twice the loop.
+            unrolled.push(body[body.len() - 1]);
             unrolled.extend(body[1..].iter().rev());
         }
         let loop_len = unrolled.len();
@@ -107,6 +107,73 @@ impl Wave {
             data.push(unrolled[index % loop_len]);
         }
         Wave { data, right: Vec::new(), end: start + loop_len as u32, loop_start: start, loop_end: start + loop_len as u32 }
+    }
+
+    /// Impulse Tracker's ping-pong loop, frame for frame as its mixers
+    /// play it. The position turns about the loop's end on the way up and
+    /// half a frame above its start on the way down, a cycle of one frame
+    /// less than twice the loop. Each frame is read with the one after it
+    /// in the sample, whichever way the loop is going: at the top that is
+    /// the frame after the loop or, at the sample's end, the padding the
+    /// drivers put there, a copy of the frame two before the end.
+    ///
+    /// Laid out as the first run up, then the cycle from the top turn:
+    /// that padding frame, down to the frame after the start, which comes
+    /// twice, and up again to the last.
+    fn build_impulse(frames: &[i16], start: u32, end: u32) -> Wave {
+        let body = &frames[start as usize..end as usize];
+        let length = body.len();
+        let top = match frames.get(end as usize) {
+            Some(&after) => after,
+            None if length >= 2 => body[length - 2],
+            None => 0,
+        };
+        let mut cycle = Vec::with_capacity(2 * length - 1);
+        cycle.push(top);
+        cycle.extend(body[1..].iter().rev());
+        cycle.extend_from_slice(&body[1..]);
+
+        let mut data = Vec::with_capacity(start as usize + length + cycle.len() + GUARD_BEFORE + GUARD_AFTER);
+        data.extend(std::iter::repeat_n(frames[0], GUARD_BEFORE));
+        data.extend_from_slice(&frames[..end as usize]);
+        data.extend_from_slice(&cycle);
+        for index in 0..GUARD_AFTER {
+            data.push(cycle[index % cycle.len()]);
+        }
+        let loop_start = end;
+        let loop_end = end + cycle.len() as u32;
+        Wave { data, right: Vec::new(), end: loop_end, loop_start, loop_end }
+    }
+
+    /// For a position in an unrolled ping-pong loop laid out with `turn`,
+    /// the position in the sample as loaded, and whether it is on its way
+    /// back.
+    fn fold(&self, position: u64, turn: Turn) -> (u64, bool) {
+        const ONE: u64 = 1 << FRAC_BITS;
+        let fixed = |frames: u32| (frames as u64) << FRAC_BITS;
+        if !self.loops() {
+            return (position, false);
+        }
+        match turn {
+            Turn::AtEnd => {
+                let turn = fixed(self.loop_end) - (fixed(self.loop_end) - fixed(self.loop_start)) / 2;
+                if position >= turn { ((2 * turn).saturating_sub(position + ONE), true) } else { (position, false) }
+            }
+            Turn::OnLastFrame => {
+                // `loop_start` is the loop's end; the cycle is 2 * length - 1.
+                let length = (self.loop_end - self.loop_start).div_ceil(2);
+                let end = fixed(self.loop_start);
+                if position < end {
+                    return (position, false);
+                }
+                let into = position - end;
+                if into + ONE / 2 < fixed(length) {
+                    (end.saturating_sub(into).min(end - ONE), true)
+                } else {
+                    (end - fixed(length) + (into + ONE - fixed(length)), false)
+                }
+            }
+        }
     }
 }
 
@@ -246,12 +313,7 @@ impl Prepared {
             Layout::Bouncing => true,
         };
         // A run back through an unrolled ping-pong loop, folded over.
-        let folded = if ping_pong && wave.loops() {
-            let turn = fixed(wave.loop_end) - (fixed(wave.loop_end) - fixed(wave.loop_start)) / 2;
-            if position >= turn { (2 * turn).saturating_sub(position + ONE) } else { position }
-        } else {
-            position
-        };
+        let folded = if ping_pong { wave.fold(position, self.turn).0 } else { position };
         match layout {
             Layout::Forwards => folded,
             _ => fixed(self.frames).saturating_sub(folded + ONE),
@@ -277,19 +339,16 @@ impl Prepared {
     /// turns forward, unless the sample's own loop is ping-pong too: then
     /// it keeps going backwards, as Impulse Tracker's does.
     pub fn release_position(&self, position: u64) -> u64 {
-        const ONE: u64 = 1 << FRAC_BITS;
         let fixed = |frames: u32| (frames as u64) << FRAC_BITS;
-        // The frame a turn mirrors positions about.
-        let mirror = |end: u32| match self.turn {
-            Turn::AtEnd => fixed(end),
-            Turn::OnLastFrame => fixed(end) - ONE,
-        };
-
         // Back to a position in the sample as loaded, and a direction.
         let (start, end) = (self.sustain_loop.start, self.sustain_loop.end);
         let (mut original, mut backwards) = (position, false);
-        if end > start && position >= fixed(end) {
-            original = mirror(end).saturating_sub(position - fixed(end)).max(fixed(start));
+        if self.turn == Turn::OnLastFrame && self.sustain_loop.kind == LoopKind::PingPong {
+            if let Some(sustain) = &self.sustain {
+                (original, backwards) = sustain.fold(position, self.turn);
+            }
+        } else if end > start && position >= fixed(end) {
+            original = fixed(end).saturating_sub(position - fixed(end)).max(fixed(start));
             backwards = true;
         }
         if !self.main.loops() {
@@ -311,8 +370,9 @@ impl Prepared {
             let turned = 2 * fixed(start) - original;
             return if turned >= (fixed(start) + fixed(end)) / 2 { fixed(start) } else { turned };
         }
-        // The mirrored half of the unrolled loop is the way back.
-        (fixed(end) + mirror(end)).saturating_sub(original)
+        // The mirrored half of the unrolled loop is the way back: a frame
+        // so far below the loop's end sits as far past it.
+        (2 * fixed(end)).saturating_sub(original)
     }
 }
 
@@ -394,12 +454,17 @@ mod tests {
     }
 
     #[test]
-    fn impulse_tracker_turns_on_the_last_frame() {
+    fn impulse_tracker_turns_about_the_end_and_half_a_frame_above_the_start() {
+        // Up through 2, 3, 4; then the cycle: frame 5, read beside frame 4
+        // at the top turn, back down to 3, which comes twice, and up to 4.
         let wave = Wave::build_turning(&frames(), Loop { kind: LoopKind::PingPong, start: 2, end: 5 }, Turn::OnLastFrame);
-        assert_eq!((wave.loop_start, wave.loop_end), (2, 7));
+        assert_eq!((wave.loop_start, wave.loop_end, wave.end), (5, 10, 10));
         let playable = &wave.data[GUARD_BEFORE..];
-        assert_eq!(&playable[..7], &[0, 1, 2, 3, 4, 4, 3]);
-        assert_eq!(&playable[7..10], &[2, 3, 4]);
+        assert_eq!(&playable[..10], &[0, 1, 2, 3, 4, 5, 4, 3, 3, 4]);
+        assert_eq!(&playable[10..15], &[5, 4, 3, 3, 4]);
+        // At the sample's end, the padding is the frame two before it.
+        let wave = Wave::build_turning(&frames(), Loop { kind: LoopKind::PingPong, start: 6, end: 10 }, Turn::OnLastFrame);
+        assert_eq!(&wave.data[GUARD_BEFORE + 10..GUARD_BEFORE + 17], &[8, 9, 8, 7, 7, 8, 9]);
     }
 
     #[test]
@@ -440,9 +505,10 @@ mod tests {
         let released = |position: u32| (prepared.release_position((position as u64) << FRAC_BITS) >> FRAC_BITS) as u32;
         // Forwards at frame 7: carries on forwards.
         assert_eq!(released(7), 7);
-        // Position 10 of the sustain wave is frame 7 on the way back, which
-        // in the main wave (2..8, then 7, 6, 5, 4, 3) is position 8.
-        assert_eq!(released(10), 8);
-        assert_eq!(prepared.main.data[GUARD_BEFORE + 8], 7);
+        // The sustain wave runs up to frame 8, then 9 (the frame after the
+        // loop), 8, 7, 7, 8. Position 11 is frame 7 on the way back, which
+        // in the main wave (up to 7, then 8, 7, 6, ...) is position 9.
+        assert_eq!(released(11), 9);
+        assert_eq!(prepared.main.data[GUARD_BEFORE + 9], 7);
     }
 }
