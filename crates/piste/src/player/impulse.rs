@@ -377,6 +377,9 @@ impl Player {
             instrument_changed = true;
         }
         state.instrument = if instruments { number } else { 0 };
+        // The note sounding takes the instrument's envelopes from here on,
+        // whatever becomes of its sample.
+        self.voices[channel].instrument = state.instrument;
         if update_volume {
             state.volume = module.samples.get(sample.wrapping_sub(1)).map_or(0, |sample| sample.volume as i32);
         }

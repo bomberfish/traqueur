@@ -1495,6 +1495,7 @@ impl Player {
                 right = -amplitude * 0.5;
             }
             let ramp = if voice.fresh { ramp_fresh } else { ramp_normal };
+            let started = voice.fresh;
             voice.fresh = false;
             if voice.dying && voice.gains.is_silent() {
                 voice.stopping = true;
@@ -1511,9 +1512,14 @@ impl Player {
                 let cutoff = voice.cutoff as f32 * filter_scale;
                 if voice.cutoff < 127 || voice.resonance > 0 || filter_scale < 1.0 {
                     voice.filter.set(cutoff, voice.resonance, self.rate);
-                } else {
+                } else if started {
+                    // Wide open and without resonance, a note starts with
+                    // no filter at all...
                     voice.filter.disable();
                 }
+                // ...but a filter that opens that far while the note
+                // sounds stays as it last was: Impulse Tracker only looks
+                // at whether to filter when a note begins.
             }
 
             self.voices[index] = voice;
@@ -2094,6 +2100,21 @@ mod tests {
             expected = crate::tables::hertz_linear_slide(expected, -8);
         }
         assert_eq!(player.channels[0].period, expected);
+    }
+
+    #[test]
+    fn an_impulse_tracker_filter_opened_wide_mid_note_stays_on() {
+        // Z40 closes the filter half way; Z7F opens it fully, which only a
+        // new note takes for "no filter".
+        let mut cells = vec![Cell { effect: 26, param: 0x40, ..note(61) }, effect(26, 0x7F), note(61)];
+        cells.resize(4, Cell::default());
+        let mut player = Player::new(Song::new(module(Format::It, cells)), 48_000);
+        run(&mut player, 1);
+        assert!(player.voices[0].filter.enabled);
+        run(&mut player, 6);
+        assert!(player.voices[0].filter.enabled);
+        run(&mut player, 6);
+        assert!(!player.voices[0].filter.enabled);
     }
 
     #[test]
