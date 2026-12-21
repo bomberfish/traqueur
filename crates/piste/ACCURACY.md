@@ -67,8 +67,8 @@ in 16.16 fixed point, from whole-hertz frequencies, and through S3M samples
 at Scream Tracker's own Sound Blaster rate. So long notes stay in phase
 with the original players instead of drifting ahead.
 
-Impulse Tracker's filtered drivers were compared too, on the 37 IT files
-that use its resonant filter. Against the high-quality driver, piste scores
+Impulse Tracker's filtered drivers were compared too, on 36 IT files
+that test its resonant filter, macros or envelopes. Against the high-quality driver, piste scores
 0.852 on spectra and 0.791 on correlation, against libopenmpt's 0.838 and
 0.732. Against the SB16 MMX driver, 0.803 and 0.731, against 0.791 and 0.699.
 
