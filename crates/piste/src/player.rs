@@ -93,6 +93,9 @@ struct Channel {
     /// Where the channel's notes start (ProTracker's moved start, Scream
     /// Tracker's remembered offset), in frames.
     note_offset: u32,
+    /// His Master's NoiseTracker: where the mega arpeggio is in its
+    /// pattern (shared with the plain arpeggio's parameter).
+    mega_position: u8,
 
     // Oscillators.
     vibrato_speed: u8,

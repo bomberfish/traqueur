@@ -84,6 +84,9 @@ pub(super) enum Fx {
     /// The note beside it moves the sounding note to its pitch at once:
     /// see [`EFFECT_RETUNE`](crate::module::EFFECT_RETUNE).
     Retune(u8),
+    /// His Master's NoiseTracker's mega arpeggio: see
+    /// [`EFFECT_MEGA_ARPEGGIO`](crate::module::EFFECT_MEGA_ARPEGGIO).
+    MegaArpeggio(u8),
     /// A tempo of any size: see [`EFFECT_TEMPO`](crate::module::EFFECT_TEMPO).
     WideTempo(u8),
 }
@@ -171,6 +174,7 @@ pub(super) fn decode(format: Format, effect: u8, parameter: u8) -> Fx {
                 crate::module::EFFECT_SYNTH_PORTA if !extended => Fx::SynthPorta(parameter),
                 crate::module::EFFECT_RETUNE if !extended => Fx::Retune(parameter),
                 crate::module::EFFECT_TEMPO if !extended => Fx::WideTempo(parameter),
+                crate::module::EFFECT_MEGA_ARPEGGIO if !extended => Fx::MegaArpeggio(parameter),
                 16 if extended => Fx::GlobalVolume(parameter.min(64) * 2),
                 17 if extended => Fx::GlobalVolSlide(parameter),
                 20 if extended => Fx::KeyOff(parameter),
@@ -463,6 +467,8 @@ impl Player {
             }
             Fx::Surround(on) => state.surround = on,
             Fx::LedFilter(on) => self.led_filter = on,
+            Fx::MegaArpeggio(p) => state.mega_arpeggio(p),
+            Fx::Arpeggio(p) if p != 0 && format == Format::Mod => state.mega_position = p,
             // Impulse Tracker ignores a global volume above the maximum.
             Fx::GlobalVolume(p) if p <= 128 => self.global_volume = p as i32,
             Fx::ChannelVolume(p) => {
@@ -839,7 +845,9 @@ impl Player {
                 let step = if scream { -slide(p, false, true, false) * 4 } else { slide(p, false, false, false) };
                 state.pan = (state.pan + step).clamp(0, 255);
             }
+            Fx::MegaArpeggio(p) => state.mega_arpeggio(p),
             Fx::Arpeggio(p) => {
+                state.mega_position = p;
                 // FastTracker counts its ticks down, which turns the usual
                 // base, x, y cycle around.
                 let step = if format == Format::Xm { self.speed.saturating_sub(tick) % 3 } else { tick % 3 };
@@ -1019,6 +1027,36 @@ pub(super) fn bend(period: i32, amount: i32, rule: Slides) -> i32 {
         Slides::HertzLinear => hertz_linear_slide(period, amount),
     }
 }
+
+impl super::Channel {
+    /// One tick of His Master's NoiseTracker's mega arpeggio. Its place in
+    /// the pattern is shared with the plain arpeggio's last parameter, as
+    /// it was in the tracker.
+    fn mega_arpeggio(&mut self, parameter: u8) {
+        self.arpeggio_semitones = MEGA_ARPEGGIO[(parameter & 15) as usize][(self.mega_position & 15) as usize] as i32;
+        self.mega_position = self.mega_position.wrapping_add(1);
+    }
+}
+
+/// His Master's NoiseTracker's sixteen mega-arpeggio patterns, in semitones.
+const MEGA_ARPEGGIO: [[u8; 16]; 16] = [
+    [0, 3, 7, 12, 15, 12, 7, 3, 0, 3, 7, 12, 15, 12, 7, 3],
+    [0, 4, 7, 12, 16, 12, 7, 4, 0, 4, 7, 12, 16, 12, 7, 4],
+    [0, 3, 8, 12, 15, 12, 8, 3, 0, 3, 8, 12, 15, 12, 8, 3],
+    [0, 4, 8, 12, 16, 12, 8, 4, 0, 4, 8, 12, 16, 12, 8, 4],
+    [0, 5, 8, 12, 17, 12, 8, 5, 0, 5, 8, 12, 17, 12, 8, 5],
+    [0, 5, 9, 12, 17, 12, 9, 5, 0, 5, 9, 12, 17, 12, 9, 5],
+    [12, 0, 7, 0, 3, 0, 7, 0, 12, 0, 7, 0, 3, 0, 7, 0],
+    [12, 0, 7, 0, 4, 0, 7, 0, 12, 0, 7, 0, 4, 0, 7, 0],
+    [0, 3, 7, 3, 7, 12, 7, 12, 15, 12, 7, 12, 7, 3, 7, 3],
+    [0, 4, 7, 4, 7, 12, 7, 12, 16, 12, 7, 12, 7, 4, 7, 4],
+    [31, 27, 24, 19, 15, 12, 7, 3, 0, 3, 7, 12, 15, 19, 24, 27],
+    [31, 28, 24, 19, 16, 12, 7, 4, 0, 4, 7, 12, 16, 19, 24, 28],
+    [0, 12, 0, 12, 0, 12, 0, 12, 0, 12, 0, 12, 0, 12, 0, 12],
+    [0, 12, 24, 12, 0, 12, 24, 12, 0, 12, 24, 12, 0, 12, 24, 12],
+    [0, 3, 0, 3, 0, 3, 0, 3, 0, 3, 0, 3, 0, 3, 0, 3],
+    [0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4],
+];
 
 /// Moves a channel's pitch towards the note it is gliding to.
 pub(super) fn tone_porta(state: &mut super::Channel, amount: u8, rule: Slides) {

@@ -456,7 +456,11 @@ fn load_signed(data: &[u8]) -> Result<Module> {
         let (target, first_channel) = if flt8 { (file_pattern / 2, file_pattern % 2 * 4) } else { (file_pattern, 0) };
         let Some(pattern) = patterns.get_mut(target) else { continue };
         for (index, raw) in bytes.as_chunks::<4>().0.iter().enumerate() {
-            let cell = decode_cell(*raw);
+            let mut cell = decode_cell(*raw);
+            // His Master's NoiseTracker's 7xy is its mega arpeggio.
+            if cell.effect == 7 && matches!(&magic, b"M&K!" | b"FEST") {
+                cell.effect = crate::module::EFFECT_MEGA_ARPEGGIO;
+            }
             if cell.note != 0 && !AMIGA_NOTES.contains(&cell.note) {
                 only_amiga_notes = false;
             }
@@ -515,7 +519,15 @@ fn load_signed(data: &[u8]) -> Result<Module> {
             }
         }
         shape.sanitize();
-        samples.push(header.sample(*shape, sample_data, header.finetune()));
+        // His Master's NoiseTracker keeps finetune its own way: eight times
+        // the byte, the other way round.
+        let finetune = if matches!(&magic, b"M&K!" | b"FEST") {
+            let fine = (-(((header.finetune as i32) << 3) as u8 as i8 as i32)) as i8 as i32;
+            (fine >> 4) as i8
+        } else {
+            header.finetune()
+        };
+        samples.push(header.sample(*shape, sample_data, finetune));
     }
 
     let mut module = Module::new(Format::Mod);
@@ -563,7 +575,94 @@ fn load_signed(data: &[u8]) -> Result<Module> {
     if matches!(&magic, b"M.K." | b"M!K!") && slow_tempos && !surely_cia && !long_samples {
         module.quirks.set(Quirk::VblankSuspect);
     }
+    if matches!(&magic, b"M&K!" | b"FEST") {
+        mupp_instruments(data, signature.pattern_offset, &mut module);
+    }
     Ok(module)
+}
+
+/// His Master's NoiseTracker's "Mupp" instruments: a sample header that
+/// starts with `Mupp` describes a synthetic sound instead, 28 waveforms of
+/// 32 frames kept in a pattern's place, played one a tick to a script of
+/// 64 waveform and level steps with a loop.
+fn mupp_instruments(data: &[u8], pattern_offset: usize, module: &mut Module) {
+    use crate::module::{Instrument, NewNoteAction};
+    use crate::synth::{Change, Step, Synth};
+    const WAVES: usize = 28;
+    const WAVE_FRAMES: usize = 32;
+    let mut mupps = Vec::new();
+    for slot in 0..31 {
+        let header = 20 + slot * 30;
+        let Some(fields) = data.get(header..header + 7) else { break };
+        if &fields[..4] == b"Mupp" {
+            mupps.push((slot, fields[4] as usize, fields[5] as usize, fields[6] as usize));
+        }
+    }
+    if mupps.is_empty() {
+        return;
+    }
+    // Every slot becomes an instrument, playing its own sample unless it
+    // is a Mupp sound.
+    module.use_instruments = true;
+    module.instruments = (0..module.samples.len().min(31))
+        .map(|slot| {
+            let mut instrument = Instrument {
+                name: module.samples[slot].name.clone(),
+                new_note_action: NewNoteAction::Cut,
+                global_volume: 128,
+                ..Instrument::default()
+            };
+            for (key, entry) in instrument.keymap.iter_mut().enumerate() {
+                *entry = (key as u8 + 1, slot as u8 + 1);
+            }
+            instrument
+        })
+        .collect();
+    for (slot, pattern, loop_start, loop_end) in mupps {
+        if slot >= module.instruments.len() || module.samples.len() + WAVES > 255 {
+            continue;
+        }
+        let base = pattern_offset + 1024 * pattern;
+        let first = module.samples.len() + 1;
+        let (finetune, volume) = (module.samples[slot].finetune, module.samples[slot].volume);
+        for wave in 0..WAVES {
+            let start = base + wave * WAVE_FRAMES;
+            let bytes = data.get(start..(start + WAVE_FRAMES).min(data.len())).unwrap_or(&[]);
+            let mut frames: Vec<i16> = bytes.iter().map(|&byte| (byte as i8 as i16) << 8).collect();
+            frames.resize(WAVE_FRAMES, 0);
+            module.samples.push(Sample {
+                name: format!("{} wave {wave}", module.samples[slot].name.trim()),
+                data: frames,
+                loop_: Loop { kind: LoopKind::Forward, start: 0, end: WAVE_FRAMES as u32 },
+                c5_speed: module.samples[slot].c5_speed,
+                finetune,
+                volume,
+                global_volume: 64,
+                ..Sample::default()
+            });
+        }
+        let table = base + WAVES * WAVE_FRAMES;
+        let waveforms = data.get(table..table + 64).unwrap_or(&[]);
+        let levels = data.get(table + 64..table + 128).unwrap_or(&[]);
+        let mut steps = Vec::new();
+        for index in 0..waveforms.len().min(levels.len()) {
+            let wave = (waveforms[index] as usize).min(WAVES - 1);
+            steps.push(Step::Wave { sample: (first + wave) as u16, when: Change::Now });
+            steps.push(Step::Volume((levels[index] & 0x7F).min(64)));
+            if index == loop_end && loop_start <= loop_end {
+                steps.push(Step::Jump((loop_start * 2) as u16));
+                break;
+            }
+        }
+        let instrument = &mut module.instruments[slot];
+        for entry in instrument.keymap.iter_mut() {
+            entry.1 = first as u8;
+        }
+        instrument.synth = Some(Synth { tracks: vec![steps], ..Synth::default() });
+    }
+    // Mupp sounds take up new waves without a new note, as ProTracker's
+    // sample swap does.
+    module.quirks.set(Quirk::SampleSwap);
 }
 
 /// Soundtracker versions, by the features a file needs, in the order the

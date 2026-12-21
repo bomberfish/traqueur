@@ -57,7 +57,7 @@ pub enum VolCmd {
 /// the letters `0-9A-Z` (effect 0 with parameter 0 is "nothing"); for S3M
 /// and IT, 1..=26 for `A-Z` and 0 for "nothing". MOD has a few more, which
 /// only converted formats use: [`EFFECT_SYNTH_PORTA`], [`EFFECT_RETUNE`],
-/// [`EFFECT_TEMPO`] and [`EFFECT_PARAMETER_LOW`].
+/// [`EFFECT_TEMPO`], [`EFFECT_PARAMETER_LOW`] and [`EFFECT_MEGA_ARPEGGIO`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Cell {
     pub note: u8,
@@ -86,6 +86,10 @@ pub const EFFECT_TEMPO: u8 = 38;
 /// MOD-family effect beyond the letters: the low byte of the parameter
 /// of the effect above it. It does nothing by itself.
 pub const EFFECT_PARAMETER_LOW: u8 = 39;
+/// MOD-family effect beyond the letters: His Master's NoiseTracker's mega
+/// arpeggio. The low half of the parameter picks one of sixteen sixteen-
+/// step note patterns, which the channel steps through a tick at a time.
+pub const EFFECT_MEGA_ARPEGGIO: u8 = 40;
 
 impl Cell {
     pub fn is_empty(&self) -> bool {
