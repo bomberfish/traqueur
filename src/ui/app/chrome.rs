@@ -39,7 +39,7 @@ impl Traqueur {
         };
 
         let (title, artist): (SharedString, SharedString) = match (&self.track, self.loading) {
-            (Some(track), _) => (track.display_title().to_string().into(), track.artist.clone().into()),
+            (Some(track), _) => (track.display_title().to_string().into(), "".into()),
             (None, true) => ("loading".into(), "".into()),
             (None, false) => ("traqueur".into(), "".into()),
         };

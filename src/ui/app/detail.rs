@@ -97,18 +97,9 @@ impl Traqueur {
 
         let mut info = div().id("info").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().p(t.pad);
         info = info.child(row("title", track.display_title().to_string(), t));
-        if !track.artist.is_empty() {
-            info = info.child(row("artist", track.artist.clone(), t));
-        }
         info = info.child(row("format", track.format_long.clone(), t));
         if !track.tracker.is_empty() {
             info = info.child(row("tracker", track.tracker.clone(), t));
-        }
-        if !track.container.is_empty() {
-            info = info.child(row("container", track.container.clone(), t));
-        }
-        if !track.date.is_empty() {
-            info = info.child(row("date", track.date.clone(), t));
         }
         info = info
             .child(row("file", track.file_name.clone(), t))
@@ -119,22 +110,6 @@ impl Traqueur {
             .child(row("patterns", format!("{}", track.pattern_rows.len()), t))
             .child(row("samples", format!("{}", track.samples.len()), t))
             .child(row("instr", format!("{}", track.instruments.len()), t));
-
-        if track.subsongs.len() > 1 {
-            let mut chips = div().flex().flex_wrap().gap(px(2.));
-            chips = chips.child(self.chip("all", self.subsong < 0, t).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.select_subsong(-1, cx)),
-            ));
-            for (index, name) in track.subsongs.iter().enumerate() {
-                let label = if name.is_empty() { format!("{}", index + 1) } else { format!("{} {name}", index + 1) };
-                chips = chips.child(self.chip(label, self.subsong == index as i32, t).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| this.select_subsong(index as i32, cx)),
-                ));
-            }
-            info = info.child(section("subsongs", t)).child(chips);
-        }
 
         // Tempo and pitch are per-session, not saved.
         let stepper = |label: &'static str,

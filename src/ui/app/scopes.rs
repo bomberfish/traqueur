@@ -23,11 +23,14 @@ fn faded(color: Hsla, alpha: f32) -> Hsla {
 /// Strokes `samples` as a waveform across `bounds`, scaled by `gain`.
 ///
 /// Each pixel column gets the minimum and maximum of the samples under it,
-/// so narrow scopes still show the envelope instead of aliasing.
+/// so narrow scopes still show the envelope instead of aliasing. `phase` is
+/// the fraction of a sample by which the trace is nudged sideways, so that
+/// a triggered wave sits still to better than a sample.
 fn paint_trace(
     window: &mut Window,
     bounds: Bounds<Pixels>,
     samples: &[f32],
+    phase: f32,
     gain: f32,
     color: Hsla,
     glow: bool,
@@ -49,7 +52,7 @@ fn paint_trace(
     for column in 0..columns {
         let from = (column as f32 * per_column) as usize;
         let to = (((column + 1) as f32 * per_column) as usize).clamp(from + 1, samples.len());
-        let x = bounds.left() + px(width * (column as f32 + 0.5) / columns as f32);
+        let x = bounds.left() + px(width * (column as f32 + 0.5) / columns as f32 - phase * width / samples.len() as f32);
         if to - from <= 1 {
             last = samples[from];
             points.push(point(x, level(last)));
@@ -105,8 +108,8 @@ fn grid(count: usize, width: f32, height: f32) -> (usize, usize) {
 }
 
 impl Traqueur {
-    /// The per-channel oscilloscope grid. When channels cannot be told
-    /// apart (a system libopenmpt) it shows the master bus instead.
+    /// The per-channel oscilloscope grid. For a module in which no channel
+    /// plays a note it shows the master bus instead.
     pub(super) fn render_scopes(
         &self,
         track: &Arc<TrackInfo>,
@@ -124,7 +127,7 @@ impl Traqueur {
         let coloured = self.cfg.config.ui.channel_colours;
         let playing = self.is_playing();
         let generation = track.generation;
-        let tapped = track.channel_scopes;
+        let tapped = track.used.iter().any(|used| *used);
 
         canvas(
             |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
@@ -155,14 +158,15 @@ impl Traqueur {
                     for (left, right) in visuals.samples.iter_mut().zip(&visuals.samples_right) {
                         *left = (*left + *right) * 0.5;
                     }
-                    let offset = dsp::trigger(&visuals.samples, window_len, &mut visuals.scratch);
+                    let (offset, phase) =
+                        dsp::trigger(&visuals.samples, window_len, &mut visuals.scratch, &mut visuals.master_memory);
                     let view = &visuals.samples[offset..offset + window_len];
                     let middle = snap(bounds.top() + bounds.size.height / 2.0, scale);
                     window.paint_quad(fill(
                         Bounds::new(point(bounds.left(), middle), size(bounds.size.width, px(1.))),
                         faded(t.border, 0.7),
                     ));
-                    paint_trace(window, bounds, view, 0.9, t.accent, glow);
+                    paint_trace(window, bounds, view, phase, 0.9, t.accent, glow);
                     return;
                 }
 
@@ -188,6 +192,9 @@ impl Traqueur {
                 if visuals.scope_peak.len() != track.channels {
                     visuals.scope_peak.resize(track.channels, 0.0);
                 }
+                if visuals.scope_memory.len() != track.channels {
+                    visuals.scope_memory.resize(track.channels, Vec::new());
+                }
 
                 for (index, channel) in channels.iter().copied().enumerate() {
                     let cell = cell_bounds(index);
@@ -206,7 +213,12 @@ impl Traqueur {
 
                     visuals.samples.resize(total, 0.0);
                     store.read_channel(channel, end, &mut visuals.samples);
-                    let offset = dsp::trigger(&visuals.samples, window_len, &mut visuals.scratch);
+                    let (offset, phase) = dsp::trigger(
+                        &visuals.samples,
+                        window_len,
+                        &mut visuals.scratch,
+                        &mut visuals.scope_memory[channel],
+                    );
                     let view = &visuals.samples[offset..offset + window_len];
 
                     // Auto-gain: follow the peak up at once and down slowly,
@@ -233,10 +245,10 @@ impl Traqueur {
                             faded(if muted { t.fg_faint } else { color }, 0.35),
                         ));
                     } else if muted {
-                        paint_trace(window, inner, view, gain, faded(t.fg_faint, 0.8), false);
+                        paint_trace(window, inner, view, phase, gain, faded(t.fg_faint, 0.8), false);
                     } else {
                         let alpha = 0.55 + 0.45 * level.sqrt().min(1.0);
-                        paint_trace(window, inner, view, gain, faded(color, alpha), glow);
+                        paint_trace(window, inner, view, phase, gain, faded(color, alpha), glow);
                     }
 
                     let label = format!("{:02}", channel + 1);
@@ -412,7 +424,7 @@ impl Traqueur {
                 let tail_right = &right[FFT_SIZE - window_len * 2..];
                 visuals.scratch.clear();
                 let mono: Vec<f32> = tail.iter().zip(tail_right).map(|(l, r)| (l + r) * 0.5).collect();
-                let offset = dsp::trigger(&mono, window_len, &mut visuals.scratch);
+                let (offset, phase) = dsp::trigger(&mono, window_len, &mut visuals.scratch, &mut visuals.master_memory);
                 let peak = tail
                     .iter()
                     .chain(tail_right)
@@ -436,7 +448,7 @@ impl Traqueur {
                         faded(t.border, 0.7),
                     ));
                     if playing && peak > 1e-4 {
-                        paint_trace(window, bounds, &samples[offset..offset + window_len], gain, t.accent, glow);
+                        paint_trace(window, bounds, &samples[offset..offset + window_len], phase, gain, t.accent, glow);
                     }
                 }
 

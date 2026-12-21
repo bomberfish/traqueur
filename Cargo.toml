@@ -2,20 +2,13 @@
 name = "traqueur"
 version = "0.1.0"
 edition = "2024"
-description = "A tracker module player built with GPUI and libopenmpt"
-build = "build.rs"
+description = "A tracker module player built with GPUI, with its own replayer in safe Rust"
 
-[features]
-default = ["vendored-libopenmpt"]
-# Compile the bundled libopenmpt, patched to record each channel's signal
-# for the per-channel oscilloscopes.
-vendored-libopenmpt = ["dep:cc"]
-# Link the system's libopenmpt instead (build with `--no-default-features
-# --features system-libopenmpt`). The oscilloscope then shows the master bus
-# only, since stock libopenmpt cannot tell channels apart.
-system-libopenmpt = ["dep:pkg-config", "dep:vcpkg"]
+[workspace]
+members = ["crates/piste"]
 
 [dependencies]
+piste = { path = "crates/piste" }
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
 cpal = "0.18"
@@ -30,18 +23,15 @@ raw-window-handle = "0.6"
 rtrb = "0.3"
 futures = "0.3"
 
-[build-dependencies]
-cc = { version = "1", features = ["parallel"], optional = true }
-pkg-config = { version = "0.3", optional = true }
-
-[target.'cfg(windows)'.build-dependencies]
-vcpkg = { version = "0.2", optional = true }
-
 [profile.dev]
 opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# The mixer is the hot path: optimise it even in debug builds.
+[profile.dev.package.piste]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

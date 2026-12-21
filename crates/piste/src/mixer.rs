@@ -1,0 +1,369 @@
+//! The mixing inner loops.
+//!
+//! A voice is mixed in two passes. The first resamples the wave into a mono
+//! scratch buffer: a gather loop, one kernel per interpolation mode. The
+//! second scales the scratch into the output with the voice's left and
+//! right gains, ramping them when they change: a plain multiply-accumulate
+//! that the compiler vectorises.
+
+use crate::tables::{SINC_PHASES, SINC_TAPS, sinc};
+use crate::wave::{GUARD_BEFORE, Wave};
+
+/// How samples are read between frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Interpolation {
+    /// The nearest frame: crisp, aliased, how the hardware of the day did it.
+    Nearest,
+    Linear,
+    /// Four-point cubic (Catmull-Rom).
+    Cubic,
+    /// Eight-tap windowed sinc, band-limited when pitching up.
+    #[default]
+    Sinc,
+}
+
+/// Positions are frames with 32 fractional bits.
+pub(crate) const FRAC_BITS: u32 = 32;
+const FRAC_SCALE: f32 = 1.0 / 4_294_967_296.0;
+
+/// Where a voice is in its wave and how fast it moves.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Cursor {
+    pub position: u64,
+    pub increment: u64,
+}
+
+/// Brings a position that has reached the end of the wave back into range.
+/// Returns `false` when the wave does not loop and has run out.
+#[inline]
+fn wrap(wave: &Wave, position: &mut u64) -> bool {
+    if wave.loops() {
+        let start = (wave.loop_start as u64) << FRAC_BITS;
+        let end = (wave.loop_end as u64) << FRAC_BITS;
+        if *position >= end {
+            *position = start + (*position - start) % (end - start);
+        }
+        true
+    } else {
+        *position < (wave.end as u64) << FRAC_BITS
+    }
+}
+
+/// Resamples `wave` from `cursor` into `out`, in units of 16-bit sample
+/// values. Returns how many frames were produced before the wave ran out;
+/// the rest of `out` is zeroed.
+pub(crate) fn resample(wave: &Wave, cursor: &mut Cursor, interpolation: Interpolation, out: &mut [f32]) -> usize {
+    let mut produced = 0;
+    let limit = (if wave.loops() { wave.loop_end } else { wave.end } as u64) << FRAC_BITS;
+    let increment = cursor.increment;
+
+    while produced < out.len() {
+        if cursor.position >= limit && !wrap(wave, &mut cursor.position) {
+            break;
+        }
+        // How many frames fit before the position reaches the limit.
+        let room = if increment == 0 {
+            out.len() - produced
+        } else {
+            (((limit - cursor.position - 1) / increment) + 1).min((out.len() - produced) as u64) as usize
+        };
+        let segment = &mut out[produced..produced + room];
+        let mut position = cursor.position;
+        let data = wave.data.as_slice();
+
+        match interpolation {
+            Interpolation::Nearest => {
+                for slot in segment.iter_mut() {
+                    let index = (position >> FRAC_BITS) as usize + GUARD_BEFORE;
+                    *slot = data.get(index).copied().unwrap_or(0) as f32;
+                    position += increment;
+                }
+            }
+            Interpolation::Linear => {
+                for slot in segment.iter_mut() {
+                    let index = (position >> FRAC_BITS) as usize + GUARD_BEFORE;
+                    let fraction = (position as u32) as f32 * FRAC_SCALE;
+                    if let Some(&[a, b]) = data.get(index..index + 2).and_then(|pair| pair.first_chunk::<2>()) {
+                        let (a, b) = (a as f32, b as f32);
+                        *slot = a + (b - a) * fraction;
+                    } else {
+                        *slot = 0.0;
+                    }
+                    position += increment;
+                }
+            }
+            Interpolation::Cubic => {
+                for slot in segment.iter_mut() {
+                    let index = (position >> FRAC_BITS) as usize + GUARD_BEFORE - 1;
+                    let t = (position as u32) as f32 * FRAC_SCALE;
+                    if let Some(&[p0, p1, p2, p3]) = data.get(index..index + 4).and_then(|taps| taps.first_chunk::<4>()) {
+                        let (p0, p1, p2, p3) = (p0 as f32, p1 as f32, p2 as f32, p3 as f32);
+                        // Catmull-Rom spline through p1..p2.
+                        let a = -0.5 * p0 + 1.5 * p1 - 1.5 * p2 + 0.5 * p3;
+                        let b = p0 - 2.5 * p1 + 2.0 * p2 - 0.5 * p3;
+                        let c = -0.5 * p0 + 0.5 * p2;
+                        *slot = ((a * t + b) * t + c) * t + p1;
+                    } else {
+                        *slot = 0.0;
+                    }
+                    position += increment;
+                }
+            }
+            Interpolation::Sinc => {
+                // Narrow the kernel when stepping more than a frame at a
+                // time, so content above the output's range is attenuated.
+                let ratio = increment >> (FRAC_BITS - 8);
+                let table = &sinc().tables[if ratio > 0x180 { 2 } else if ratio > 0x130 { 1 } else { 0 }];
+                for slot in segment.iter_mut() {
+                    let index = (position >> FRAC_BITS) as usize + GUARD_BEFORE - 3;
+                    let phase = ((position >> (FRAC_BITS - 9)) as usize) & (SINC_PHASES - 1);
+                    let taps = &table[phase];
+                    if let Some(frames) = data.get(index..index + SINC_TAPS).and_then(|taps| taps.first_chunk::<SINC_TAPS>()) {
+                        let mut sum = 0.0f32;
+                        for tap in 0..SINC_TAPS {
+                            sum += frames[tap] as f32 * taps[tap];
+                        }
+                        *slot = sum;
+                    } else {
+                        *slot = 0.0;
+                    }
+                    position += increment;
+                }
+            }
+        }
+        cursor.position = position;
+        produced += room;
+    }
+
+    out[produced..].fill(0.0);
+    produced
+}
+
+/// Moves a cursor on by `frames` output frames without producing audio, for
+/// seeking. Returns `false` when the wave ran out.
+pub(crate) fn advance(wave: &Wave, cursor: &mut Cursor, frames: u64) -> bool {
+    cursor.position = cursor.position.saturating_add(cursor.increment.saturating_mul(frames));
+    wrap(wave, &mut cursor.position)
+}
+
+/// Left and right gains of a voice, moving linearly towards targets.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Gains {
+    pub left: f32,
+    pub right: f32,
+    pub target_left: f32,
+    pub target_right: f32,
+    /// Frames left until the targets are reached.
+    pub ramp: u32,
+}
+
+impl Gains {
+    pub fn is_silent(&self) -> bool {
+        self.ramp == 0 && self.left == 0.0 && self.right == 0.0
+    }
+
+    /// Aims for new gains, reaching them over `frames`.
+    pub fn aim(&mut self, left: f32, right: f32, frames: u32) {
+        if left == self.target_left && right == self.target_right && self.ramp > 0 {
+            return;
+        }
+        self.target_left = left;
+        self.target_right = right;
+        if frames == 0 || (left == self.left && right == self.right) {
+            self.left = left;
+            self.right = right;
+            self.ramp = 0;
+        } else {
+            self.ramp = frames;
+        }
+    }
+}
+
+/// Adds `source` into the stereo output with `gains`, and its mono level
+/// into `tap` (the channel's own signal, for its oscilloscope).
+pub(crate) fn accumulate(source: &[f32], gains: &mut Gains, left: &mut [f32], right: &mut [f32], tap: Option<&mut [f32]>) {
+    let frames = source.len().min(left.len()).min(right.len());
+    let ramped = (gains.ramp as usize).min(frames);
+    let mut tap = tap;
+
+    if ramped > 0 {
+        let steps = gains.ramp as f32;
+        let step_left = (gains.target_left - gains.left) / steps;
+        let step_right = (gains.target_right - gains.right) / steps;
+        let (mut gain_left, mut gain_right) = (gains.left, gains.right);
+        for index in 0..ramped {
+            let sample = source[index];
+            left[index] += sample * gain_left;
+            right[index] += sample * gain_right;
+            if let Some(tap) = tap.as_deref_mut() {
+                tap[index] += sample * (gain_left + gain_right) * 0.5;
+            }
+            gain_left += step_left;
+            gain_right += step_right;
+        }
+        gains.ramp -= ramped as u32;
+        if gains.ramp == 0 {
+            gains.left = gains.target_left;
+            gains.right = gains.target_right;
+        } else {
+            gains.left = gain_left;
+            gains.right = gain_right;
+        }
+    }
+
+    if ramped < frames {
+        let (gain_left, gain_right) = (gains.left, gains.right);
+        if gain_left == 0.0 && gain_right == 0.0 {
+            return;
+        }
+        let source = &source[ramped..frames];
+        for (out, sample) in left[ramped..frames].iter_mut().zip(source) {
+            *out += sample * gain_left;
+        }
+        for (out, sample) in right[ramped..frames].iter_mut().zip(source) {
+            *out += sample * gain_right;
+        }
+        if let Some(tap) = tap {
+            let gain = (gain_left + gain_right) * 0.5;
+            for (out, sample) in tap[ramped..frames].iter_mut().zip(source) {
+                *out += sample * gain;
+            }
+        }
+    }
+}
+
+/// Impulse Tracker's resonant low-pass filter: a two-pole IIR.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Filter {
+    pub enabled: bool,
+    a0: f32,
+    b0: f32,
+    b1: f32,
+    y1: f32,
+    y2: f32,
+}
+
+impl Filter {
+    /// Sets the response. `cutoff` is 0.0..=127.0 on IT's scale (already
+    /// scaled by any filter envelope), `resonance` 0..=127.
+    pub fn set(&mut self, cutoff: f32, resonance: u8, rate: u32) {
+        let frequency = (110.0 * 2f32.powf(0.25 + cutoff / 24.0)).clamp(120.0, rate as f32 * 0.45);
+        let damping = 10f32.powf(-(resonance as f32) * (24.0 / 128.0) / 20.0);
+        let r = rate as f32 / (std::f32::consts::TAU * frequency);
+        let d = damping * r + damping - 1.0;
+        let e = r * r;
+        let scale = 1.0 / (1.0 + d + e);
+        self.a0 = scale;
+        self.b0 = (d + e + e) * scale;
+        self.b1 = -e * scale;
+        self.enabled = true;
+    }
+
+    pub fn disable(&mut self) {
+        self.enabled = false;
+    }
+
+    #[cfg(test)]
+    pub fn reset(&mut self) {
+        self.y1 = 0.0;
+        self.y2 = 0.0;
+    }
+
+    pub fn process(&mut self, samples: &mut [f32]) {
+        let (a0, b0, b1) = (self.a0, self.b0, self.b1);
+        let (mut y1, mut y2) = (self.y1, self.y2);
+        for sample in samples {
+            let y = *sample * a0 + y1 * b0 + y2 * b1;
+            y2 = y1;
+            y1 = y;
+            *sample = y;
+        }
+        // Keep denormals out of the feedback path.
+        self.y1 = if y1.abs() < 1e-20 { 0.0 } else { y1 };
+        self.y2 = if y2.abs() < 1e-20 { 0.0 } else { y2 };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::module::{Loop, LoopKind, Sample};
+    use crate::wave::Prepared;
+
+    fn wave(frames: Vec<i16>, loop_: Loop) -> Wave {
+        let mut sample = Sample { data: frames, loop_, ..Sample::default() };
+        Prepared::take(&mut sample).main
+    }
+
+    #[test]
+    fn unit_speed_reproduces_the_sample_in_every_mode() {
+        let frames: Vec<i16> = (0..32).map(|i| (i * 1000) as i16).collect();
+        let wave = wave(frames.clone(), Loop::default());
+        for mode in [Interpolation::Nearest, Interpolation::Linear, Interpolation::Cubic, Interpolation::Sinc] {
+            let mut cursor = Cursor { position: 0, increment: 1 << FRAC_BITS };
+            let mut out = vec![0.0; 40];
+            let produced = resample(&wave, &mut cursor, mode, &mut out);
+            assert_eq!(produced, 32, "{mode:?}");
+            for (index, frame) in frames.iter().enumerate().take(24).skip(4) {
+                assert!((out[index] - *frame as f32).abs() < 40.0, "{mode:?} frame {index}: {}", out[index]);
+            }
+            assert_eq!(&out[32..], &[0.0; 8]);
+        }
+    }
+
+    #[test]
+    fn loops_wrap_and_never_end() {
+        let wave = wave(vec![0, 100, 200, 300], Loop { kind: LoopKind::Forward, start: 1, end: 4 });
+        let mut cursor = Cursor { position: 0, increment: 1 << FRAC_BITS };
+        let mut out = vec![0.0; 10];
+        assert_eq!(resample(&wave, &mut cursor, Interpolation::Nearest, &mut out), 10);
+        assert_eq!(out, [0.0, 100.0, 200.0, 300.0, 100.0, 200.0, 300.0, 100.0, 200.0, 300.0]);
+    }
+
+    #[test]
+    fn half_speed_interpolates_linearly() {
+        let wave = wave(vec![0, 1000, 2000], Loop::default());
+        let mut cursor = Cursor { position: 0, increment: 1 << (FRAC_BITS - 1) };
+        let mut out = vec![0.0; 4];
+        resample(&wave, &mut cursor, Interpolation::Linear, &mut out);
+        assert_eq!(out, [0.0, 500.0, 1000.0, 1500.0]);
+    }
+
+    #[test]
+    fn advancing_matches_resampling() {
+        let wave = wave((0..100).collect(), Loop { kind: LoopKind::PingPong, start: 10, end: 30 });
+        let increment = (3u64 << FRAC_BITS) / 2;
+        let mut played = Cursor { position: 0, increment };
+        let mut out = vec![0.0; 333];
+        resample(&wave, &mut played, Interpolation::Linear, &mut out);
+        let mut skipped = Cursor { position: 0, increment };
+        assert!(advance(&wave, &mut skipped, 333));
+        assert_eq!(played.position, skipped.position);
+    }
+
+    #[test]
+    fn gains_ramp_then_hold() {
+        let source = vec![1.0; 8];
+        let mut gains = Gains::default();
+        gains.aim(1.0, 0.0, 4);
+        let (mut left, mut right, mut tap) = (vec![0.0; 8], vec![0.0; 8], vec![0.0; 8]);
+        accumulate(&source, &mut gains, &mut left, &mut right, Some(&mut tap));
+        assert_eq!(left, [0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(right, [0.0; 8]);
+        assert_eq!(tap[7], 0.5);
+        assert_eq!(gains.ramp, 0);
+    }
+
+    #[test]
+    fn the_filter_passes_dc_and_cuts_highs() {
+        let mut filter = Filter::default();
+        filter.set(60.0, 0, 48_000);
+        let mut dc = vec![1.0f32; 4000];
+        filter.process(&mut dc);
+        assert!((dc[3999] - 1.0).abs() < 0.01);
+        filter.reset();
+        let mut alternating: Vec<f32> = (0..4000).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
+        filter.process(&mut alternating);
+        assert!(alternating[3999].abs() < 0.01);
+    }
+}

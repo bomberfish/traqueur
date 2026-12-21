@@ -1,0 +1,754 @@
+//! Effects: decoding each format's own effect numbers into one shared set,
+//! and what they do on the first tick of a row and on the ticks after.
+
+use super::{Player, recall};
+use crate::module::{Format, NewNoteAction, VolCmd};
+use crate::song::Song;
+use crate::tables::{IT_VOLUME_PORTA, retrigger_volume, waveform};
+
+/// An effect, whichever format wrote it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Fx {
+    #[default]
+    None,
+    Arpeggio(u8),
+    PortaUp(u8),
+    PortaDown(u8),
+    TonePorta(u8),
+    Vibrato(u8),
+    FineVibrato(u8),
+    TonePortaVol(u8),
+    VibratoVol(u8),
+    Tremolo(u8),
+    /// 0..=255.
+    SetPan(u8),
+    Offset(u8),
+    VolSlide(u8),
+    Jump(u8),
+    SetVolume(u8),
+    /// The row to continue from in the next order.
+    Break(u8),
+    Speed(u8),
+    Tempo(u8),
+    FinePortaUp(u8),
+    FinePortaDown(u8),
+    ExtraFinePortaUp(u8),
+    ExtraFinePortaDown(u8),
+    Glissando(u8),
+    VibratoWave(u8),
+    TremoloWave(u8),
+    PanbrelloWave(u8),
+    SetFinetune(u8),
+    PatternLoop(u8),
+    /// Restart the sample every so many ticks.
+    Retrigger(u8),
+    /// Restart the sample with a change of volume.
+    MultiRetrigger(u8),
+    FineVolUp(u8),
+    FineVolDown(u8),
+    NoteCut(u8),
+    NoteDelay(u8),
+    PatternDelay(u8),
+    /// Extra ticks on this row.
+    FineDelay(u8),
+    /// 0..=128.
+    GlobalVolume(u8),
+    GlobalVolSlide(u8),
+    KeyOff(u8),
+    EnvelopePosition(u8),
+    PanSlide(u8),
+    Tremor(u8),
+    ChannelVolume(u8),
+    ChannelVolSlide(u8),
+    Panbrello(u8),
+    HighOffset(u8),
+    Surround(bool),
+    /// Act on the notes this channel left ringing: 0 cut, 1 off, 2 fade.
+    PastNotes(u8),
+    /// 0 cut, 1 continue, 2 off, 3 fade.
+    SetNewNoteAction(u8),
+    /// IT `S77`..`S7C`: envelopes off and on.
+    EnvelopeSwitch(u8),
+    /// IT `Zxx`.
+    Filter(u8),
+}
+
+/// Scream Tracker and Impulse Tracker's `Sxy`.
+fn decode_special(parameter: u8) -> Fx {
+    let value = parameter & 15;
+    match parameter >> 4 {
+        1 => Fx::Glissando(value),
+        2 => Fx::SetFinetune(value),
+        3 => Fx::VibratoWave(value),
+        4 => Fx::TremoloWave(value),
+        5 => Fx::PanbrelloWave(value),
+        6 => Fx::FineDelay(value),
+        7 => match value {
+            0..=2 => Fx::PastNotes(value),
+            3..=6 => Fx::SetNewNoteAction(value - 3),
+            7..=12 => Fx::EnvelopeSwitch(value),
+            _ => Fx::None,
+        },
+        8 => Fx::SetPan(value * 17),
+        9 => match value {
+            0 => Fx::Surround(false),
+            1 => Fx::Surround(true),
+            _ => Fx::None,
+        },
+        10 => Fx::HighOffset(value),
+        11 => Fx::PatternLoop(value),
+        12 => Fx::NoteCut(value),
+        13 => Fx::NoteDelay(value),
+        14 => Fx::PatternDelay(value),
+        _ => Fx::None,
+    }
+}
+
+/// Turns a format's effect number and parameter into an [`Fx`].
+pub(super) fn decode(format: Format, effect: u8, parameter: u8) -> Fx {
+    let bcd = (parameter >> 4) * 10 + (parameter & 15);
+    match format {
+        Format::Mod | Format::Xm => {
+            let extended = format == Format::Xm;
+            match effect {
+                0 if parameter != 0 => Fx::Arpeggio(parameter),
+                1 => Fx::PortaUp(parameter),
+                2 => Fx::PortaDown(parameter),
+                3 => Fx::TonePorta(parameter),
+                4 => Fx::Vibrato(parameter),
+                5 => Fx::TonePortaVol(parameter),
+                6 => Fx::VibratoVol(parameter),
+                7 => Fx::Tremolo(parameter),
+                8 => Fx::SetPan(parameter),
+                9 => Fx::Offset(parameter),
+                10 => Fx::VolSlide(parameter),
+                11 => Fx::Jump(parameter),
+                12 => Fx::SetVolume(parameter),
+                13 => Fx::Break(bcd),
+                14 => {
+                    let value = parameter & 15;
+                    match parameter >> 4 {
+                        1 => Fx::FinePortaUp(value),
+                        2 => Fx::FinePortaDown(value),
+                        3 => Fx::Glissando(value),
+                        4 => Fx::VibratoWave(value),
+                        5 => Fx::SetFinetune(value),
+                        6 => Fx::PatternLoop(value),
+                        7 => Fx::TremoloWave(value),
+                        8 => Fx::SetPan(value * 17),
+                        9 => Fx::Retrigger(value),
+                        10 => Fx::FineVolUp(value),
+                        11 => Fx::FineVolDown(value),
+                        12 => Fx::NoteCut(value),
+                        13 => Fx::NoteDelay(value),
+                        14 => Fx::PatternDelay(value),
+                        _ => Fx::None,
+                    }
+                }
+                15 if parameter == 0 => Fx::None,
+                15 if parameter < 32 => Fx::Speed(parameter),
+                15 => Fx::Tempo(parameter),
+                16 if extended => Fx::GlobalVolume(parameter.min(64) * 2),
+                17 if extended => Fx::GlobalVolSlide(parameter),
+                20 if extended => Fx::KeyOff(parameter),
+                21 if extended => Fx::EnvelopePosition(parameter),
+                25 if extended => Fx::PanSlide(parameter),
+                27 if extended => Fx::MultiRetrigger(parameter),
+                29 if extended => Fx::Tremor(parameter),
+                33 if extended => match parameter >> 4 {
+                    1 => Fx::ExtraFinePortaUp(parameter & 15),
+                    2 => Fx::ExtraFinePortaDown(parameter & 15),
+                    _ => Fx::None,
+                },
+                _ => Fx::None,
+            }
+        }
+        Format::S3m | Format::It => {
+            let impulse = format == Format::It;
+            match effect {
+                1 => Fx::Speed(parameter),
+                2 => Fx::Jump(parameter),
+                3 => Fx::Break(if impulse { parameter } else { bcd }),
+                4 => Fx::VolSlide(parameter),
+                5 => Fx::PortaDown(parameter),
+                6 => Fx::PortaUp(parameter),
+                7 => Fx::TonePorta(parameter),
+                8 => Fx::Vibrato(parameter),
+                9 => Fx::Tremor(parameter),
+                10 => Fx::Arpeggio(parameter),
+                11 => Fx::VibratoVol(parameter),
+                12 => Fx::TonePortaVol(parameter),
+                13 => Fx::ChannelVolume(parameter),
+                14 => Fx::ChannelVolSlide(parameter),
+                15 => Fx::Offset(parameter),
+                16 => Fx::PanSlide(parameter),
+                17 => Fx::MultiRetrigger(parameter),
+                18 => Fx::Tremolo(parameter),
+                19 => decode_special(parameter),
+                20 => Fx::Tempo(parameter),
+                21 => Fx::FineVibrato(parameter),
+                22 => Fx::GlobalVolume(if impulse { parameter.min(128) } else { parameter.min(64) * 2 }),
+                23 => Fx::GlobalVolSlide(parameter),
+                24 if impulse => Fx::SetPan(parameter),
+                24 if parameter == 0xA4 => Fx::Surround(true),
+                24 => Fx::SetPan((parameter.min(0x80) as u32 * 255 / 0x80) as u8),
+                25 => Fx::Panbrello(parameter),
+                26 => Fx::Filter(parameter),
+                _ => Fx::None,
+            }
+        }
+    }
+}
+
+/// How far a slide moves on this tick.
+///
+/// The classic style (MOD, XM) slides on every tick but the first: up by
+/// the high nibble, else down by the low. The Scream Tracker style adds
+/// fine slides, `xF` up and `Fy` down, that act once on the first tick.
+fn slide(parameter: u8, first_tick: bool, scream: bool, fast: bool) -> i32 {
+    let (up, down) = ((parameter >> 4) as i32, (parameter & 15) as i32);
+    if scream {
+        if down == 15 && up != 0 {
+            if first_tick { up } else { 0 }
+        } else if up == 15 && down != 0 {
+            if first_tick { -down } else { 0 }
+        } else if first_tick && !fast {
+            0
+        } else if down == 0 {
+            up
+        } else if up == 0 {
+            -down
+        } else {
+            0
+        }
+    } else if first_tick {
+        0
+    } else if up != 0 {
+        up
+    } else {
+        -down
+    }
+}
+
+impl Player {
+    /// Takes a channel's cell at the start of a row.
+    pub(super) fn channel_row(&mut self, song: &Song, channel: usize, cell: crate::module::Cell) {
+        let module = &song.module;
+        let format = module.format;
+        let scream = matches!(format, Format::S3m | Format::It);
+        let quirks = self.quirks;
+        let state = &mut self.channels[channel];
+        state.cell = cell;
+        state.vibrato_delta = 0;
+        state.tremolo_delta = 0;
+        state.panbrello_delta = 0;
+        state.arpeggio_semitones = 0;
+        state.delay = 0;
+
+        let mut parameter = cell.param;
+        // Scream Tracker remembers one parameter for all of these.
+        if format == Format::S3m && quirks && matches!(cell.effect, 4..=6 | 9..=12 | 17..=19) {
+            parameter = recall(&mut state.mem_shared, parameter);
+        }
+        if scream && cell.effect == 19 {
+            parameter = recall(&mut state.mem_special, parameter);
+        }
+        let fx = decode(format, cell.effect, parameter);
+
+        // Each effect's own memory.
+        let classic_no_memory = format == Format::Mod && quirks;
+        let fx = match fx {
+            Fx::PortaUp(p) if !classic_no_memory => Fx::PortaUp(recall(&mut state.mem_porta_up, p)),
+            Fx::PortaDown(p) if !classic_no_memory => {
+                // Impulse Tracker's E and F share a memory.
+                let memory = if format == Format::It { &mut state.mem_porta_up } else { &mut state.mem_porta_down };
+                Fx::PortaDown(recall(memory, p))
+            }
+            Fx::TonePorta(p) => {
+                let shared = format == Format::It && !module.compatible_gxx;
+                let memory = if shared { &mut state.mem_porta_up } else { &mut state.mem_tone_porta };
+                Fx::TonePorta(recall(memory, p))
+            }
+            Fx::Vibrato(p) | Fx::FineVibrato(p) => {
+                if p >> 4 != 0 {
+                    state.vibrato_speed = p >> 4;
+                }
+                if p & 15 != 0 {
+                    state.vibrato_depth = p & 15;
+                }
+                fx
+            }
+            Fx::Tremolo(p) => {
+                if p >> 4 != 0 {
+                    state.tremolo_speed = p >> 4;
+                }
+                if p & 15 != 0 {
+                    state.tremolo_depth = p & 15;
+                }
+                fx
+            }
+            Fx::Panbrello(p) => {
+                if p >> 4 != 0 {
+                    state.panbrello_speed = p >> 4;
+                }
+                if p & 15 != 0 {
+                    state.panbrello_depth = p & 15;
+                }
+                fx
+            }
+            Fx::VolSlide(p) if !classic_no_memory => Fx::VolSlide(recall(&mut state.mem_vol_slide, p)),
+            Fx::TonePortaVol(p) if !classic_no_memory => Fx::TonePortaVol(recall(&mut state.mem_vol_slide, p)),
+            Fx::VibratoVol(p) if !classic_no_memory => Fx::VibratoVol(recall(&mut state.mem_vol_slide, p)),
+            Fx::Offset(p) => Fx::Offset(recall(&mut state.mem_offset, p)),
+            Fx::MultiRetrigger(p) => Fx::MultiRetrigger(recall(&mut state.mem_retrigger, p)),
+            Fx::Tremor(p) => Fx::Tremor(recall(&mut state.mem_tremor, p)),
+            Fx::Arpeggio(p) if scream => Fx::Arpeggio(recall(&mut state.mem_arpeggio, p)),
+            Fx::GlobalVolSlide(p) => Fx::GlobalVolSlide(recall(&mut state.mem_global_slide, p)),
+            Fx::PanSlide(p) => Fx::PanSlide(recall(&mut state.mem_pan_slide, p)),
+            Fx::ChannelVolSlide(p) => Fx::ChannelVolSlide(recall(&mut state.mem_channel_slide, p)),
+            Fx::FinePortaUp(p) if format == Format::Xm => Fx::FinePortaUp(recall(&mut state.mem_fine_up, p)),
+            Fx::FinePortaDown(p) if format == Format::Xm => Fx::FinePortaDown(recall(&mut state.mem_fine_down, p)),
+            Fx::ExtraFinePortaUp(p) => Fx::ExtraFinePortaUp(recall(&mut state.mem_extra_fine_up, p)),
+            Fx::ExtraFinePortaDown(p) => Fx::ExtraFinePortaDown(recall(&mut state.mem_extra_fine_down, p)),
+            Fx::FineVolUp(p) if format == Format::Xm => Fx::FineVolUp(recall(&mut state.mem_fine_vol_up, p)),
+            Fx::FineVolDown(p) if format == Format::Xm => Fx::FineVolDown(recall(&mut state.mem_fine_vol_down, p)),
+            Fx::Tempo(p) if format == Format::It => Fx::Tempo(recall(&mut state.mem_tempo, p)),
+            other => other,
+        };
+        state.fx = fx;
+
+        // A delayed note waits, with the rest of its cell, for its tick.
+        if let Fx::NoteDelay(ticks) = fx {
+            if ticks > 0 {
+                state.delay = ticks as u32;
+                return;
+            }
+        }
+        self.trigger(song, channel);
+        self.first_tick(song, channel);
+    }
+
+    /// What a channel's effect does on the first tick of its row.
+    fn first_tick(&mut self, song: &Song, channel: usize) {
+        let module = &song.module;
+        let format = module.format;
+        let scream = matches!(format, Format::S3m | Format::It);
+        let fast = self.quirks && module.fast_volume_slides && format == Format::S3m;
+        let every_tick = format == Format::It && !module.old_effects;
+        let row = self.row;
+        let fx = self.channels[channel].fx;
+        let state = &mut self.channels[channel];
+
+        match fx {
+            Fx::Speed(p) => {
+                if p > 0 {
+                    self.speed = p as u32;
+                }
+            }
+            Fx::Tempo(p) => {
+                if p >= 0x20 {
+                    self.tempo = p as u32;
+                }
+            }
+            Fx::Jump(p) => self.jump_order = Some(p as usize),
+            Fx::Break(p) => self.break_row = Some(p as usize),
+            Fx::SetVolume(p) => state.volume = (p as i32).min(64),
+            Fx::SetPan(p) => {
+                state.pan = p as i32;
+                state.surround = false;
+            }
+            Fx::Surround(on) => state.surround = on,
+            Fx::GlobalVolume(p) => self.global_volume = p as i32,
+            Fx::ChannelVolume(p) => {
+                if p <= 64 {
+                    state.channel_volume = p as i32;
+                }
+            }
+            Fx::HighOffset(p) => state.high_offset = (p as u32) << 16,
+            Fx::FinePortaUp(p) => state.period -= p as i32 * 4,
+            Fx::FinePortaDown(p) => state.period += p as i32 * 4,
+            Fx::ExtraFinePortaUp(p) => state.period -= p as i32,
+            Fx::ExtraFinePortaDown(p) => state.period += p as i32,
+            Fx::PortaUp(p) if scream => match p >> 4 {
+                0xF => state.period -= (p & 15) as i32 * 4,
+                0xE => state.period -= (p & 15) as i32,
+                _ => {}
+            },
+            Fx::PortaDown(p) if scream => match p >> 4 {
+                0xF => state.period += (p & 15) as i32 * 4,
+                0xE => state.period += (p & 15) as i32,
+                _ => {}
+            },
+            Fx::FineVolUp(p) => state.volume = (state.volume + p as i32).min(64),
+            Fx::FineVolDown(p) => state.volume = (state.volume - p as i32).max(0),
+            Fx::VolSlide(p) | Fx::TonePortaVol(p) | Fx::VibratoVol(p) => {
+                state.volume = (state.volume + slide(p, true, scream, fast)).clamp(0, 64);
+            }
+            Fx::GlobalVolSlide(p) if scream => {
+                self.global_volume = (self.global_volume + slide(p, true, true, false)).clamp(0, 128);
+            }
+            Fx::ChannelVolSlide(p) => {
+                state.channel_volume = (state.channel_volume + slide(p, true, true, false)).clamp(0, 64);
+            }
+            Fx::PanSlide(p) if scream => {
+                // The high nibble slides left in Impulse Tracker.
+                state.pan = (state.pan - slide(p, true, true, false) * 4).clamp(0, 255);
+            }
+            Fx::VibratoWave(p) => state.vibrato_wave = p,
+            Fx::TremoloWave(p) => state.tremolo_wave = p,
+            Fx::PanbrelloWave(p) => state.panbrello_wave = p,
+            Fx::PatternLoop(count) => {
+                if count == 0 {
+                    state.loop_row = row;
+                } else if state.loop_count == 0 {
+                    state.loop_count = count as u32;
+                    self.loop_jump = Some(state.loop_row);
+                } else {
+                    state.loop_count -= 1;
+                    if state.loop_count > 0 {
+                        self.loop_jump = Some(state.loop_row);
+                    } else {
+                        // Done: a second loop command starts from here.
+                        state.loop_row = row + 1;
+                    }
+                }
+            }
+            Fx::PatternDelay(p) => {
+                if self.pattern_delay == 0 {
+                    self.pattern_delay = p as u32;
+                }
+            }
+            Fx::FineDelay(p) => self.fine_delay += p as u32,
+            Fx::NoteCut(0) if format != Format::It => state.volume = 0,
+            Fx::Filter(p) => {
+                if p < 0x80 {
+                    state.cutoff = p;
+                } else if p < 0x90 {
+                    state.resonance = (p & 15) * 8;
+                }
+            }
+            _ => {}
+        }
+
+        // Effects that need more than the channel's own state.
+        match fx {
+            Fx::KeyOff(0) => self.key_off(song, channel),
+            Fx::EnvelopePosition(p) => {
+                let voice = &mut self.voices[channel];
+                voice.volume_envelope.tick = p as u16;
+                voice.volume_envelope.ended = false;
+                voice.panning_envelope.tick = p as u16;
+                voice.panning_envelope.ended = false;
+            }
+            Fx::PastNotes(action) => {
+                let first = self.channels.len();
+                for voice in self.voices.iter_mut().skip(first).filter(|voice| voice.active && voice.channel == channel) {
+                    match action {
+                        0 => voice.dying = true,
+                        1 => voice.release(song, module),
+                        _ => voice.fading = true,
+                    }
+                }
+            }
+            Fx::SetNewNoteAction(action) => {
+                self.voices[channel].new_note_action = match action {
+                    0 => NewNoteAction::Cut,
+                    1 => NewNoteAction::Continue,
+                    2 => NewNoteAction::Off,
+                    _ => NewNoteAction::Fade,
+                };
+            }
+            Fx::EnvelopeSwitch(which) => {
+                let voice = &mut self.voices[channel];
+                match which {
+                    7 => voice.volume_envelope_on = false,
+                    8 => voice.volume_envelope_on = true,
+                    9 => voice.panning_envelope_on = false,
+                    10 => voice.panning_envelope_on = true,
+                    11 => voice.pitch_envelope_on = false,
+                    _ => voice.pitch_envelope_on = true,
+                }
+            }
+            // Impulse Tracker's oscillators and counters run on every tick.
+            Fx::Vibrato(_) | Fx::VibratoVol(_) if every_tick => self.vibrato(song, channel, false),
+            Fx::FineVibrato(_) if every_tick => self.vibrato(song, channel, true),
+            Fx::Tremolo(_) if every_tick => self.tremolo(song, channel),
+            Fx::Panbrello(_) if every_tick => self.panbrello(channel),
+            Fx::MultiRetrigger(p) if scream => self.multi_retrigger(song, channel, p, 0),
+            Fx::Tremor(p) if scream => self.tremor(song, channel, p),
+            _ => {}
+        }
+        if self.channels[channel].cell.vol_cmd == VolCmd::VibratoDepth {
+            let depth = self.channels[channel].cell.vol;
+            if depth != 0 {
+                self.channels[channel].vibrato_depth = depth;
+            }
+            if every_tick {
+                self.vibrato(song, channel, false);
+            }
+        }
+
+        let period = self.clamp_period(module, self.channels[channel].period);
+        self.channels[channel].period = period;
+    }
+
+    /// What a channel's cell does on every tick after the first.
+    pub(super) fn channel_tick(&mut self, song: &Song, channel: usize) {
+        let module = &song.module;
+        let format = module.format;
+        let scream = matches!(format, Format::S3m | Format::It);
+        let fast = self.quirks && module.fast_volume_slides && format == Format::S3m;
+        let tick = self.tick;
+
+        let delay = self.channels[channel].delay;
+        if delay != 0 {
+            if tick == delay {
+                self.trigger(song, channel);
+            }
+            return;
+        }
+
+        let state = &mut self.channels[channel];
+        state.vibrato_delta = 0;
+        state.tremolo_delta = 0;
+        state.panbrello_delta = 0;
+        let cell = state.cell;
+        let fx = state.fx;
+
+        // The volume column's running effects.
+        match cell.vol_cmd {
+            VolCmd::SlideUp | VolCmd::SlideDown => {
+                let amount = if format == Format::Xm {
+                    cell.vol as i32
+                } else {
+                    recall(&mut state.mem_volcol_slide, cell.vol) as i32
+                };
+                let delta = if cell.vol_cmd == VolCmd::SlideUp { amount } else { -amount };
+                state.volume = (state.volume + delta).clamp(0, 64);
+            }
+            VolCmd::PanSlideLeft => state.pan = (state.pan - cell.vol as i32).max(0),
+            VolCmd::PanSlideRight => state.pan = (state.pan + cell.vol as i32).min(255),
+            VolCmd::PortaUp | VolCmd::PortaDown => {
+                let amount = recall(&mut state.mem_porta_up, cell.vol.saturating_mul(4)) as i32 * 4;
+                state.period += if cell.vol_cmd == VolCmd::PortaUp { -amount } else { amount };
+            }
+            VolCmd::TonePorta => {
+                let amount = if format == Format::Xm {
+                    cell.vol.saturating_mul(16)
+                } else {
+                    IT_VOLUME_PORTA[(cell.vol as usize).min(9)]
+                };
+                let shared = format == Format::It && !module.compatible_gxx;
+                let memory = if shared { &mut state.mem_porta_up } else { &mut state.mem_tone_porta };
+                let amount = recall(memory, amount);
+                tone_porta(state, amount);
+            }
+            _ => {}
+        }
+        if cell.vol_cmd == VolCmd::VibratoDepth {
+            self.vibrato(song, channel, false);
+        }
+
+        let state = &mut self.channels[channel];
+        match fx {
+            Fx::PortaUp(p) => {
+                if !scream || p < 0xE0 {
+                    state.period -= p as i32 * 4;
+                }
+            }
+            Fx::PortaDown(p) => {
+                if !scream || p < 0xE0 {
+                    state.period += p as i32 * 4;
+                }
+            }
+            Fx::TonePorta(p) => tone_porta(state, p),
+            Fx::TonePortaVol(p) => {
+                let amount = if format == Format::It && !module.compatible_gxx {
+                    state.mem_porta_up
+                } else {
+                    state.mem_tone_porta
+                };
+                tone_porta(state, amount);
+                state.volume = (state.volume + slide(p, false, scream, fast)).clamp(0, 64);
+            }
+            Fx::VolSlide(p) | Fx::VibratoVol(p) => {
+                state.volume = (state.volume + slide(p, false, scream, fast)).clamp(0, 64);
+            }
+            Fx::GlobalVolSlide(p) => {
+                // FastTracker's global volume runs 0..=64.
+                let step = slide(p, false, scream, false) * if scream { 1 } else { 2 };
+                self.global_volume = (self.global_volume + step).clamp(0, 128);
+            }
+            Fx::ChannelVolSlide(p) => {
+                state.channel_volume = (state.channel_volume + slide(p, false, true, false)).clamp(0, 64);
+            }
+            Fx::PanSlide(p) => {
+                let step = if scream { -slide(p, false, true, false) * 4 } else { slide(p, false, false, false) };
+                state.pan = (state.pan + step).clamp(0, 255);
+            }
+            Fx::Arpeggio(p) => {
+                state.arpeggio_semitones = match tick % 3 {
+                    1 => (p >> 4) as i32,
+                    2 => (p & 15) as i32,
+                    _ => 0,
+                };
+            }
+            Fx::NoteCut(at) => {
+                if tick == at as u32 {
+                    state.volume = 0;
+                }
+            }
+            Fx::Tempo(p) if p < 0x20 => {
+                // Impulse Tracker: T0x slides the tempo down, T1x up.
+                let step = (p & 15) as i32;
+                let tempo = self.tempo as i32 + if p & 0x10 != 0 { step } else { -step };
+                self.tempo = tempo.clamp(32, 255) as u32;
+            }
+            _ => {}
+        }
+
+        match fx {
+            Fx::Vibrato(_) | Fx::VibratoVol(_) => self.vibrato(song, channel, false),
+            Fx::FineVibrato(_) => self.vibrato(song, channel, true),
+            Fx::Tremolo(_) => self.tremolo(song, channel),
+            Fx::Panbrello(_) => self.panbrello(channel),
+            Fx::Retrigger(every) => {
+                if every != 0 && tick % every as u32 == 0 {
+                    self.retrigger(song, channel);
+                }
+            }
+            Fx::MultiRetrigger(p) => self.multi_retrigger(song, channel, p, tick),
+            Fx::Tremor(p) => self.tremor(song, channel, p),
+            Fx::KeyOff(at) => {
+                if tick == at as u32 {
+                    self.key_off(song, channel);
+                }
+            }
+            _ => {}
+        }
+
+        let period = self.clamp_period(module, self.channels[channel].period);
+        self.channels[channel].period = period;
+    }
+
+    fn vibrato(&mut self, song: &Song, channel: usize, fine: bool) {
+        let module = &song.module;
+        let state = &mut self.channels[channel];
+        let wave = waveform(state.vibrato_wave, state.vibrato_position, &mut self.random);
+        let depth = state.vibrato_depth as i32;
+        state.vibrato_delta = if module.format == Format::It {
+            // Half as deep unless the song asks for "old effects".
+            let shift = if module.old_effects { 7 } else { 8 };
+            -((wave * depth * if fine { 1 } else { 4 }) >> shift)
+        } else {
+            wave * depth / if fine { 64 } else { 16 }
+        };
+        state.vibrato_position = state.vibrato_position.wrapping_add(state.vibrato_speed.wrapping_mul(4));
+    }
+
+    fn tremolo(&mut self, song: &Song, channel: usize) {
+        let module = &song.module;
+        let state = &mut self.channels[channel];
+        let wave = waveform(state.tremolo_wave, state.tremolo_position, &mut self.random);
+        let divisor = if module.format == Format::It && !module.old_effects { 64 } else { 32 };
+        state.tremolo_delta = wave * state.tremolo_depth as i32 / divisor;
+        state.tremolo_position = state.tremolo_position.wrapping_add(state.tremolo_speed.wrapping_mul(4));
+    }
+
+    fn panbrello(&mut self, channel: usize) {
+        let state = &mut self.channels[channel];
+        let wave = waveform(state.panbrello_wave, state.panbrello_position, &mut self.random);
+        state.panbrello_delta = wave * state.panbrello_depth as i32 / 16;
+        state.panbrello_position = state.panbrello_position.wrapping_add(state.panbrello_speed.wrapping_mul(4));
+    }
+
+    /// Starts the channel's sample again from the top.
+    fn retrigger(&mut self, song: &Song, channel: usize) {
+        let voice = &mut self.voices[channel];
+        if !voice.active {
+            return;
+        }
+        voice.cursor.position = 0;
+        voice.in_sustain = !voice.key_off && song.waves.get(voice.sample).is_some_and(|wave| wave.sustain.is_some());
+        voice.fresh = true;
+    }
+
+    fn multi_retrigger(&mut self, song: &Song, channel: usize, parameter: u8, tick: u32) {
+        let interval = (parameter & 15) as u32;
+        let scream = matches!(song.module.format, Format::S3m | Format::It);
+        let state = &mut self.channels[channel];
+        // Scream Tracker counts ticks since the note; FastTracker counts
+        // within the row.
+        let due = if scream {
+            let due = interval != 0 && state.retrigger_count >= interval;
+            state.retrigger_count = if due { 1 } else { state.retrigger_count + 1 };
+            due
+        } else {
+            interval != 0 && tick % interval == 0
+        };
+        if due {
+            state.volume = retrigger_volume(parameter >> 4, state.volume);
+            self.retrigger(song, channel);
+        }
+    }
+
+    fn tremor(&mut self, song: &Song, channel: usize, parameter: u8) {
+        let module = &song.module;
+        let extra = if module.format == Format::It && !module.old_effects { 0 } else { 1 };
+        let on = ((parameter >> 4) as u32 + extra).max(1);
+        let off = ((parameter & 15) as u32 + extra).max(1);
+        let state = &mut self.channels[channel];
+        state.tremor_muted = state.tremor_count >= on;
+        state.tremor_count = (state.tremor_count + 1) % (on + off);
+    }
+}
+
+/// Moves a channel's pitch towards the note it is gliding to.
+fn tone_porta(state: &mut super::Channel, amount: u8) {
+    let step = amount as i32 * 4;
+    if state.period < state.target_period {
+        state.period = (state.period + step).min(state.target_period);
+    } else if state.period > state.target_period {
+        state.period = (state.period - step).max(state.target_period);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classic_slides() {
+        assert_eq!(slide(0x30, false, false, false), 3);
+        assert_eq!(slide(0x05, false, false, false), -5);
+        assert_eq!(slide(0x35, false, false, false), 3);
+        assert_eq!(slide(0x30, true, false, false), 0);
+    }
+
+    #[test]
+    fn scream_tracker_slides() {
+        assert_eq!(slide(0x3F, true, true, false), 3);
+        assert_eq!(slide(0x3F, false, true, false), 0);
+        assert_eq!(slide(0xF4, true, true, false), -4);
+        assert_eq!(slide(0x04, true, true, false), 0);
+        assert_eq!(slide(0x04, true, true, true), -4);
+        assert_eq!(slide(0x04, false, true, false), -4);
+        assert_eq!(slide(0x0F, false, true, false), -15);
+        assert_eq!(slide(0xFF, true, true, false), 15);
+    }
+
+    #[test]
+    fn effects_decode_per_format() {
+        assert_eq!(decode(Format::Mod, 13, 0x32), Fx::Break(32));
+        assert_eq!(decode(Format::It, 3, 0x20), Fx::Break(0x20));
+        assert_eq!(decode(Format::Mod, 15, 0x06), Fx::Speed(6));
+        assert_eq!(decode(Format::Mod, 15, 0x7D), Fx::Tempo(125));
+        assert_eq!(decode(Format::Mod, 16, 0x40), Fx::None);
+        assert_eq!(decode(Format::Xm, 16, 0x40), Fx::GlobalVolume(128));
+        assert_eq!(decode(Format::S3m, 19, 0xB3), Fx::PatternLoop(3));
+        assert_eq!(decode(Format::It, 19, 0x91), Fx::Surround(true));
+        assert_eq!(decode(Format::Xm, 14, 0xC2), Fx::NoteCut(2));
+        assert_eq!(decode(Format::Mod, 0, 0), Fx::None);
+        assert_eq!(decode(Format::Mod, 0, 0x37), Fx::Arpeggio(0x37));
+    }
+}

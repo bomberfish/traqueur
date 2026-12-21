@@ -1,55 +1,35 @@
-//! Development probe: checks that libopenmpt's per-channel taps add up to
-//! the mix, and what they cost.
-use std::time::{Duration, Instant};
-use traqueur::mpt::Module;
+//! Development probe: how fast piste renders a module, with and without
+//! the per-channel taps.
+use std::time::Instant;
+
+use piste::{Player, Song};
 
 fn main() {
     let path = std::env::args().nth(1).expect("path");
     let data = std::fs::read(&path).unwrap();
+    let song = Song::load(&data).expect("load");
+    let channels = song.module.channels;
     let rate = 48_000;
     let block = 256;
-    let seconds = 40;
+    let seconds = song.duration().min(120.0);
 
-    let render = |tapped: bool| {
-        let mut module = Module::load(&data, &[]).unwrap();
-        // Compare against the centre of the stereo field.
-        module.set_stereo_separation(0);
-        let channels = module.num_channels() as usize;
-        let taps = if tapped { module.tap_enable(block) } else { 0 };
+    let run = |tapped: bool| {
+        let mut player = Player::new(song.clone(), rate);
+        player.set_repeat(true);
         let (mut left, mut right) = (vec![0f32; block], vec![0f32; block]);
-        let mut tap = vec![0f32; block];
-        let mut sum = vec![0f32; block];
-        let (mut elapsed, mut worst, mut peak) = (Duration::ZERO, 0f32, 0f32);
-        for index in 0..(rate as usize * seconds / block) {
-            if index == 2000 {
-                module.set_position_seconds(70.0);
-            }
-            let started = Instant::now();
-            module.tap_clear();
-            let frames = module.read_stereo(rate, &mut left, &mut right);
-            sum.fill(0.0);
-            for channel in 0..taps {
-                let got = module.tap_read(channel, &mut tap);
-                for (total, sample) in sum.iter_mut().zip(&tap[..got]) {
-                    *total += sample;
-                }
-            }
-            elapsed += started.elapsed();
-            if frames == 0 {
-                break;
-            }
-            for frame in 0..frames {
-                let mono = (left[frame] + right[frame]) * 0.5;
-                peak = peak.max(mono.abs());
-                worst = worst.max((mono - sum[frame]).abs());
-            }
+        let mut taps = vec![0f32; channels * block];
+        let started = Instant::now();
+        let mut peak = 0f32;
+        for _ in 0..(rate as f64 * seconds / block as f64) as usize {
+            player.render(&mut left, &mut right, tapped.then_some(&mut taps[..]));
+            peak = left.iter().fold(peak, |peak, sample| peak.max(sample.abs()));
         }
-        (channels, taps, elapsed, worst, peak)
+        (started.elapsed(), peak)
     };
-
-    let (channels, _, plain, _, peak) = render(false);
-    let (_, taps, tapped, worst, _) = render(true);
+    let (plain, peak) = run(false);
+    let (tapped, _) = run(true);
     println!(
-        "{channels} ch, {taps} tapped: render {plain:?} plain, {tapped:?} tapped for {seconds}s; peak {peak:.3}, taps vs mix differ by at most {worst:.4}"
+        "{channels} ch, {seconds:.0}s of audio: {plain:?} plain ({:.0}x real time), {tapped:?} with taps; peak {peak:.3}",
+        seconds / plain.as_secs_f64()
     );
 }

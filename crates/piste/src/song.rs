@@ -1,0 +1,136 @@
+//! A loaded song, ready to play.
+
+use std::sync::{Arc, OnceLock};
+
+use crate::load::LoadError;
+use crate::module::{Envelope, Instrument, Module};
+use crate::player::Player;
+use crate::wave::Prepared;
+
+/// A module together with its samples laid out for playback. Immutable and
+/// cheap to share: players and the interface hold it by [`Arc`].
+pub struct Song {
+    pub module: Module,
+    pub(crate) waves: Vec<Prepared>,
+    duration: OnceLock<f64>,
+}
+
+/// Songs that have not ended by this many seconds are taken to loop forever.
+const LONGEST_SONG: f64 = 3.0 * 3600.0;
+
+impl Song {
+    /// Parses a module file.
+    pub fn load(data: &[u8]) -> Result<Arc<Song>, LoadError> {
+        Ok(Song::new(crate::load::load(data)?))
+    }
+
+    /// Takes a parsed module, checks it over and prepares its samples.
+    pub fn new(mut module: Module) -> Arc<Song> {
+        sanitise(&mut module);
+        let waves = module.samples.iter_mut().map(Prepared::take).collect();
+        Arc::new(Song { module, waves, duration: OnceLock::new() })
+    }
+
+    /// Frames in a sample as it was loaded.
+    pub fn sample_frames(&self, sample: usize) -> u32 {
+        self.waves.get(sample).map_or(0, |wave| wave.frames)
+    }
+
+    /// How long the song plays before it ends or returns to a row it has
+    /// already played, in seconds. Found by running the sequencer with the
+    /// mixer switched off, so it costs a few milliseconds the first time.
+    pub fn duration(self: &Arc<Self>) -> f64 {
+        *self.duration.get_or_init(|| {
+            let mut player = Player::new(self.clone(), 48_000);
+            player.set_repeat(false);
+            player.skip_to_end(LONGEST_SONG)
+        })
+    }
+}
+
+/// Makes the invariants the player relies on true of any module, however
+/// odd the file it came from: every index it follows is in range.
+fn sanitise(module: &mut Module) {
+    module.channels = module.channels.clamp(1, 256);
+    module.channel_settings.resize(module.channels, Default::default());
+    for pattern in &mut module.patterns {
+        pattern.rows = pattern.rows.clamp(1, 1024);
+        pattern.cells.resize(pattern.rows * module.channels, Default::default());
+    }
+    if module.orders.is_empty() {
+        module.orders.push(0);
+    }
+    if module.restart >= module.orders.len() {
+        module.restart = 0;
+    }
+    module.initial_speed = module.initial_speed.clamp(1, 255);
+    module.initial_tempo = module.initial_tempo.clamp(32, 255);
+    module.global_volume = module.global_volume.min(128);
+    module.mix_volume = module.mix_volume.min(128);
+    module.pan_separation = module.pan_separation.min(128);
+    if module.rows_per_beat == 0 {
+        module.rows_per_beat = 4;
+    }
+    if module.rows_per_measure == 0 {
+        module.rows_per_measure = 16;
+    }
+
+    for sample in &mut module.samples {
+        let length = sample.data.len() as u32;
+        for loop_ in [&mut sample.loop_, &mut sample.sustain] {
+            loop_.end = loop_.end.min(length);
+            if loop_.start >= loop_.end {
+                *loop_ = Default::default();
+            }
+        }
+        sample.volume = sample.volume.min(64);
+        sample.global_volume = sample.global_volume.min(64);
+        if sample.c5_speed == 0 {
+            sample.c5_speed = 8363;
+        }
+    }
+
+    let samples = module.samples.len();
+    for instrument in &mut module.instruments {
+        sanitise_instrument(instrument, samples);
+    }
+    if module.instruments.is_empty() {
+        module.use_instruments = false;
+    }
+}
+
+fn sanitise_instrument(instrument: &mut Instrument, samples: usize) {
+    instrument.keymap.resize(120, (0, 0));
+    for (index, (note, sample)) in instrument.keymap.iter_mut().enumerate() {
+        if !(1..=120).contains(note) {
+            *note = index as u8 + 1;
+        }
+        if *sample as usize > samples {
+            *sample = 0;
+        }
+    }
+    instrument.global_volume = instrument.global_volume.min(128);
+    for envelope in
+        [&mut instrument.volume_envelope, &mut instrument.panning_envelope, &mut instrument.pitch_envelope]
+    {
+        sanitise_envelope(envelope);
+    }
+}
+
+fn sanitise_envelope(envelope: &mut Envelope) {
+    envelope.points.truncate(32);
+    // Ticks must not run backwards.
+    let mut last = 0;
+    for point in &mut envelope.points {
+        point.tick = point.tick.max(last);
+        last = point.tick;
+        point.value = point.value.min(64);
+    }
+    if envelope.points.is_empty() {
+        envelope.enabled = false;
+    }
+    let count = envelope.points.len() as u8;
+    let valid = |range: Option<(u8, u8)>| range.filter(|(start, end)| start <= end && *end < count);
+    envelope.loop_ = valid(envelope.loop_);
+    envelope.sustain = valid(envelope.sustain);
+}

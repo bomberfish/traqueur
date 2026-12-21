@@ -11,7 +11,7 @@ use gpui::{
 
 use super::chrome::snap;
 use super::*;
-use crate::mpt::CELL_WIDTH;
+use piste::text::CELL_WIDTH;
 use crate::track::PatternData;
 
 impl Columns {
@@ -304,11 +304,7 @@ impl Traqueur {
                         );
                         // As much of the name (or the mute mark) as fits.
                         let room = (((left + cell_width - x) / ch).floor() as usize).saturating_sub(2);
-                        let name = if muted {
-                            "mute"
-                        } else {
-                            track.channel_names.get(channel).map_or("", |name| name.as_str())
-                        };
+                        let name = if muted { "mute" } else { "" };
                         if room >= 2 && !name.is_empty() {
                             let shown: String = name.chars().take(room).collect();
                             mono.paint(

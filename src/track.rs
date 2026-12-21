@@ -1,21 +1,23 @@
-//! Loading modules: builds the engine's [`LoadedTrack`] and the UI-facing
-//! [`TrackInfo`] (metadata plus lazily formatted pattern data).
+//! Loading modules: the engine's [`LoadedTrack`] and the interface's
+//! [`TrackInfo`].
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
+use piste::module::Module;
+use piste::text::{CELL_WIDTH, format_cell};
+use piste::{Interpolation, Player, Song};
 
 use crate::audio::LoadedTrack;
-use crate::mpt::{CELL_WIDTH, CHANNEL_TAPS, Interpolation, Module};
 
 /// One formatted pattern cell.
 #[derive(Clone, Copy)]
 pub struct Cell {
     /// `"C-5 01v64 A0F"`
     pub text: [u8; CELL_WIDTH],
-    /// libopenmpt highlight class per character (`n`, `i`, `u`, `v`, `e`, `f`, `m`, `.`, ` `).
+    /// What each character is (see [`piste::text::Class`]), as its byte.
     pub class: [u8; CELL_WIDTH],
     /// One-based instrument number, 0 if the cell has none.
     pub instrument: u8,
@@ -38,44 +40,31 @@ impl PatternData {
     }
 }
 
-struct PatternSource {
-    module: Module,
-    cache: HashMap<i32, Arc<PatternData>>,
-}
-
 pub struct TrackInfo {
     pub generation: u64,
     pub path: PathBuf,
     pub file_name: String,
     pub file_size: u64,
     pub title: String,
-    pub artist: String,
+    /// Short format name: `IT`, `XM`.
     pub format: String,
     pub format_long: String,
     pub tracker: String,
-    pub container: String,
-    pub date: String,
     pub message: String,
     pub warnings: String,
     pub duration: f64,
     pub channels: usize,
-    /// Pattern index for each order.
+    /// Pattern index for each order; -1 for markers.
     pub orders: Vec<i32>,
     /// Row count of each pattern.
     pub pattern_rows: Vec<i32>,
     pub instruments: Vec<String>,
     pub samples: Vec<String>,
-    pub channel_names: Vec<String>,
-    pub subsongs: Vec<String>,
-    /// Length of each subsong in seconds.
-    pub subsong_durations: Vec<f64>,
     /// Which channels play any notes; the rest get no oscilloscope.
     pub used: Vec<bool>,
-    /// Whether each channel's own signal is available to draw.
-    pub channel_scopes: bool,
-    /// The raw file, kept for exporting and the waveform overview.
-    pub data: Arc<Vec<u8>>,
-    patterns: Mutex<PatternSource>,
+    pub song: Arc<Song>,
+    /// Patterns formatted for display, filled in as they are first shown.
+    patterns: Mutex<HashMap<i32, Arc<PatternData>>>,
 }
 
 impl TrackInfo {
@@ -98,97 +87,48 @@ impl TrackInfo {
 
     /// Returns formatted pattern data, formatting it on first use.
     pub fn pattern(&self, pattern: i32) -> Option<Arc<PatternData>> {
-        if pattern < 0 || pattern as usize >= self.pattern_rows.len() {
-            return None;
-        }
-        let mut source = self.patterns.lock();
-        if let Some(data) = source.cache.get(&pattern) {
+        let module = &self.song.module;
+        let source = module.patterns.get(usize::try_from(pattern).ok()?)?;
+        let mut cache = self.patterns.lock();
+        if let Some(data) = cache.get(&pattern) {
             return Some(data.clone());
         }
-        let data = Arc::new(format_pattern(&source.module, pattern, self.channels));
-        source.cache.insert(pattern, data.clone());
-        Some(data)
-    }
-
-    /// Formats every pattern in play order so that the UI never has to wait.
-    pub fn prewarm(self: &Arc<Self>) {
-        let info = self.clone();
-        std::thread::Builder::new()
-            .name("traqueur-patterns".into())
-            .spawn(move || {
-                let mut seen = Vec::new();
-                for pattern in info.orders.iter().copied() {
-                    if !seen.contains(&pattern) {
-                        seen.push(pattern);
-                        info.pattern(pattern);
-                    }
-                    // Stop early if the UI has moved on to another track.
-                    if Arc::strong_count(&info) == 1 {
-                        break;
-                    }
+        let cells = source
+            .cells
+            .iter()
+            .map(|cell| {
+                let (text, class) = format_cell(module.format, cell);
+                Cell {
+                    text,
+                    class: class.map(|class| class as u8),
+                    instrument: cell.instrument,
+                    note: (1..=120).contains(&cell.note),
                 }
             })
-            .ok();
+            .collect();
+        let data = Arc::new(PatternData {
+            rows: source.rows,
+            channels: module.channels,
+            rows_per_beat: module.rows_per_beat as usize,
+            rows_per_measure: module.rows_per_measure as usize,
+            cells,
+        });
+        cache.insert(pattern, data.clone());
+        Some(data)
     }
 }
 
-fn format_pattern(module: &Module, pattern: i32, channels: usize) -> PatternData {
-    let rows = module.pattern_num_rows(pattern).max(0) as usize;
-    let mut cells = Vec::with_capacity(rows * channels);
-    for row in 0..rows {
-        for channel in 0..channels {
-            let (text, class) = module.format_cell(pattern, row as i32, channel as i32);
-            let mut cell = Cell {
-                text: [b' '; CELL_WIDTH],
-                class: [b' '; CELL_WIDTH],
-                instrument: module.pattern_command(pattern, row as i32, channel as i32, 1),
-                note: false,
-            };
-            for (slot, byte) in cell.text.iter_mut().zip(text.bytes()) {
-                *slot = if byte.is_ascii_graphic() { byte } else { b' ' };
+/// Channels that trigger at least one note anywhere in the song.
+fn used_channels(module: &Module) -> Vec<bool> {
+    let mut used = vec![false; module.channels];
+    for pattern in &module.patterns {
+        for (index, cell) in pattern.cells.iter().enumerate() {
+            if (1..=120).contains(&cell.note) {
+                used[index % module.channels] = true;
             }
-            for (slot, byte) in cell.class.iter_mut().zip(class.bytes()) {
-                *slot = byte;
-            }
-            cell.note = cell.class[0] == b'n';
-            cells.push(cell);
-        }
-    }
-    PatternData {
-        rows,
-        channels,
-        rows_per_beat: module.pattern_rows_per_beat(pattern).max(0) as usize,
-        rows_per_measure: module.pattern_rows_per_measure(pattern).max(0) as usize,
-        cells,
-    }
-}
-
-/// Channels that trigger at least one note anywhere in the order list.
-fn used_channels(module: &Module, orders: &[i32], channels: usize) -> Vec<bool> {
-    let mut used = vec![false; channels];
-    let mut seen = Vec::new();
-    for pattern in orders.iter().copied() {
-        if seen.contains(&pattern) {
-            continue;
-        }
-        seen.push(pattern);
-        let rows = module.pattern_num_rows(pattern);
-        for channel in 0..channels {
-            if used[channel] {
-                continue;
-            }
-            used[channel] =
-                (0..rows).any(|row| module.pattern_command(pattern, row, channel as i32, 0) != 0);
-        }
-        if used.iter().all(|used| *used) {
-            break;
         }
     }
     used
-}
-
-fn names(count: i32, name: impl Fn(i32) -> String) -> Vec<String> {
-    (0..count.max(0)).map(|index| sanitize(&name(index))).collect()
 }
 
 /// Drops control characters and trailing padding from module text.
@@ -211,6 +151,15 @@ fn sanitize_multiline(text: &str) -> String {
         .to_string()
 }
 
+fn short_format(module: &Module) -> &'static str {
+    match module.format {
+        piste::Format::Mod => "MOD",
+        piste::Format::S3m => "S3M",
+        piste::Format::Xm => "XM",
+        piste::Format::It => "IT",
+    }
+}
+
 pub struct Loaded {
     pub track: Box<LoadedTrack>,
     pub info: Arc<TrackInfo>,
@@ -219,69 +168,42 @@ pub struct Loaded {
 /// Loads a module from disk.
 pub fn load(path: &Path, generation: u64) -> Result<Loaded, String> {
     let data = std::fs::read(path).map_err(|error| format!("could not read file: {error}"))?;
-    let data = Arc::new(data);
+    let song = Song::load(&data).map_err(|error| error.to_string())?;
+    let module = &song.module;
     let file_name = path
         .file_name()
         .map(|name| sanitize(&name.to_string_lossy()))
         .unwrap_or_default();
 
-    let main = Module::load(&data, &[])?;
-    // A second, sample-less instance answers pattern queries from the UI
-    // thread without contending with the render thread.
-    let info_module = Module::load(&data, &[("load.skip_samples", "1"), ("load.skip_plugins", "1")])?;
-
-    let channels = main.num_channels().max(0) as usize;
-    let orders: Vec<i32> = (0..main.num_orders()).map(|order| main.order_pattern(order)).collect();
-    let pattern_rows: Vec<i32> =
-        (0..main.num_patterns()).map(|pattern| main.pattern_num_rows(pattern)).collect();
-    let format = main.metadata("type").to_ascii_uppercase();
-    let used = used_channels(&info_module, &orders, channels);
-
-    // Measure each subsong on a throwaway instance so the selection of the
-    // modules that play and answer queries is left alone.
-    let mut subsong_durations = Vec::new();
-    if main.num_subsongs() > 1 {
-        if let Ok(mut scratch) =
-            Module::load(&data, &[("load.skip_samples", "1"), ("load.skip_plugins", "1")])
-        {
-            for subsong in 0..main.num_subsongs() {
-                scratch.select_subsong(subsong);
-                subsong_durations.push(scratch.duration());
-            }
-        }
-    }
-
+    let orders = module
+        .orders
+        .iter()
+        .map(|pattern| if (*pattern as usize) < module.patterns.len() { *pattern as i32 } else { -1 })
+        .collect();
     let info = TrackInfo {
         generation,
         path: path.to_path_buf(),
         file_name,
         file_size: data.len() as u64,
-        title: sanitize(&main.metadata("title")),
-        artist: sanitize(&main.metadata("artist")),
-        format,
-        format_long: sanitize(&main.metadata("type_long")),
-        tracker: sanitize(&main.metadata("tracker")),
-        container: sanitize(&main.metadata("container_long")),
-        date: sanitize(&main.metadata("date")),
-        message: sanitize_multiline(&main.metadata("message_raw")),
-        warnings: sanitize_multiline(&main.metadata("warnings")),
-        duration: main.duration(),
-        channels,
+        title: sanitize(&module.title),
+        format: short_format(module).to_string(),
+        format_long: sanitize(&module.format_name),
+        tracker: sanitize(&module.tracker),
+        message: sanitize_multiline(&module.message),
+        warnings: module.warnings.join("\n"),
+        duration: song.duration(),
+        channels: module.channels,
         orders,
-        pattern_rows,
-        instruments: names(main.num_instruments(), |index| main.instrument_name(index)),
-        samples: names(main.num_samples(), |index| main.sample_name(index)),
-        channel_names: names(channels as i32, |index| main.channel_name(index)),
-        subsongs: names(main.num_subsongs(), |index| main.subsong_name(index)),
-        subsong_durations,
-        channel_scopes: CHANNEL_TAPS && used.iter().any(|used| *used),
-        used,
-        data,
-        patterns: Mutex::new(PatternSource { module: info_module, cache: HashMap::new() }),
+        pattern_rows: module.patterns.iter().map(|pattern| pattern.rows as i32).collect(),
+        instruments: module.instruments.iter().map(|instrument| sanitize(&instrument.name)).collect(),
+        samples: module.samples.iter().map(|sample| sanitize(&sample.name)).collect(),
+        used: used_channels(module),
+        song: song.clone(),
+        patterns: Mutex::new(HashMap::new()),
     };
 
     Ok(Loaded {
-        track: Box::new(LoadedTrack { generation, main, channels }),
+        track: Box::new(LoadedTrack { generation, player: Player::new(song, 48_000), channels: info.channels }),
         info: Arc::new(info),
     })
 }
@@ -295,42 +217,40 @@ pub struct Probe {
     pub channels: usize,
 }
 
-/// Reads just enough of a module to describe it in the playlist.
+/// Reads a module to describe it in the playlist.
 pub fn probe(path: &Path) -> Option<Probe> {
     let data = std::fs::read(path).ok()?;
-    let module = Module::load(&data, &[("load.skip_samples", "1"), ("load.skip_plugins", "1")]).ok()?;
+    let song = Song::load(&data).ok()?;
     Some(Probe {
-        title: sanitize(&module.metadata("title")),
-        format: module.metadata("type").to_ascii_uppercase(),
-        duration: module.duration(),
-        channels: module.num_channels().max(0) as usize,
+        title: sanitize(&song.module.title),
+        format: short_format(&song.module).to_string(),
+        duration: song.duration(),
+        channels: song.module.channels,
     })
 }
 
 /// A min/max amplitude envelope of the whole song, for the seek bar.
-pub fn overview(data: &[u8], buckets: usize) -> Option<Vec<[f32; 2]>> {
+pub fn overview(song: &Arc<Song>, buckets: usize) -> Option<Vec<[f32; 2]>> {
     const RATE: u32 = 11_025;
-    let mut module = Module::load(data, &[("load.skip_plugins", "1")]).ok()?;
-    module.set_interpolation(Interpolation::Nearest);
-    module.set_repeat_count(0);
-    let duration = module.duration().clamp(0.0, 3600.0);
+    let duration = song.duration().clamp(0.0, 3600.0);
     if duration <= 0.0 || buckets == 0 {
         return None;
     }
+    let mut player = Player::new(song.clone(), RATE);
+    player.set_interpolation(Interpolation::Nearest);
+    player.set_ramping(false);
     let total = (duration * RATE as f64) as usize;
     let per_bucket = (total / buckets).max(1);
     let mut envelope = Vec::with_capacity(buckets);
-    let mut block = vec![0.0f32; per_bucket];
+    let mut left = vec![0.0f32; per_bucket];
+    let mut right = vec![0.0f32; per_bucket];
     for _ in 0..buckets {
-        let frames = module.read_mono(RATE, &mut block);
-        if frames == 0 {
-            envelope.push([0.0, 0.0]);
-            continue;
-        }
+        let frames = player.render(&mut left, &mut right, None);
         let (mut low, mut high) = (0.0f32, 0.0f32);
-        for sample in &block[..frames] {
-            low = low.min(*sample);
-            high = high.max(*sample);
+        for (left, right) in left[..frames].iter().zip(&right[..frames]) {
+            let sample = (left + right) * 0.5;
+            low = low.min(sample);
+            high = high.max(sample);
         }
         envelope.push([low, high]);
     }
@@ -342,17 +262,19 @@ pub fn overview(data: &[u8], buckets: usize) -> Option<Vec<[f32; 2]>> {
     Some(envelope)
 }
 
+/// File extensions of the formats piste plays.
+pub const EXTENSIONS: [&str; 4] = ["mod", "s3m", "xm", "it"];
+
 /// Recursively collects loadable modules from files and folders.
 pub fn collect_modules(paths: &[PathBuf]) -> Vec<PathBuf> {
-    let extensions = crate::mpt::supported_extensions();
     let supported = |path: &Path| {
         let name = path.file_name().map(|name| name.to_string_lossy().to_ascii_lowercase());
         let Some(name) = name else { return false };
         // Amiga-style names put the format first: `mod.spacedebris`.
         let suffix = path.extension().map(|ext| ext.to_string_lossy().to_ascii_lowercase());
         let prefix = name.split('.').next().unwrap_or("").to_string();
-        suffix.is_some_and(|suffix| extensions.contains(&suffix))
-            || (name.contains('.') && extensions.contains(&prefix))
+        suffix.is_some_and(|suffix| EXTENSIONS.contains(&suffix.as_str()))
+            || (name.contains('.') && EXTENSIONS.contains(&prefix.as_str()))
     };
 
     fn walk(path: &Path, depth: usize, supported: &dyn Fn(&Path) -> bool, out: &mut Vec<PathBuf>) {

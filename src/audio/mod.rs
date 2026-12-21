@@ -1,13 +1,13 @@
 //! The playback engine.
 //!
-//! A dedicated render thread owns the libopenmpt modules. It renders small
+//! A dedicated render thread owns the player. It renders small
 //! blocks of audio into a lock-free ring buffer that the cpal output callback
 //! drains, and alongside every block it publishes
 //!
 //!  * a [`Snapshot`] of the song position, stamped with the absolute output
 //!    frame at which that position becomes audible, and
-//!  * the block's samples (the master mix, and each channel's own signal as
-//!    tapped inside libopenmpt's mixer) into the [`ScopeStore`].
+//!  * the block's samples (the master mix and each channel's own signal,
+//!    which the player renders in the same pass) into the [`ScopeStore`].
 //!
 //! The UI asks [`Shared::playhead`] which frame is being heard right now and
 //! uses that to look up the matching snapshot and scope window, so the
@@ -28,30 +28,63 @@ use std::time::{Duration, Instant};
 use futures::channel::mpsc::UnboundedSender;
 use parking_lot::Mutex;
 
-use crate::mpt::{Interpolation, Module};
+use piste::Player;
 
 /// Frames rendered per block. Small enough that row changes are reported
 /// with ~5 ms precision.
 pub const BLOCK: usize = 256;
 
+/// How samples are read between frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Interpolation {
+    Nearest,
+    Linear,
+    Cubic,
+    #[default]
+    Sinc,
+}
+
+impl Interpolation {
+    pub const ALL: [Interpolation; 4] =
+        [Interpolation::Nearest, Interpolation::Linear, Interpolation::Cubic, Interpolation::Sinc];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Interpolation::Nearest => "none",
+            Interpolation::Linear => "linear",
+            Interpolation::Cubic => "cubic",
+            Interpolation::Sinc => "sinc",
+        }
+    }
+
+    fn to_piste(self) -> piste::Interpolation {
+        match self {
+            Interpolation::Nearest => piste::Interpolation::Nearest,
+            Interpolation::Linear => piste::Interpolation::Linear,
+            Interpolation::Cubic => piste::Interpolation::Cubic,
+            Interpolation::Sinc => piste::Interpolation::Sinc,
+        }
+    }
+}
+
 /// Everything the engine needs to play one module.
 pub struct LoadedTrack {
     pub generation: u64,
-    pub main: Module,
+    pub player: Player,
     pub channels: usize,
 }
 
 /// Rendering options that apply to whichever module is loaded.
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RenderSettings {
     pub interpolation: Interpolation,
     /// Stereo separation in percent, 0..=200.
-    pub separation: i32,
-    /// Volume ramping strength, -1 (default) or 0..=10.
-    pub ramping: i32,
-    /// Emulate the Amiga's Paula chip for MOD files.
-    pub amiga: bool,
+    pub separation: u32,
+    /// Smooth volume changes to keep them from clicking.
+    pub ramping: bool,
+    /// Imitate the original trackers' oddities.
+    pub quirks: bool,
     /// Loop the current song forever.
     pub repeat_track: bool,
     pub tempo: f64,
@@ -61,14 +94,26 @@ pub struct RenderSettings {
 impl Default for RenderSettings {
     fn default() -> Self {
         RenderSettings {
-            interpolation: Interpolation::Default,
+            interpolation: Interpolation::default(),
             separation: 100,
-            ramping: -1,
-            amiga: true,
+            ramping: true,
+            quirks: true,
             repeat_track: false,
             tempo: 1.0,
             pitch: 1.0,
         }
+    }
+}
+
+impl RenderSettings {
+    pub fn apply(&self, player: &mut Player) {
+        player.set_interpolation(self.interpolation.to_piste());
+        player.set_stereo_separation(self.separation);
+        player.set_ramping(self.ramping);
+        player.set_quirks(self.quirks);
+        player.set_repeat(self.repeat_track);
+        player.set_tempo_factor(self.tempo);
+        player.set_pitch_factor(self.pitch);
     }
 }
 
@@ -100,9 +145,8 @@ pub enum Command {
     SeekOrderRow(i32, i32),
     SetMutes(Vec<bool>),
     SetSettings(RenderSettings),
-    SelectSubsong(i32),
-    /// Audition an instrument (zero-based) at the given note.
-    PlayNote { instrument: i32, note: i32 },
+    /// Audition an instrument (one-based) at the given note.
+    PlayNote { instrument: usize, note: u8 },
     Quit,
 }
 
@@ -264,7 +308,6 @@ struct Renderer {
     track: Option<Box<LoadedTrack>>,
     settings: RenderSettings,
     mutes: Vec<bool>,
-    audition: Option<i32>,
     /// Absolute frames pushed into the ring so far.
     written: u64,
     left: Vec<f32>,
@@ -272,8 +315,6 @@ struct Renderer {
     /// Channel signals of the block being rendered, `channels` planes of
     /// `BLOCK` frames.
     taps: Vec<f32>,
-    /// Whether the loaded module is recording its channels.
-    tapped: bool,
     load: f32,
 }
 
@@ -289,12 +330,10 @@ impl Renderer {
             track: None,
             settings: RenderSettings::default(),
             mutes: Vec::new(),
-            audition: None,
             written: 0,
             left: vec![0.0; BLOCK],
             right: vec![0.0; BLOCK],
             taps: Vec::new(),
-            tapped: false,
             load: 0.0,
         }
     }
@@ -380,36 +419,26 @@ impl Renderer {
     }
 
     fn apply_settings(&mut self) {
-        let settings = self.settings;
-        let Some(track) = self.track.as_mut() else { return };
-        track.main.set_interpolation(settings.interpolation);
-        track.main.set_stereo_separation(settings.separation);
-        track.main.set_volume_ramping(settings.ramping);
-        track.main.ctl_set_boolean("render.resampler.emulate_amiga", settings.amiga);
-        let repeat = if settings.repeat_track { -1 } else { 0 };
-        track.main.set_repeat_count(repeat);
-        track.main.set_tempo_factor(settings.tempo);
-        track.main.set_pitch_factor(settings.pitch);
+        if let Some(track) = self.track.as_mut() {
+            self.settings.apply(&mut track.player);
+        }
     }
 
     fn apply_mutes(&mut self) {
         let Some(track) = self.track.as_mut() else { return };
-        for (channel, mute) in self.mutes.iter().enumerate() {
-            track.main.set_channel_mute(channel as i32, *mute);
+        for channel in 0..track.channels {
+            track.player.set_muted(channel, self.mutes.get(channel).copied().unwrap_or(false));
         }
     }
 
     fn handle(&mut self, command: Command) {
         match command {
-            Command::Load { mut track, flush, play } => {
-                self.tapped = track.main.tap_enable(BLOCK) > 0;
+            Command::Load { track, flush, play } => {
                 self.taps.clear();
                 self.taps.resize(track.channels * BLOCK, 0.0);
-                let tapped = if self.tapped { track.channels } else { 0 };
-                self.shared.scopes.lock().reset(track.generation, tapped);
+                self.shared.scopes.lock().reset(track.generation, track.channels);
                 self.track = Some(track);
                 self.mutes.clear();
-                self.audition = None;
                 self.apply_settings();
                 self.shared.ended.store(false, Ordering::Release);
                 if flush {
@@ -428,25 +457,19 @@ impl Renderer {
             }
             Command::Play => {
                 if self.shared.ended.load(Ordering::Relaxed) {
-                    self.seek(|module| {
-                        module.set_position_order_row(0, 0);
-                    });
+                    self.seek(|player| player.seek(0, 0));
                 }
                 self.shared.playing.store(true, Ordering::Release);
             }
             Command::Pause => self.shared.playing.store(false, Ordering::Release),
             Command::Stop => {
                 self.shared.playing.store(false, Ordering::Release);
-                self.seek(|module| {
-                    module.set_position_order_row(0, 0);
-                });
+                self.seek(|player| player.seek(0, 0));
             }
-            Command::SeekSeconds(seconds) => self.seek(|module| {
-                module.set_position_seconds(seconds);
-            }),
-            Command::SeekOrderRow(order, row) => self.seek(|module| {
-                module.set_position_order_row(order, row);
-            }),
+            Command::SeekSeconds(seconds) => self.seek(|player| player.seek_seconds(seconds)),
+            Command::SeekOrderRow(order, row) => {
+                self.seek(|player| player.seek(order.max(0) as usize, row.max(0) as usize))
+            }
             Command::SetMutes(mutes) => {
                 self.mutes = mutes;
                 self.apply_mutes();
@@ -455,31 +478,21 @@ impl Renderer {
                 self.settings = settings;
                 self.apply_settings();
             }
-            Command::SelectSubsong(subsong) => {
-                self.seek(|module| {
-                    module.select_subsong(subsong);
-                    module.set_position_order_row(0, 0);
-                });
-                // Selecting a subsong resets the repeat count.
-                self.apply_settings();
-            }
             Command::PlayNote { instrument, note } => {
                 if let Some(track) = self.track.as_mut() {
-                    if let Some(channel) = self.audition.take() {
-                        track.main.stop_note(channel);
-                    }
-                    self.audition = track.main.play_note(instrument, note, 1.0, 0.5);
+                    track.player.play_note(instrument, note);
                 }
             }
             Command::Quit => {}
         }
     }
 
-    /// Repositions the module and drops what was buffered from before.
-    fn seek(&mut self, reposition: impl Fn(&mut Module)) {
+    /// Repositions the player and drops what was buffered from before.
+    fn seek(&mut self, reposition: impl Fn(&mut Player)) {
         let Some(track) = self.track.as_mut() else { return };
-        reposition(&mut track.main);
-        self.audition = None;
+        reposition(&mut track.player);
+        // Seeking starts the player afresh; put the mutes back.
+        self.apply_mutes();
         self.shared.ended.store(false, Ordering::Release);
         self.flush();
     }
@@ -490,38 +503,31 @@ impl Renderer {
         };
         let rate = output.rate;
         let started = Instant::now();
+        let player = &mut track.player;
+        player.set_rate(rate);
 
         let mut snapshot = Snapshot {
             generation: track.generation,
             frame: self.written,
-            order: track.main.current_order(),
-            pattern: track.main.current_pattern(),
-            row: track.main.current_row(),
-            speed: track.main.current_speed(),
-            tempo: track.main.current_tempo(),
-            bpm: track.main.current_bpm(),
-            seconds: track.main.position_seconds(),
+            order: player.order() as i32,
+            pattern: player.pattern() as i32,
+            row: player.row() as i32,
+            speed: player.speed() as i32,
+            tempo: player.tempo() as f64,
+            bpm: player.tempo() as f64 * self.settings.tempo,
+            seconds: player.position_seconds(),
             playing_channels: 0,
             vu: Vec::new(),
         };
 
-        track.main.tap_clear();
-        let frames = track.main.read_stereo(rate, &mut self.left, &mut self.right);
+        let frames = player.render(&mut self.left, &mut self.right, Some(&mut self.taps));
         if frames == 0 {
             self.shared.ended.store(true, Ordering::Release);
             let _ = self.events.unbounded_send(Event::Finished(track.generation));
             return;
         }
-        let channels = track.channels;
-        if self.tapped {
-            for (channel, plane) in self.taps.chunks_exact_mut(BLOCK).enumerate() {
-                let got = track.main.tap_read(channel, &mut plane[..frames]);
-                plane[got..frames].fill(0.0);
-            }
-        }
-
-        snapshot.playing_channels = track.main.current_playing_channels();
-        snapshot.vu = (0..channels as i32).map(|channel| track.main.channel_vu(channel)).collect();
+        snapshot.playing_channels = player.active_voices() as i32;
+        snapshot.vu = (0..track.channels).map(|channel| player.channel_level(channel)).collect();
 
         if let Ok(mut chunk) = output.producer.write_chunk(frames * 2) {
             let (first, second) = chunk.as_mut_slices();

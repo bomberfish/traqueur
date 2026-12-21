@@ -1,0 +1,1404 @@
+//! The player: walks the order list row by row and tick by tick, runs the
+//! effects, and mixes the voices that result.
+//!
+//! One core plays every format. Patterns keep each format's own effect
+//! numbers; [`decode`] turns a cell's effect into the shared [`Fx`] set, and
+//! the places where trackers disagree branch on [`Format`] and the
+//! module's flags.
+
+mod effects;
+mod voice;
+
+use std::sync::Arc;
+
+use effects::Fx;
+use voice::{EnvelopeCursor, Voice};
+
+use crate::mixer::{self, FRAC_BITS, Interpolation};
+use crate::module::{
+    Cell, DuplicateAction, DuplicateCheck, Format, Module, NOTE_CUT, NOTE_FADE, NOTE_OFF, NewNoteAction,
+    ORDER_END, ORDER_SKIP, Sample, VolCmd,
+};
+use crate::song::Song;
+use crate::tables::{OCTAVE_PERIODS, PERIOD_CLOCK};
+
+/// Voices kept beyond one per channel, for notes still ringing after their
+/// channel has moved on (new-note actions, fade-outs).
+const BACKGROUND_VOICES: usize = 128;
+/// Frames mixed at a time; the scratch buffer's size.
+const CHUNK: usize = 512;
+/// libopenmpt numbers XM notes an octave above FastTracker's own.
+const XM_NOTE_OFFSET: i32 = 12;
+
+/// Per-channel sequencer state: what the pattern has asked of the channel.
+#[derive(Clone, Default)]
+struct Channel {
+    /// The cell on the current row and its decoded effect.
+    cell: Cell,
+    fx: Fx,
+    /// Last instrument number seen (one-based, 0 for none yet).
+    instrument: usize,
+    /// The note sounding, as played (after any instrument note map).
+    note: u8,
+    /// The note as written in the pattern, for duplicate checks.
+    pattern_note: u8,
+    /// Index of the sample sounding.
+    sample: usize,
+    c5_speed: u32,
+    finetune: i8,
+    /// 0..=64.
+    volume: i32,
+    /// 0..=255.
+    pan: i32,
+    surround: bool,
+    /// IT channel volume, 0..=64.
+    channel_volume: i32,
+    /// Pitch as a period, before vibrato and arpeggio, and where a tone
+    /// portamento is heading.
+    period: i32,
+    target_period: i32,
+
+    // Effect memories.
+    mem_porta_up: u8,
+    mem_porta_down: u8,
+    mem_tone_porta: u8,
+    mem_vol_slide: u8,
+    mem_offset: u8,
+    mem_retrigger: u8,
+    mem_tremor: u8,
+    mem_arpeggio: u8,
+    mem_global_slide: u8,
+    mem_pan_slide: u8,
+    mem_channel_slide: u8,
+    mem_special: u8,
+    mem_tempo: u8,
+    mem_fine_up: u8,
+    mem_fine_down: u8,
+    mem_extra_fine_up: u8,
+    mem_extra_fine_down: u8,
+    mem_fine_vol_up: u8,
+    mem_fine_vol_down: u8,
+    mem_volcol_slide: u8,
+    /// Scream Tracker keeps one memory for nearly every effect.
+    mem_shared: u8,
+    high_offset: u32,
+
+    // Oscillators.
+    vibrato_speed: u8,
+    vibrato_depth: u8,
+    vibrato_position: u8,
+    vibrato_wave: u8,
+    tremolo_speed: u8,
+    tremolo_depth: u8,
+    tremolo_position: u8,
+    tremolo_wave: u8,
+    panbrello_speed: u8,
+    panbrello_depth: u8,
+    panbrello_position: u8,
+    panbrello_wave: u8,
+    /// This tick's contributions.
+    vibrato_delta: i32,
+    tremolo_delta: i32,
+    panbrello_delta: i32,
+    arpeggio_semitones: i32,
+
+    /// The tick a delayed note waits for; 0 when the row has none.
+    delay: u32,
+    retrigger_count: u32,
+    tremor_count: u32,
+    tremor_muted: bool,
+    loop_row: usize,
+    loop_count: u32,
+    /// IT filter settings from `Zxx`, 0..=127.
+    cutoff: u8,
+    resonance: u8,
+    /// Level for the interface's meters.
+    level: [f32; 2],
+}
+
+/// Plays a [`Song`].
+pub struct Player {
+    song: Arc<Song>,
+    rate: u32,
+    interpolation: Interpolation,
+    ramping: bool,
+    /// Stereo separation, 0.0 (mono) ..= 2.0.
+    separation: f32,
+    tempo_factor: f64,
+    pitch_factor: f64,
+    repeat: bool,
+    quirks: bool,
+    muted: Vec<bool>,
+
+    order: usize,
+    row: usize,
+    pattern: usize,
+    tick: u32,
+    speed: u32,
+    tempo: u32,
+    global_volume: i32,
+    /// Rows the current row is to be repeated (`EEx`, `SEx`).
+    pattern_delay: u32,
+    /// Extra ticks on the current row (`S6x`).
+    fine_delay: u32,
+    jump_order: Option<usize>,
+    break_row: Option<usize>,
+    loop_jump: Option<usize>,
+    /// Rows already played, a bit per row and a word list per order.
+    visited: Vec<Vec<u64>>,
+    ended: bool,
+    /// The row at `order`, `row` has been started.
+    row_started: bool,
+
+    channels: Vec<Channel>,
+    /// One foreground voice per channel, then the background pool.
+    voices: Vec<Voice>,
+    scratch: Vec<f32>,
+    frames_left: u32,
+    tick_remainder: f64,
+    /// Song time in seconds: nominal, so unaffected by the tempo factor.
+    seconds: f64,
+    random: u32,
+    audition: Option<usize>,
+}
+
+impl Player {
+    pub fn new(song: Arc<Song>, rate: u32) -> Player {
+        let channels = song.module.channels;
+        let mut player = Player {
+            rate: rate.max(1000),
+            interpolation: Interpolation::default(),
+            ramping: true,
+            separation: 1.0,
+            tempo_factor: 1.0,
+            pitch_factor: 1.0,
+            repeat: false,
+            quirks: true,
+            muted: vec![false; channels],
+            order: 0,
+            row: 0,
+            pattern: 0,
+            tick: 0,
+            speed: 6,
+            tempo: 125,
+            global_volume: 128,
+            pattern_delay: 0,
+            fine_delay: 0,
+            jump_order: None,
+            break_row: None,
+            loop_jump: None,
+            visited: Vec::new(),
+            ended: false,
+            row_started: false,
+            channels: Vec::new(),
+            voices: Vec::new(),
+            scratch: vec![0.0; CHUNK],
+            frames_left: 0,
+            tick_remainder: 0.0,
+            seconds: 0.0,
+            random: 0x1234_5678,
+            audition: None,
+            song,
+        };
+        player.reset(0, 0);
+        player
+    }
+
+    pub fn song(&self) -> &Arc<Song> {
+        &self.song
+    }
+
+    // ---- settings ---------------------------------------------------------
+
+    /// Changes the output rate; takes effect from the next tick.
+    pub fn set_rate(&mut self, rate: u32) {
+        self.rate = rate.max(1000);
+    }
+
+    pub fn set_interpolation(&mut self, interpolation: Interpolation) {
+        self.interpolation = interpolation;
+    }
+
+    /// Smooths volume changes over a millisecond or so, which removes the
+    /// clicks hard steps make.
+    pub fn set_ramping(&mut self, ramping: bool) {
+        self.ramping = ramping;
+    }
+
+    /// 100 is the song's own panning, 0 is mono, up to 200.
+    pub fn set_stereo_separation(&mut self, percent: u32) {
+        self.separation = percent.min(200) as f32 / 100.0;
+    }
+
+    pub fn set_tempo_factor(&mut self, factor: f64) {
+        self.tempo_factor = factor.clamp(0.05, 16.0);
+    }
+
+    pub fn set_pitch_factor(&mut self, factor: f64) {
+        self.pitch_factor = factor.clamp(0.05, 16.0);
+    }
+
+    /// Whether the song starts over when it ends instead of stopping.
+    pub fn set_repeat(&mut self, repeat: bool) {
+        self.repeat = repeat;
+    }
+
+    /// Whether to imitate the original trackers' oddities (shared effect
+    /// memory, period limits and the like). On by default; off gives every
+    /// format the same idealised behaviour.
+    pub fn set_quirks(&mut self, quirks: bool) {
+        self.quirks = quirks;
+    }
+
+    pub fn set_muted(&mut self, channel: usize, muted: bool) {
+        if let Some(slot) = self.muted.get_mut(channel) {
+            *slot = muted;
+        }
+    }
+
+    // ---- state ----------------------------------------------------------------
+
+    pub fn order(&self) -> usize {
+        self.order
+    }
+
+    pub fn pattern(&self) -> usize {
+        self.pattern
+    }
+
+    pub fn row(&self) -> usize {
+        self.row
+    }
+
+    /// Ticks per row.
+    pub fn speed(&self) -> u32 {
+        self.speed
+    }
+
+    /// Beats per minute as the song sets it.
+    pub fn tempo(&self) -> u32 {
+        self.tempo
+    }
+
+    /// Song time in seconds.
+    pub fn position_seconds(&self) -> f64 {
+        self.seconds
+    }
+
+    /// True once the song has played to its end (never, when repeating).
+    pub fn ended(&self) -> bool {
+        self.ended
+    }
+
+    /// Voices sounding now.
+    pub fn active_voices(&self) -> usize {
+        self.voices.iter().filter(|voice| voice.active && !voice.gains.is_silent()).count()
+    }
+
+    /// A channel's current left and right level, 0.0..=1.0.
+    pub fn channel_level(&self, channel: usize) -> [f32; 2] {
+        self.channels.get(channel).map_or([0.0; 2], |channel| channel.level)
+    }
+
+    // ---- positioning --------------------------------------------------------------
+
+    /// Starts afresh at a row. Notes that would still be ringing from
+    /// earlier rows are not reconstructed.
+    pub fn seek(&mut self, order: usize, row: usize) {
+        self.reset(order, row);
+    }
+
+    /// Moves to a time in the song by playing up to it with the mixer off,
+    /// so that long notes and loops are where they should be.
+    pub fn seek_seconds(&mut self, seconds: f64) {
+        self.reset(0, 0);
+        let seconds = seconds.max(0.0);
+        while !self.ended && self.seconds < seconds {
+            let frames = self.next_tick();
+            self.advance_voices(frames as u64);
+        }
+        self.frames_left = 0;
+    }
+
+    /// Runs the sequencer to the end of the song with no voices at all and
+    /// returns the time it took, or `limit` if it never ends.
+    pub(crate) fn skip_to_end(&mut self, limit: f64) -> f64 {
+        while !self.ended && self.seconds < limit {
+            self.next_tick();
+            for voice in &mut self.voices {
+                voice.active = false;
+            }
+        }
+        self.seconds.min(limit)
+    }
+
+    fn reset(&mut self, order: usize, row: usize) {
+        let song = self.song.clone();
+        let module = &song.module;
+        self.speed = module.initial_speed;
+        self.tempo = module.initial_tempo;
+        self.global_volume = module.global_volume as i32;
+        self.tick = 0;
+        self.pattern_delay = 0;
+        self.fine_delay = 0;
+        self.jump_order = None;
+        self.break_row = None;
+        self.loop_jump = None;
+        self.ended = false;
+        self.row_started = false;
+        self.frames_left = 0;
+        self.tick_remainder = 0.0;
+        self.seconds = 0.0;
+        self.audition = None;
+        self.visited = module.orders.iter().map(|_| Vec::new()).collect();
+        self.channels = module
+            .channel_settings
+            .iter()
+            .map(|setting| Channel {
+                volume: 64,
+                pan: setting.pan as i32,
+                surround: setting.surround,
+                channel_volume: setting.volume as i32,
+                cutoff: 127,
+                c5_speed: 8363,
+                ..Channel::default()
+            })
+            .collect();
+        self.voices = (0..module.channels + BACKGROUND_VOICES).map(|_| Voice::default()).collect();
+        self.order = order.min(module.orders.len().saturating_sub(1));
+        self.row = row;
+        self.settle_order(module);
+    }
+
+    /// Makes `self.order` a playable order, skipping markers. Returns false
+    /// when the song has run off its end.
+    fn settle_order(&mut self, module: &Module) -> bool {
+        for _ in 0..=module.orders.len() {
+            match module.orders.get(self.order).copied() {
+                Some(ORDER_SKIP) => self.order += 1,
+                Some(ORDER_END) | None => return false,
+                Some(pattern) if (pattern as usize) < module.patterns.len() => {
+                    self.pattern = pattern as usize;
+                    if self.row >= module.patterns[self.pattern].rows {
+                        self.row = 0;
+                    }
+                    return true;
+                }
+                // An order naming a pattern the file lacks plays as empty.
+                Some(_) => self.order += 1,
+            }
+        }
+        false
+    }
+
+    // ---- rendering ------------------------------------------------------------------
+
+    /// Renders up to `left.len()` frames into `left` and `right`. With
+    /// `taps`, also writes each channel's own mono signal: one plane of
+    /// `left.len()` frames per channel. Returns the frames rendered, which
+    /// falls short only when the song ends.
+    pub fn render(&mut self, left: &mut [f32], right: &mut [f32], mut taps: Option<&mut [f32]>) -> usize {
+        let frames = left.len().min(right.len());
+        left[..frames].fill(0.0);
+        right[..frames].fill(0.0);
+        if let Some(taps) = taps.as_deref_mut() {
+            taps.fill(0.0);
+        }
+        let song = self.song.clone();
+        let mut produced = 0;
+        while produced < frames {
+            if self.frames_left == 0 {
+                if self.ended {
+                    break;
+                }
+                self.frames_left = self.next_tick();
+                if self.ended {
+                    break;
+                }
+            }
+            let count = (self.frames_left as usize).min(frames - produced).min(CHUNK);
+            self.mix(&song, &mut left[produced..produced + count], &mut right[produced..produced + count], taps.as_deref_mut(), produced, frames);
+            produced += count;
+            self.frames_left -= count as u32;
+        }
+        produced
+    }
+
+    fn mix(
+        &mut self,
+        song: &Song,
+        left: &mut [f32],
+        right: &mut [f32],
+        mut taps: Option<&mut [f32]>,
+        offset: usize,
+        stride: usize,
+    ) {
+        let count = left.len();
+        let channels = song.module.channels;
+        let scratch = &mut self.scratch[..count];
+        for voice in self.voices.iter_mut().filter(|voice| voice.active) {
+            let Some(prepared) = song.waves.get(voice.sample) else {
+                voice.active = false;
+                continue;
+            };
+            let wave = match (&prepared.sustain, voice.in_sustain) {
+                (Some(sustain), true) => sustain,
+                _ => &prepared.main,
+            };
+            // A silent voice still moves, but need not be mixed.
+            if voice.gains.is_silent() {
+                if voice.dying || !mixer::advance(wave, &mut voice.cursor, count as u64) {
+                    voice.active = false;
+                }
+                continue;
+            }
+            let produced = mixer::resample(wave, &mut voice.cursor, self.interpolation, scratch);
+            if voice.filter.enabled {
+                voice.filter.process(scratch);
+            }
+            let tap = match taps.as_deref_mut() {
+                Some(taps) if voice.channel < channels => {
+                    let start = voice.channel * stride + offset;
+                    taps.get_mut(start..start + count)
+                }
+                _ => None,
+            };
+            mixer::accumulate(scratch, &mut voice.gains, left, right, tap);
+            if produced < count {
+                voice.active = false;
+            }
+        }
+    }
+
+    /// Moves every voice on without mixing, for seeking.
+    fn advance_voices(&mut self, frames: u64) {
+        let song = self.song.clone();
+        for voice in self.voices.iter_mut().filter(|voice| voice.active) {
+            let Some(prepared) = song.waves.get(voice.sample) else {
+                voice.active = false;
+                continue;
+            };
+            let wave = match (&prepared.sustain, voice.in_sustain) {
+                (Some(sustain), true) => sustain,
+                _ => &prepared.main,
+            };
+            // Gains jump straight to where they were heading.
+            voice.gains.left = voice.gains.target_left;
+            voice.gains.right = voice.gains.target_right;
+            voice.gains.ramp = 0;
+            if (voice.dying && voice.gains.is_silent()) || !mixer::advance(wave, &mut voice.cursor, frames) {
+                voice.active = false;
+            }
+        }
+    }
+
+    // ---- sequencing -------------------------------------------------------------------
+
+    /// Processes one tick and returns how many frames it lasts.
+    fn next_tick(&mut self) -> u32 {
+        let song = self.song.clone();
+        let module = &song.module;
+
+        if !self.row_started {
+            if !self.begin_row(module) {
+                self.ended = true;
+                return 0;
+            }
+        } else {
+            for channel in 0..self.channels.len() {
+                self.channel_tick(&song, channel);
+            }
+        }
+        self.update_voices(&song);
+
+        // Tempo is beats per minute at 24 ticks per beat.
+        let tempo = (self.tempo.max(1) as f64) * self.tempo_factor;
+        let exact = self.rate as f64 * 2.5 / tempo + self.tick_remainder;
+        let frames = exact.floor().max(1.0);
+        self.tick_remainder = exact - frames;
+        self.seconds += 2.5 / self.tempo.max(1) as f64;
+
+        self.tick += 1;
+        let row_ticks = self.speed * (1 + self.pattern_delay) + self.fine_delay;
+        if self.tick >= row_ticks {
+            self.finish_row(module);
+        }
+        frames as u32
+    }
+
+    /// Starts the row at the current position: the first tick's work.
+    /// Returns false when the song is over.
+    fn begin_row(&mut self, module: &Module) -> bool {
+        if !self.settle_order(module) && !self.song_end(module) {
+            return false;
+        }
+        // A row played before means the song has come round.
+        let word = self.row / 64;
+        let bit = 1u64 << (self.row % 64);
+        if self.visited[self.order].get(word).is_some_and(|bits| bits & bit != 0) {
+            if !self.repeat {
+                return false;
+            }
+            for bits in &mut self.visited {
+                bits.clear();
+            }
+        }
+        if self.visited[self.order].len() <= word {
+            self.visited[self.order].resize(word + 1, 0);
+        }
+        self.visited[self.order][word] |= bit;
+
+        self.row_started = true;
+        self.tick = 0;
+        self.pattern_delay = 0;
+        self.fine_delay = 0;
+        let song = self.song.clone();
+        let pattern = &module.patterns[self.pattern];
+        for channel in 0..self.channels.len() {
+            let cell = pattern.cells.get(self.row * module.channels + channel).copied().unwrap_or_default();
+            self.channel_row(&song, channel, cell);
+        }
+        true
+    }
+
+    /// The song ran off the end of the order list. Returns true when it
+    /// starts over.
+    fn song_end(&mut self, module: &Module) -> bool {
+        if !self.repeat {
+            return false;
+        }
+        self.order = module.restart;
+        self.row = 0;
+        for bits in &mut self.visited {
+            bits.clear();
+        }
+        self.settle_order(module)
+    }
+
+    /// Decides which row comes next.
+    fn finish_row(&mut self, module: &Module) {
+        self.row_started = false;
+        self.tick = 0;
+        if let Some(row) = self.loop_jump.take() {
+            // Rows inside a pattern loop are played again by design.
+            let words = &mut self.visited[self.order];
+            for visited in row..=self.row {
+                if let Some(bits) = words.get_mut(visited / 64) {
+                    *bits &= !(1u64 << (visited % 64));
+                }
+            }
+            self.row = row;
+            self.jump_order = None;
+            self.break_row = None;
+            return;
+        }
+        match (self.jump_order.take(), self.break_row.take()) {
+            (Some(order), row) => {
+                self.order = order;
+                self.row = row.unwrap_or(0);
+                if self.order >= module.orders.len() {
+                    self.order = module.orders.len();
+                }
+            }
+            (None, Some(row)) => {
+                self.order += 1;
+                self.row = row;
+            }
+            (None, None) => {
+                self.row += 1;
+                if self.row >= module.patterns[self.pattern].rows {
+                    self.order += 1;
+                    self.row = 0;
+                }
+            }
+        }
+    }
+
+    // ---- pitch ---------------------------------------------------------------------------
+
+    fn linear(&self, module: &Module) -> bool {
+        module.linear_slides && matches!(module.format, Format::Xm | Format::It)
+    }
+
+    /// The period at which `note` plays `sample`, or `None` when the note
+    /// is out of the format's range.
+    fn note_period(&self, module: &Module, note: u8, sample: &Sample, c5_speed: u32, finetune: i8) -> Option<i32> {
+        let key = note as i32 - 1;
+        match module.format {
+            Format::Xm => {
+                let real = key - XM_NOTE_OFFSET + sample.relative_note as i32;
+                if !(0..=118).contains(&real) {
+                    return None;
+                }
+                if module.linear_slides {
+                    Some(7680 - real * 64 - finetune as i32 / 2)
+                } else {
+                    let octaves = (real - 48) as f64 / 12.0 + finetune as f64 / 1536.0;
+                    Some((PERIOD_CLOCK / (8363.0 * 2f64.powf(octaves))).round() as i32)
+                }
+            }
+            Format::It if module.linear_slides => Some(7680 - key * 64),
+            _ => {
+                let base = OCTAVE_PERIODS[(key % 12) as usize] as f64;
+                let period = 8363.0 * base * 2f64.powi(5 - key / 12) / c5_speed.max(1) as f64;
+                Some(period.round().clamp(1.0, 1e9) as i32)
+            }
+        }
+    }
+
+    /// Playback rate in Hz for a period.
+    fn frequency(&self, module: &Module, period: i32, c5_speed: u32) -> f64 {
+        match module.format {
+            Format::Xm if module.linear_slides => 8363.0 * 2f64.powf((4608 - period) as f64 / 768.0),
+            Format::It if module.linear_slides => c5_speed as f64 * 2f64.powf((3840 - period) as f64 / 768.0),
+            _ if period <= 0 => 0.0,
+            _ => PERIOD_CLOCK / period as f64,
+        }
+    }
+
+    /// A period moved by a number of semitones (up is positive).
+    fn transpose(&self, module: &Module, period: i32, semitones: f64) -> i32 {
+        if self.linear(module) {
+            period - (semitones * 64.0).round() as i32
+        } else {
+            (period as f64 * 2f64.powf(-semitones / 12.0)).round() as i32
+        }
+    }
+
+    fn clamp_period(&self, module: &Module, period: i32) -> i32 {
+        if self.linear(module) {
+            return period.clamp(-32768, 32767);
+        }
+        if self.quirks && module.amiga_limits {
+            // The Amiga's hardware range, in quarter periods.
+            match module.format {
+                Format::Mod => period.clamp(113 * 4, 856 * 4),
+                _ => period.clamp(64 * 4, 32767),
+            }
+        } else {
+            period.clamp(1, 1 << 24)
+        }
+    }
+
+    // ---- notes ----------------------------------------------------------------------------
+
+    /// The sample and note an instrument number and pattern note lead to.
+    fn resolve(&self, module: &Module, instrument: usize, note: u8) -> Option<(usize, u8)> {
+        if instrument == 0 || !(1..=120).contains(&note) {
+            return None;
+        }
+        let (sample, play) = if module.use_instruments {
+            let (play, sample) = *module.instruments.get(instrument - 1)?.keymap.get(note as usize - 1)?;
+            (sample as usize, play)
+        } else {
+            (instrument, note)
+        };
+        if sample == 0 || sample > module.samples.len() {
+            return None;
+        }
+        let playable = self.song.waves.get(sample - 1).is_some_and(|wave| !wave.main.is_empty());
+        playable.then_some((sample - 1, play))
+    }
+
+    /// A free background voice, or the quietest if all are busy.
+    fn background_slot(&self) -> usize {
+        let first = self.channels.len();
+        let mut quietest = first;
+        let mut level = f32::MAX;
+        for (index, voice) in self.voices.iter().enumerate().skip(first) {
+            if !voice.active {
+                return index;
+            }
+            let loudness = voice.gains.target_left.abs() + voice.gains.target_right.abs();
+            if loudness < level && Some(index) != self.audition {
+                level = loudness;
+                quietest = index;
+            }
+        }
+        quietest
+    }
+
+    /// Moves a channel's sounding note out of the way of a new one,
+    /// according to its new-note action.
+    fn displace(&mut self, module: &Module, channel: usize) {
+        if !self.voices[channel].active {
+            return;
+        }
+        let action = if module.format == Format::It && module.use_instruments {
+            self.voices[channel].new_note_action
+        } else {
+            NewNoteAction::Cut
+        };
+        let slot = self.background_slot();
+        let mut voice = std::mem::take(&mut self.voices[channel]);
+        voice.foreground = false;
+        match action {
+            NewNoteAction::Cut => voice.dying = true,
+            NewNoteAction::Continue => {}
+            NewNoteAction::Off => voice.release(&self.song, module),
+            NewNoteAction::Fade => voice.fading = true,
+        }
+        self.voices[slot] = voice;
+    }
+
+    /// Applies an instrument's duplicate check to the notes its channel has
+    /// left ringing.
+    fn check_duplicates(&mut self, module: &Module, channel: usize, instrument: usize, sample: usize, note: u8) {
+        let Some(definition) = module.instruments.get(instrument.wrapping_sub(1)) else { return };
+        if definition.duplicate_check == DuplicateCheck::Off {
+            return;
+        }
+        let song = self.song.clone();
+        let first = self.channels.len();
+        for voice in self.voices.iter_mut().skip(first) {
+            if !voice.active || voice.channel != channel || voice.instrument != instrument {
+                continue;
+            }
+            let duplicate = match definition.duplicate_check {
+                DuplicateCheck::Note => voice.pattern_note == note,
+                DuplicateCheck::Sample => voice.sample == sample,
+                DuplicateCheck::Instrument => true,
+                DuplicateCheck::Off => false,
+            };
+            if duplicate {
+                match definition.duplicate_action {
+                    DuplicateAction::Cut => voice.dying = true,
+                    DuplicateAction::Off => voice.release(&song, module),
+                    DuplicateAction::Fade => voice.fading = true,
+                }
+            }
+        }
+    }
+
+    /// Starts `sample` playing `note` on a channel.
+    fn start_note(&mut self, song: &Song, channel: usize, sample_index: usize, note: u8, pattern_note: u8) {
+        let module = &song.module;
+        let sample = &module.samples[sample_index];
+        let state = &self.channels[channel];
+        let (c5_speed, finetune) = match (module.format, state.fx) {
+            // "Set finetune" retunes the note it sits beside.
+            (Format::Mod, Fx::SetFinetune(value)) => {
+                let finetune = if value > 7 { value as i8 - 16 } else { value as i8 };
+                ((8363.0 * 2f64.powf(finetune as f64 / 96.0)).round() as u32, finetune)
+            }
+            (Format::Xm, Fx::SetFinetune(value)) => (sample.c5_speed, (value as i8 - 8) * 16),
+            _ => (sample.c5_speed, sample.finetune),
+        };
+        let Some(period) = self.note_period(module, note, sample, c5_speed, finetune) else { return };
+        let period = self.clamp_period(module, period);
+
+        // Sample offset, when the row asks for one.
+        let mut offset = 0u32;
+        if let Fx::Offset(_) = state.fx {
+            let frames = song.sample_frames(sample_index);
+            let wanted = state.high_offset + ((state.mem_offset as u32) << 8);
+            if wanted < frames {
+                offset = wanted;
+            } else if module.format == Format::Xm {
+                // FastTracker: an offset past the end plays nothing.
+                self.displace(module, channel);
+                return;
+            }
+        }
+
+        let instrument = if module.use_instruments { self.channels[channel].instrument } else { 0 };
+        if instrument != 0 {
+            self.check_duplicates(module, channel, instrument, sample_index, pattern_note);
+        }
+        // Envelopes that carry continue from where the last note left them.
+        let carried = self.voices[channel].active.then(|| {
+            let voice = &self.voices[channel];
+            (voice.volume_envelope, voice.panning_envelope, voice.pitch_envelope)
+        });
+        self.displace(module, channel);
+
+        let definition = instrument.checked_sub(1).and_then(|index| module.instruments.get(index));
+        let state = &mut self.channels[channel];
+        state.note = note;
+        state.pattern_note = pattern_note;
+        state.sample = sample_index;
+        state.c5_speed = c5_speed;
+        state.finetune = finetune;
+        state.period = period;
+        state.target_period = period;
+        state.retrigger_count = 0;
+        state.tremor_count = 0;
+        state.tremor_muted = false;
+        if state.vibrato_wave < 4 {
+            state.vibrato_position = 0;
+        }
+        if state.tremolo_wave < 4 {
+            state.tremolo_position = 0;
+        }
+
+        let mut voice = Voice {
+            active: true,
+            foreground: true,
+            channel,
+            sample: sample_index,
+            instrument,
+            pattern_note,
+            in_sustain: song.waves[sample_index].sustain.is_some(),
+            fade: 65536,
+            fresh: true,
+            cutoff: state.cutoff,
+            resonance: state.resonance,
+            volume_envelope_on: true,
+            panning_envelope_on: true,
+            pitch_envelope_on: true,
+            ..Voice::default()
+        };
+        voice.cursor.position = (offset as u64) << FRAC_BITS;
+
+        if let Some(definition) = definition {
+            voice.new_note_action = definition.new_note_action;
+            if let Some(pan) = definition.default_pan {
+                state.pan = pan as i32;
+                state.surround = false;
+            }
+            if let Some(cutoff) = definition.cutoff {
+                state.cutoff = cutoff;
+                voice.cutoff = cutoff;
+            }
+            if let Some(resonance) = definition.resonance {
+                state.resonance = resonance;
+                voice.resonance = resonance;
+            }
+            if let Some((volume, panning, pitch)) = carried {
+                if definition.volume_envelope.carry {
+                    voice.volume_envelope = volume;
+                }
+                if definition.panning_envelope.carry {
+                    voice.panning_envelope = panning;
+                }
+                if definition.pitch_envelope.carry {
+                    voice.pitch_envelope = pitch;
+                }
+            }
+            // Pitch-pan separation spreads notes across the stereo field.
+            if definition.pitch_pan_separation != 0 {
+                let distance = note as i32 - 1 - definition.pitch_pan_centre as i32;
+                voice.pan_offset = distance * definition.pitch_pan_separation as i32 / 8;
+            }
+            // Random variation of volume and panning.
+            if definition.volume_swing != 0 || definition.pan_swing != 0 {
+                let mut next = || {
+                    self.random ^= self.random << 13;
+                    self.random ^= self.random >> 17;
+                    self.random ^= self.random << 5;
+                    (self.random & 0xFF) as i32 - 128
+                };
+                voice.volume_swing = next() * definition.volume_swing as i32 / 128;
+                voice.pan_offset += next() * definition.pan_swing as i32 / 128;
+            }
+        }
+        self.voices[channel] = voice;
+    }
+
+    /// Handles the note, instrument and volume columns of a channel's cell.
+    fn trigger(&mut self, song: &Song, channel: usize) {
+        let module = &song.module;
+        let cell = self.channels[channel].cell;
+        let fx = self.channels[channel].fx;
+        let has_note = (1..=120).contains(&cell.note);
+        let glide = matches!(fx, Fx::TonePorta(_) | Fx::TonePortaVol(_)) || cell.vol_cmd == VolCmd::TonePorta;
+        let sounding = self.voices[channel].active && !self.voices[channel].dying;
+
+        if cell.instrument != 0 {
+            let state = &mut self.channels[channel];
+            state.instrument = cell.instrument as usize;
+            let note = if has_note { cell.note } else { state.pattern_note };
+            let instrument = state.instrument;
+            let found = self.resolve(module, instrument, note).or_else(|| {
+                // With no note to look up, a plain sample number still
+                // names its sample.
+                (!module.use_instruments && instrument <= module.samples.len()).then_some((instrument - 1, note))
+            });
+            if let Some((sample_index, _)) = found {
+                let sample = &module.samples[sample_index];
+                let state = &mut self.channels[channel];
+                state.volume = sample.volume as i32;
+                if let Some(pan) = sample.panning {
+                    state.pan = pan as i32;
+                    state.surround = false;
+                }
+            }
+            // An instrument number beside a sounding note starts its
+            // envelopes over (FastTracker's "ghost" instruments).
+            if (!has_note || glide) && sounding && module.format == Format::Xm {
+                let voice = &mut self.voices[channel];
+                voice.volume_envelope = EnvelopeCursor::default();
+                voice.panning_envelope = EnvelopeCursor::default();
+                voice.key_off = false;
+                voice.fading = false;
+                voice.fade = 65536;
+            }
+        }
+
+        if has_note {
+            let instrument = self.channels[channel].instrument;
+            match self.resolve(module, instrument, cell.note) {
+                Some((sample_index, note)) if glide && sounding => {
+                    // Glide to the note on the sample already playing.
+                    let state = &self.channels[channel];
+                    let sample = &module.samples[state.sample.min(module.samples.len() - 1)];
+                    let _ = sample_index;
+                    if let Some(period) = self.note_period(module, note, sample, state.c5_speed, state.finetune) {
+                        let period = self.clamp_period(module, period);
+                        let state = &mut self.channels[channel];
+                        state.target_period = period;
+                        state.pattern_note = cell.note;
+                    }
+                }
+                Some((sample_index, note)) => self.start_note(song, channel, sample_index, note, cell.note),
+                None => {
+                    // A note with nothing to play it silences the channel.
+                    if !glide {
+                        self.voices[channel].dying = true;
+                    }
+                }
+            }
+        } else {
+            match cell.note {
+                NOTE_OFF => self.key_off(song, channel),
+                NOTE_CUT => self.voices[channel].dying = true,
+                NOTE_FADE => self.voices[channel].fading = true,
+                _ => {}
+            }
+        }
+
+        let state = &mut self.channels[channel];
+        match cell.vol_cmd {
+            VolCmd::Volume => state.volume = (cell.vol as i32).min(64),
+            VolCmd::Panning => {
+                state.pan = (cell.vol as i32 * 4).min(255);
+                state.surround = false;
+            }
+            VolCmd::FineUp | VolCmd::FineDown => {
+                let amount = recall(&mut state.mem_volcol_slide, cell.vol) as i32;
+                let amount = if module.format == Format::Xm { cell.vol as i32 } else { amount };
+                let delta = if cell.vol_cmd == VolCmd::FineUp { amount } else { -amount };
+                state.volume = (state.volume + delta).clamp(0, 64);
+            }
+            VolCmd::VibratoSpeed => state.vibrato_speed = cell.vol,
+            _ => {}
+        }
+    }
+
+    /// Releases a channel's key.
+    fn key_off(&mut self, song: &Song, channel: usize) {
+        let module = &song.module;
+        if !self.voices[channel].active {
+            return;
+        }
+        self.voices[channel].release(song, module);
+        // FastTracker: without a volume envelope, key-off is a cut.
+        if module.format == Format::Xm {
+            let has_envelope = module
+                .instruments
+                .get(self.voices[channel].instrument.wrapping_sub(1))
+                .is_some_and(|instrument| instrument.volume_envelope.enabled);
+            if !has_envelope {
+                self.channels[channel].volume = 0;
+            }
+        }
+    }
+
+    // ---- voices, once per tick --------------------------------------------------------------
+
+    /// Brings every voice's pitch, level and filter up to date.
+    fn update_voices(&mut self, song: &Song) {
+        let module = &song.module;
+        let linear = self.linear(module);
+        let master = module.mix_volume as f32 / 128.0 * master_gain(module.format);
+        let ramp_normal = if self.ramping { (self.rate / 700).max(1) } else { 0 };
+        let ramp_fresh = if self.ramping { (self.rate / 2500).max(1) } else { 0 };
+
+        // Channels pass their state on to the notes they still control.
+        for (index, state) in self.channels.iter_mut().enumerate() {
+            let voice = &mut self.voices[index];
+            if !voice.active || !voice.foreground {
+                state.level = [0.0; 2];
+                continue;
+            }
+            voice.period = state.period + state.vibrato_delta;
+            voice.arpeggio = state.arpeggio_semitones;
+            voice.c5_speed = state.c5_speed;
+            voice.volume = if state.tremor_muted { 0 } else { (state.volume + state.tremolo_delta).clamp(0, 64) };
+            voice.channel_volume = state.channel_volume;
+            voice.pan = state.pan + state.panbrello_delta;
+            voice.surround = state.surround;
+            voice.cutoff = state.cutoff;
+            voice.resonance = state.resonance;
+        }
+
+        let muted = &self.muted;
+        let global = self.global_volume as f32 / 128.0;
+        let separation = self.separation * module.pan_separation as f32 / 128.0;
+        for index in 0..self.voices.len() {
+            if !self.voices[index].active {
+                continue;
+            }
+            let mut voice = std::mem::take(&mut self.voices[index]);
+            let sample = &module.samples[voice.sample.min(module.samples.len().saturating_sub(1))];
+            let instrument = voice.instrument.checked_sub(1).and_then(|at| module.instruments.get(at));
+
+            // Envelopes and fade-out.
+            let mut envelope_volume = 1.0f32;
+            let mut envelope_pan = 0i32;
+            let mut pitch_semitones = 0.0f64;
+            let mut filter_scale = 1.0f32;
+            if let Some(instrument) = instrument {
+                let released = voice.key_off;
+                let fasttracker = module.format == Format::Xm;
+                if instrument.volume_envelope.enabled && voice.volume_envelope_on {
+                    let (value, ended) = voice.volume_envelope.step(&instrument.volume_envelope, released, fasttracker);
+                    envelope_volume = value / 64.0;
+                    if ended && module.format == Format::It {
+                        // The envelope's end starts the fade; ending on
+                        // silence ends the note.
+                        voice.fading = true;
+                        if value <= 0.0 {
+                            voice.dying = true;
+                        }
+                    }
+                }
+                if instrument.panning_envelope.enabled && voice.panning_envelope_on {
+                    let (value, _) = voice.panning_envelope.step(&instrument.panning_envelope, released, fasttracker);
+                    envelope_pan = (value - 32.0) as i32;
+                }
+                if instrument.pitch_envelope.enabled && voice.pitch_envelope_on {
+                    let (value, _) = voice.pitch_envelope.step(&instrument.pitch_envelope, released, fasttracker);
+                    if instrument.pitch_envelope.filter {
+                        filter_scale = value / 64.0;
+                    } else {
+                        pitch_semitones = (value as f64 - 32.0) * 0.5;
+                    }
+                }
+                if voice.fading {
+                    voice.fade -= instrument.fadeout as i32;
+                }
+            }
+            voice.fade -= voice.audition_fade;
+            if voice.fade <= 0 {
+                voice.fade = 0;
+                voice.dying = true;
+            }
+
+            // Pitch: period, arpeggio, envelope, automatic vibrato.
+            let mut period = voice.period;
+            if voice.arpeggio != 0 {
+                period = self.transpose(module, period, voice.arpeggio as f64);
+            }
+            if pitch_semitones != 0.0 {
+                period = self.transpose(module, period, pitch_semitones);
+            }
+            period += voice.auto_vibrato(module.format, sample, linear);
+            let period = if linear { period } else { period.max(1) };
+            let frequency = self.frequency(module, period, voice.c5_speed) * self.pitch_factor;
+            let step = (frequency / self.rate as f64).clamp(0.0, 1024.0);
+            voice.cursor.increment = (step * (1u64 << FRAC_BITS) as f64) as u64;
+
+            // Level.
+            let instrument_volume = instrument.map_or(1.0, |instrument| instrument.global_volume as f32 / 128.0);
+            let swing = (64 + voice.volume_swing).clamp(0, 128) as f32 / 64.0;
+            let level = voice.volume as f32 / 64.0
+                * voice.channel_volume as f32 / 64.0
+                * envelope_volume
+                * (voice.fade as f32 / 65536.0)
+                * (sample.global_volume as f32 / 64.0)
+                * instrument_volume
+                * swing.min(1.0)
+                * global;
+            let silenced = voice.dying
+                || muted.get(voice.channel).copied().unwrap_or(false)
+                || module.channel_settings.get(voice.channel).is_some_and(|setting| setting.muted);
+            let level = if silenced { 0.0 } else { level };
+
+            // Panning, with the envelope pulling towards either side.
+            let mut pan = (voice.pan + voice.pan_offset).clamp(0, 255);
+            if envelope_pan != 0 {
+                let room = if pan >= 128 { 256 - pan } else { pan };
+                pan = (pan + envelope_pan * room / 32).clamp(0, 255);
+            }
+            let position = (0.5 + (pan as f32 - 128.0) / 256.0 * separation).clamp(0.0, 1.0);
+            let (pan_left, pan_right) = if module.format == Format::Xm {
+                // FastTracker keeps power constant across the field.
+                ((1.0 - position).sqrt(), position.sqrt())
+            } else {
+                (1.0 - position, position)
+            };
+            let amplitude = level * master / 32768.0;
+            let (mut left, mut right) = (amplitude * pan_left, amplitude * pan_right);
+            if voice.surround {
+                left = amplitude * 0.5;
+                right = -amplitude * 0.5;
+            }
+            let ramp = if voice.fresh { ramp_fresh } else { ramp_normal };
+            voice.fresh = false;
+            voice.gains.aim(left, right, ramp);
+            if voice.foreground {
+                if let Some(state) = self.channels.get_mut(voice.channel) {
+                    state.level = [level * pan_left, level * pan_right];
+                }
+            }
+
+            // Filter.
+            if module.format == Format::It {
+                let cutoff = voice.cutoff as f32 * filter_scale;
+                if voice.cutoff < 127 || voice.resonance > 0 || filter_scale < 1.0 {
+                    voice.filter.set(cutoff, voice.resonance, self.rate);
+                } else {
+                    voice.filter.disable();
+                }
+            }
+
+            self.voices[index] = voice;
+        }
+    }
+
+    // ---- auditioning ---------------------------------------------------------------------------
+
+    /// Plays one note of an instrument (or sample, where the module has no
+    /// instruments) alongside the song, for trying sounds out.
+    pub fn play_note(&mut self, instrument: usize, note: u8) {
+        let song = self.song.clone();
+        let module = &song.module;
+        if let Some(slot) = self.audition.take() {
+            if let Some(voice) = self.voices.get_mut(slot) {
+                voice.dying = true;
+            }
+        }
+        let Some((sample_index, note)) = self.resolve(module, instrument, note) else { return };
+        let sample = &module.samples[sample_index];
+        let Some(period) = self.note_period(module, note, sample, sample.c5_speed, sample.finetune) else {
+            return;
+        };
+        let slot = self.background_slot();
+        let mut voice = Voice {
+            active: true,
+            foreground: false,
+            // Past the last channel: heard, but in no channel's scope.
+            channel: self.channels.len(),
+            sample: sample_index,
+            instrument: if module.use_instruments { instrument } else { 0 },
+            pattern_note: note,
+            in_sustain: song.waves[sample_index].sustain.is_some(),
+            fade: 65536,
+            fresh: true,
+            cutoff: 127,
+            volume: sample.volume as i32,
+            channel_volume: 64,
+            pan: sample.panning.map_or(128, |pan| pan as i32),
+            period,
+            c5_speed: sample.c5_speed,
+            volume_envelope_on: true,
+            panning_envelope_on: true,
+            pitch_envelope_on: true,
+            ..Voice::default()
+        };
+        // Looped sounds would ring for ever: let them fade.
+        if song.waves[sample_index].main.loops() || voice.in_sustain {
+            voice.audition_fade = 600;
+        }
+        self.voices[slot] = voice;
+        self.audition = Some(slot);
+    }
+}
+
+/// How loud each format's mix is before the module's own mixing volume.
+fn master_gain(format: Format) -> f32 {
+    match format {
+        Format::Mod => 1.0,
+        Format::S3m => 1.0,
+        Format::Xm => 1.0,
+        Format::It => 1.0,
+    }
+}
+
+/// Stores a non-zero parameter and returns the one in effect.
+fn recall(memory: &mut u8, parameter: u8) -> u8 {
+    if parameter != 0 {
+        *memory = parameter;
+    }
+    *memory
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::module::{Loop, LoopKind, Pattern};
+
+    /// A one-channel module with a looped sine for sample 1 and the given
+    /// cells down a single pattern.
+    fn module(format: Format, cells: Vec<Cell>) -> Module {
+        let mut module = Module::new(format);
+        module.channels = 1;
+        module.channel_settings = vec![Default::default()];
+        let sine: Vec<i16> =
+            (0..64).map(|i| ((i as f64 / 64.0 * std::f64::consts::TAU).sin() * 20000.0) as i16).collect();
+        module.samples.push(Sample {
+            data: sine,
+            loop_: Loop { kind: LoopKind::Forward, start: 0, end: 64 },
+            c5_speed: 8363,
+            volume: 64,
+            global_volume: 64,
+            ..Sample::default()
+        });
+        module.patterns.push(Pattern { rows: cells.len(), cells });
+        module.orders = vec![0];
+        module
+    }
+
+    fn note(note: u8) -> Cell {
+        Cell { note, instrument: 1, ..Cell::default() }
+    }
+
+    fn effect(effect: u8, param: u8) -> Cell {
+        Cell { effect, param, ..Cell::default() }
+    }
+
+    fn render(player: &mut Player, frames: usize) -> (Vec<f32>, usize) {
+        let mut left = vec![0.0; frames];
+        let mut right = vec![0.0; frames];
+        let produced = player.render(&mut left, &mut right, None);
+        (left, produced)
+    }
+
+    fn crossings(samples: &[f32]) -> usize {
+        samples.windows(2).filter(|pair| pair[0] < 0.0 && pair[1] >= 0.0).count()
+    }
+
+    #[test]
+    fn a_note_plays_at_its_pitch() {
+        let mut cells = vec![note(61)];
+        cells.resize(64, Cell::default());
+        let mut player = Player::new(Song::new(module(Format::Mod, cells)), 48_000);
+        let (left, produced) = render(&mut player, 48_000);
+        assert_eq!(produced, 48_000);
+        // C-5 at 8363 Hz over a 64-frame cycle is 130.67 Hz.
+        let count = crossings(&left);
+        assert!((129..=132).contains(&count), "{count} cycles");
+        assert!(left.iter().any(|sample| sample.abs() > 0.05));
+    }
+
+    #[test]
+    fn an_octave_up_doubles_the_pitch_in_every_format() {
+        for format in [Format::Mod, Format::S3m, Format::Xm, Format::It] {
+            for linear in [false, true] {
+                let pitch = |key: u8| {
+                    let mut cells = vec![note(key)];
+                    cells.resize(64, Cell::default());
+                    let mut module = module(format, cells);
+                    module.linear_slides = linear;
+                    let mut player = Player::new(Song::new(module), 48_000);
+                    crossings(&render(&mut player, 48_000).0) as f64
+                };
+                let ratio = pitch(73) / pitch(61);
+                assert!((ratio - 2.0).abs() < 0.03, "{format:?} linear={linear}: {ratio}");
+            }
+        }
+    }
+
+    #[test]
+    fn rows_take_speed_ticks_at_the_tempo() {
+        let mut player = Player::new(Song::new(module(Format::Mod, vec![Cell::default(); 64])), 48_000);
+        // Speed 6 at 125 BPM: 0.12 s a row.
+        render(&mut player, 48_000 / 2);
+        assert_eq!(player.row(), 4);
+        assert!((player.position_seconds() - 0.5).abs() < 0.021);
+    }
+
+    #[test]
+    fn the_song_ends_and_its_length_is_known() {
+        let song = Song::new(module(Format::Mod, vec![Cell::default(); 4]));
+        assert!((song.duration() - 0.48).abs() < 1e-9, "{}", song.duration());
+        let mut player = Player::new(song.clone(), 48_000);
+        let (_, produced) = render(&mut player, 48_000);
+        assert_eq!(produced, (0.48f64 * 48_000.0) as usize);
+        assert!(player.ended());
+
+        let mut looping = Player::new(song, 48_000);
+        looping.set_repeat(true);
+        assert_eq!(render(&mut looping, 48_000).1, 48_000);
+        assert!(!looping.ended());
+    }
+
+    #[test]
+    fn speed_tempo_break_and_loop_effects_steer_the_sequencer() {
+        // F03 (speed 3), then a pattern loop of rows 1..=2 played three
+        // times, then a break.
+        let mut cells = vec![Cell::default(); 8];
+        cells[0] = effect(15, 3);
+        cells[1] = effect(14, 0x60);
+        cells[2] = effect(14, 0x62);
+        cells[3] = effect(13, 0);
+        let song = Song::new(module(Format::Mod, cells));
+        // Rows: 0, (1, 2) x3, 3 = 8 rows of 3 ticks of 0.02 s.
+        assert!((song.duration() - 8.0 * 3.0 * 0.02).abs() < 1e-9, "{}", song.duration());
+    }
+
+    #[test]
+    fn volume_slides_and_cuts() {
+        let mut cells = vec![note(61), effect(10, 0x0F), effect(10, 0x0F), effect(10, 0x0F)];
+        cells.resize(16, Cell::default());
+        let mut player = Player::new(Song::new(module(Format::Mod, cells)), 48_000);
+        let (left, _) = render(&mut player, 48_000);
+        let peak = |from: usize, to: usize| left[from..to].iter().fold(0.0f32, |peak, s| peak.max(s.abs()));
+        let loud = peak(0, 5000);
+        // Three rows of A0F take the volume from 64 to 0.
+        let quiet = peak(24_000, 30_000);
+        assert!(loud > 0.05 && quiet < loud * 0.01, "loud {loud}, quiet {quiet}");
+    }
+
+    #[test]
+    fn taps_carry_each_channel() {
+        let mut cells = vec![note(61)];
+        cells.resize(8, Cell::default());
+        let mut player = Player::new(Song::new(module(Format::Mod, cells)), 48_000);
+        let frames = 4096;
+        let (mut left, mut right, mut taps) = (vec![0.0; frames], vec![0.0; frames], vec![0.0; frames]);
+        player.render(&mut left, &mut right, Some(&mut taps));
+        for index in 0..frames {
+            assert!((taps[index] - (left[index] + right[index]) * 0.5).abs() < 1e-6);
+        }
+        assert!(taps.iter().any(|sample| sample.abs() > 0.01));
+    }
+
+    #[test]
+    fn seeking_lands_where_playing_would() {
+        let mut cells = vec![note(61)];
+        cells.resize(64, Cell::default());
+        let song = Song::new(module(Format::Mod, cells));
+        let mut played = Player::new(song.clone(), 48_000);
+        render(&mut played, 48_000);
+        let mut sought = Player::new(song, 48_000);
+        sought.seek_seconds(1.0);
+        assert_eq!((sought.order(), sought.row()), (played.order(), played.row()));
+        assert!(sought.active_voices() <= 1);
+    }
+
+    #[test]
+    fn odd_modules_do_not_panic() {
+        // Notes with no instrument, instruments that do not exist, wild
+        // effects: all of it must render something or nothing, quietly.
+        let mut cells = Vec::new();
+        for index in 0..256u32 {
+            cells.push(Cell {
+                note: (index * 7 % 256) as u8,
+                instrument: (index * 13 % 256) as u8,
+                vol_cmd: VolCmd::Volume,
+                vol: (index % 80) as u8,
+                effect: (index % 36) as u8,
+                param: (index * 31 % 256) as u8,
+            });
+        }
+        for format in [Format::Mod, Format::S3m, Format::Xm, Format::It] {
+            let mut module = module(format, cells.clone());
+            module.orders = vec![0, ORDER_SKIP, 7, 0, ORDER_END];
+            let mut player = Player::new(Song::new(module), 44_100);
+            player.set_repeat(true);
+            render(&mut player, 44_100 * 3);
+        }
+    }
+}

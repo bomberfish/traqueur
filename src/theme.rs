@@ -2,7 +2,7 @@
 //!
 //! A [`Palette`] is sixteen semantic colors; every pixel of the UI is drawn
 //! from one. The default is traqueur's own white on black; the other
-//! built-ins follow well-known schemes. Users can override individual colors
+//! built-ins follow well-known schemes and the trackers themselves. Users can override individual colors
 //! or define whole themes in `config.toml`.
 
 use crate::config::Config;
@@ -173,13 +173,62 @@ pub const BUILTIN: &[(&str, Palette)] = &[
                  red: 0xe06c75, green: 0x98c379, yellow: 0xe5c07b, blue: 0x61afef, purple: 0xc678dd,
                  aqua: 0x56b6c2, orange: 0xd19a66),
     ),
+    // --- after the trackers themselves ---------------------------------
     (
-        // Inspired by the Bloomberg Terminal: amber on black, blue selection.
-        "bloomberg",
-        palette!(bg: 0x000000, bg_alt: 0x0d0d0d, bg_hover: 0x1c1c1c, bg_sel: 0x0b3a7a, border: 0x2b2b2b,
-                 fg: 0xffa028, fg_dim: 0xc27a1e, fg_faint: 0x7a7a7a, accent: 0xffd400,
-                 red: 0xff433d, green: 0x3ddc84, yellow: 0xffd400, blue: 0x4d9bff, purple: 0xc77dff,
-                 aqua: 0x4af6c3, orange: 0xfb8b1e),
+        // FastTracker 2: slate-blue chrome around a black pattern, yellow text.
+        "fasttracker",
+        palette!(bg: 0x000000, bg_alt: 0x3a4a6a, bg_hover: 0x4a5c80, bg_sel: 0x5a6e98, border: 0x6a7ea8,
+                 fg: 0xffffff, fg_dim: 0xb8c4e4, fg_faint: 0x7686ac, accent: 0xf4f49c,
+                 red: 0xf07070, green: 0x90e890, yellow: 0xf4f49c, blue: 0x90b0ff, purple: 0xc8a0f0,
+                 aqua: 0x90e0e8, orange: 0xf0b868),
+    ),
+    (
+        // Impulse Tracker: VGA green on black, khaki chrome.
+        "impulse",
+        palette!(bg: 0x000000, bg_alt: 0x3c382c, bg_hover: 0x504a38, bg_sel: 0x6a6248, border: 0x7a7254,
+                 fg: 0x54fc54, fg_dim: 0xc4b68e, fg_faint: 0x7c7458, accent: 0xf4e9c1,
+                 red: 0xfc5454, green: 0x54fc54, yellow: 0xfcfc54, blue: 0x7c7cfc, purple: 0xfc54fc,
+                 aqua: 0x54fcfc, orange: 0xfca854),
+    ),
+    (
+        // ProTracker on the Amiga: blue pattern text, grey bevelled chrome.
+        "protracker",
+        palette!(bg: 0x000000, bg_alt: 0x4a4a4a, bg_hover: 0x5e5e5e, bg_sel: 0x777777, border: 0x888888,
+                 fg: 0x6f8fff, fg_dim: 0xbbbbbb, fg_faint: 0x6a6a6a, accent: 0xffffff,
+                 red: 0xff5566, green: 0x66dd77, yellow: 0xeedd66, blue: 0x6f8fff, purple: 0xaa88ff,
+                 aqua: 0x66ccdd, orange: 0xffaa55),
+    ),
+    (
+        // Scream Tracker 3: deep teal panels, mint text.
+        "screamtracker",
+        palette!(bg: 0x000000, bg_alt: 0x163c38, bg_hover: 0x22544e, bg_sel: 0x2e6a62, border: 0x3a7a70,
+                 fg: 0xe8f6ec, fg_dim: 0x8fd0b4, fg_faint: 0x4f8a78, accent: 0x6cf0b0,
+                 red: 0xf07878, green: 0x6cf0b0, yellow: 0xf0e080, blue: 0x78b8f0, purple: 0xc090f0,
+                 aqua: 0x70e0e0, orange: 0xf0a868),
+    ),
+    (
+        // OpenMPT's default pattern colours: navy notes on white.
+        "openmpt",
+        palette!(bg: 0xffffff, bg_alt: 0xf0f0f0, bg_hover: 0xe2e8f2, bg_sel: 0xc6d4ee, border: 0xc4c4c4,
+                 fg: 0x000080, fg_dim: 0x404040, fg_faint: 0x949494, accent: 0x000080,
+                 red: 0x800000, green: 0x008000, yellow: 0x808000, blue: 0x000080, purple: 0x800080,
+                 aqua: 0x008080, orange: 0xa05000),
+    ),
+    (
+        // MilkyTracker: steel-blue chrome, pastel columns.
+        "milkytracker",
+        palette!(bg: 0x000000, bg_alt: 0x263646, bg_hover: 0x32485c, bg_sel: 0x406080, border: 0x466a8c,
+                 fg: 0xffffff, fg_dim: 0xa8c0d8, fg_faint: 0x607890, accent: 0x80e0ff,
+                 red: 0xff8080, green: 0x80ff80, yellow: 0xffe080, blue: 0x80a0ff, purple: 0xff80e0,
+                 aqua: 0x80e0ff, orange: 0xffb060),
+    ),
+    (
+        // Renoise: charcoal with an orange accent.
+        "renoise",
+        palette!(bg: 0x1a1a1a, bg_alt: 0x262626, bg_hover: 0x333333, bg_sel: 0x4a3c2c, border: 0x3a3a3a,
+                 fg: 0xe6e6e6, fg_dim: 0xa0a0a0, fg_faint: 0x626262, accent: 0xff8a1e,
+                 red: 0xe05858, green: 0x90d060, yellow: 0xf0d050, blue: 0x60a8f0, purple: 0xb080f0,
+                 aqua: 0x50d0c0, orange: 0xff8a1e),
     ),
 ];
 

@@ -106,7 +106,7 @@ impl Traqueur {
         let status = if self.loading {
             "loading".to_string()
         } else if self.playlist.is_empty() {
-            format!("libopenmpt {}", crate::mpt::library_version())
+            "mod  s3m  xm  it".to_string()
         } else {
             format!("{} in the playlist", self.playlist.len())
         };

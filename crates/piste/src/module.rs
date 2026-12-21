@@ -1,0 +1,366 @@
+//! The parsed song: everything a loader produces and the player reads.
+//!
+//! A [`Module`] is immutable once loaded and is shared between the render
+//! thread, which plays it, and the interface, which displays it.
+
+/// Which tracker's rules the song plays by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    /// ProTracker and its relatives (`.mod`).
+    Mod,
+    /// Scream Tracker 3 (`.s3m`).
+    S3m,
+    /// FastTracker 2 (`.xm`).
+    Xm,
+    /// Impulse Tracker (`.it`).
+    It,
+}
+
+/// Notes are `1..=120` for C-0 to B-9; 0 is "no note".
+pub const NOTE_NONE: u8 = 0;
+pub const NOTE_MIN: u8 = 1;
+pub const NOTE_MAX: u8 = 120;
+/// `~~~`: start the instrument's fade-out.
+pub const NOTE_FADE: u8 = 0xFD;
+/// `^^^`: silence the channel at once.
+pub const NOTE_CUT: u8 = 0xFE;
+/// `===`: release the key.
+pub const NOTE_OFF: u8 = 0xFF;
+
+/// What the volume column holds. XM and IT encode these differently on
+/// disk; loaders translate both into this one set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum VolCmd {
+    #[default]
+    None = 0,
+    /// Set volume, 0..=64.
+    Volume = 1,
+    /// Set panning, 0..=64 (32 is the centre).
+    Panning = 2,
+    SlideUp = 3,
+    SlideDown = 4,
+    FineUp = 5,
+    FineDown = 6,
+    VibratoSpeed = 7,
+    VibratoDepth = 8,
+    PanSlideLeft = 9,
+    PanSlideRight = 10,
+    TonePorta = 11,
+    PortaUp = 12,
+    PortaDown = 13,
+}
+
+/// One pattern cell.
+///
+/// `effect` is the format's own effect number: for MOD and XM, 0..=35 for
+/// the letters `0-9A-Z` (effect 0 with parameter 0 is "nothing"); for S3M
+/// and IT, 1..=26 for `A-Z` and 0 for "nothing".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cell {
+    pub note: u8,
+    /// One-based; 0 is "no instrument".
+    pub instrument: u8,
+    pub vol_cmd: VolCmd,
+    pub vol: u8,
+    pub effect: u8,
+    pub param: u8,
+}
+
+impl Cell {
+    pub fn is_empty(&self) -> bool {
+        *self == Cell::default()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Pattern {
+    pub rows: usize,
+    /// Row-major: `cells[row * channels + channel]`.
+    pub cells: Vec<Cell>,
+}
+
+/// Order list entry `+++`: skip to the next order.
+pub const ORDER_SKIP: u16 = 0xFFFE;
+/// Order list entry `---`: the song ends here.
+pub const ORDER_END: u16 = 0xFFFF;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LoopKind {
+    #[default]
+    None,
+    Forward,
+    PingPong,
+}
+
+/// A loop over sample frames `start..end`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Loop {
+    pub kind: LoopKind,
+    pub start: u32,
+    /// Exclusive.
+    pub end: u32,
+}
+
+impl Loop {
+    pub fn is_active(&self) -> bool {
+        self.kind != LoopKind::None && self.end > self.start
+    }
+}
+
+/// Automatic vibrato, with the raw values from the file. XM stores this per
+/// instrument (loaders copy it to each of the instrument's samples); IT
+/// stores it per sample. The player interprets it by [`Format`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AutoVibrato {
+    pub waveform: u8,
+    pub sweep: u8,
+    pub depth: u8,
+    pub rate: u8,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Sample {
+    pub name: String,
+    pub filename: String,
+    /// Mono frames. 8-bit data is widened to 16 bits and stereo samples are
+    /// mixed down by the loader.
+    pub data: Vec<i16>,
+    pub loop_: Loop,
+    /// IT's sustain loop, held until the key is released.
+    pub sustain: Loop,
+    /// Playback rate in Hz at C-5. MOD, S3M and IT pitch notes from this.
+    pub c5_speed: u32,
+    /// XM pitches notes from these two instead: semitones, and 1/128
+    /// semitones (-128..=127). MOD loaders also fill `finetune` with the
+    /// file's -8..=7 for the "set finetune" effect.
+    pub relative_note: i8,
+    pub finetune: i8,
+    /// Default volume, 0..=64.
+    pub volume: u8,
+    /// IT's per-sample global volume, 0..=64 (64 elsewhere).
+    pub global_volume: u8,
+    /// Default panning 0..=255, if the sample sets one.
+    pub panning: Option<u8>,
+    pub vibrato: AutoVibrato,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EnvelopePoint {
+    /// Position in ticks from the start of the envelope.
+    pub tick: u16,
+    /// 0..=64. For panning and pitch envelopes 32 is the centre.
+    pub value: u8,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Envelope {
+    pub enabled: bool,
+    /// IT: the envelope carries on from the previous note's position.
+    pub carry: bool,
+    /// IT: a pitch envelope that drives the filter cutoff instead.
+    pub filter: bool,
+    pub points: Vec<EnvelopePoint>,
+    /// Indices of the first and last point of the loop.
+    pub loop_: Option<(u8, u8)>,
+    /// Indices of the sustain loop's points; XM's single sustain point is
+    /// both. Held until the key is released.
+    pub sustain: Option<(u8, u8)>,
+}
+
+/// What happens to a note still sounding when its channel plays another.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NewNoteAction {
+    #[default]
+    Cut,
+    Continue,
+    Off,
+    Fade,
+}
+
+/// Which earlier notes count as duplicates of a new one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DuplicateCheck {
+    #[default]
+    Off,
+    Note,
+    Sample,
+    Instrument,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DuplicateAction {
+    #[default]
+    Cut,
+    Off,
+    Fade,
+}
+
+#[derive(Clone, Debug)]
+pub struct Instrument {
+    pub name: String,
+    pub filename: String,
+    /// For each pattern note (index `note - 1`, 120 entries): the note to
+    /// play and the one-based sample to play it with (0 for none).
+    pub keymap: Vec<(u8, u8)>,
+    pub volume_envelope: Envelope,
+    pub panning_envelope: Envelope,
+    pub pitch_envelope: Envelope,
+    /// Subtracted every tick, once fading, from a level that starts at 65536.
+    pub fadeout: u32,
+    /// 0..=128.
+    pub global_volume: u8,
+    /// 0..=255, if the instrument sets one.
+    pub default_pan: Option<u8>,
+    pub new_note_action: NewNoteAction,
+    pub duplicate_check: DuplicateCheck,
+    pub duplicate_action: DuplicateAction,
+    /// IT pitch-pan separation, -32..=32, around `pitch_pan_centre` (a
+    /// zero-based note).
+    pub pitch_pan_separation: i8,
+    pub pitch_pan_centre: u8,
+    /// IT random volume and panning variation, as stored.
+    pub volume_swing: u8,
+    pub pan_swing: u8,
+    /// IT initial filter cutoff and resonance, 0..=127, if set.
+    pub cutoff: Option<u8>,
+    pub resonance: Option<u8>,
+}
+
+impl Default for Instrument {
+    fn default() -> Self {
+        Instrument {
+            name: String::new(),
+            filename: String::new(),
+            keymap: (1..=120u8).map(|note| (note, 0)).collect(),
+            volume_envelope: Envelope::default(),
+            panning_envelope: Envelope::default(),
+            pitch_envelope: Envelope::default(),
+            fadeout: 0,
+            global_volume: 128,
+            default_pan: None,
+            new_note_action: NewNoteAction::Cut,
+            duplicate_check: DuplicateCheck::Off,
+            duplicate_action: DuplicateAction::Cut,
+            pitch_pan_separation: 0,
+            pitch_pan_centre: 60,
+            volume_swing: 0,
+            pan_swing: 0,
+            cutoff: None,
+            resonance: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelSetting {
+    /// 0..=255, 128 is the centre.
+    pub pan: u8,
+    /// 0..=64.
+    pub volume: u8,
+    pub muted: bool,
+    pub surround: bool,
+}
+
+impl Default for ChannelSetting {
+    fn default() -> Self {
+        ChannelSetting { pan: 128, volume: 64, muted: false, surround: false }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Module {
+    pub format: Format,
+    /// For display: "ProTracker MOD (M.K.)", "Impulse Tracker 2.14".
+    pub format_name: String,
+    /// The program that saved the file, as far as it can be told.
+    pub tracker: String,
+    pub title: String,
+    pub message: String,
+    pub channels: usize,
+    /// A pattern index per order, or [`ORDER_SKIP`] / [`ORDER_END`].
+    pub orders: Vec<u16>,
+    /// The order playback returns to after the last one.
+    pub restart: usize,
+    pub patterns: Vec<Pattern>,
+    /// `samples[0]` is sample 1.
+    pub samples: Vec<Sample>,
+    /// `instruments[0]` is instrument 1. Empty when patterns address
+    /// samples directly.
+    pub instruments: Vec<Instrument>,
+    /// Pattern instrument numbers refer to `instruments`, not `samples`.
+    pub use_instruments: bool,
+    /// One per channel.
+    pub channel_settings: Vec<ChannelSetting>,
+    /// Ticks per row at the start.
+    pub initial_speed: u32,
+    /// Beats per minute at the start.
+    pub initial_tempo: u32,
+    /// 0..=128.
+    pub global_volume: u8,
+    /// 0..=128: the overall mixing level the file asks for (IT "mixing
+    /// volume", S3M master volume). 48 where the format has none.
+    pub mix_volume: u8,
+    /// IT stereo separation, 0..=128.
+    pub pan_separation: u8,
+    /// Pitch slides are linear in pitch (XM linear table, IT linear slides)
+    /// rather than in Amiga periods.
+    pub linear_slides: bool,
+    /// IT "old effects".
+    pub old_effects: bool,
+    /// IT "compatible Gxx".
+    pub compatible_gxx: bool,
+    /// S3M: volume slides also run on the first tick of a row.
+    pub fast_volume_slides: bool,
+    /// Periods are clamped to the Amiga's range (ProTracker, S3M's flag).
+    pub amiga_limits: bool,
+    /// Pattern highlighting hints.
+    pub rows_per_beat: u8,
+    pub rows_per_measure: u8,
+    /// Anything odd met while loading, for the interface to show.
+    pub warnings: Vec<String>,
+}
+
+impl Module {
+    /// An empty module of the given format, with every setting at its
+    /// conventional default, for loaders to fill in.
+    pub fn new(format: Format) -> Module {
+        Module {
+            format,
+            format_name: String::new(),
+            tracker: String::new(),
+            title: String::new(),
+            message: String::new(),
+            channels: 0,
+            orders: Vec::new(),
+            restart: 0,
+            patterns: Vec::new(),
+            samples: Vec::new(),
+            instruments: Vec::new(),
+            use_instruments: false,
+            channel_settings: Vec::new(),
+            initial_speed: 6,
+            initial_tempo: 125,
+            global_volume: 128,
+            mix_volume: 48,
+            pan_separation: 128,
+            linear_slides: false,
+            old_effects: false,
+            compatible_gxx: false,
+            fast_volume_slides: false,
+            amiga_limits: false,
+            rows_per_beat: 4,
+            rows_per_measure: 16,
+            warnings: Vec::new(),
+        }
+    }
+
+    /// The cell at `row`, `channel` of `pattern`, if all three exist.
+    pub fn cell(&self, pattern: usize, row: usize, channel: usize) -> Option<&Cell> {
+        let pattern = self.patterns.get(pattern)?;
+        if row >= pattern.rows || channel >= self.channels {
+            return None;
+        }
+        pattern.cells.get(row * self.channels + channel)
+    }
+}

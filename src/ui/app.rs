@@ -215,6 +215,9 @@ pub(crate) struct Visuals {
     pub spectrum: Spectrum,
     /// Peak follower per channel, for scope auto-gain.
     pub scope_peak: Vec<f32>,
+    /// What each scope last drew, to hold the next frame's wave against.
+    pub scope_memory: Vec<Vec<f32>>,
+    pub master_memory: Vec<f32>,
     /// Smoothed VU per channel, 0.0..=1.0.
     pub vu: Vec<f32>,
     /// Master peak meters with hold, left and right.
@@ -265,8 +268,6 @@ pub struct Traqueur {
     loading: bool,
     failures: usize,
     mutes: Vec<bool>,
-    /// Selected subsong, -1 for all.
-    subsong: i32,
     tempo: f64,
     pitch_semitones: i32,
 
@@ -277,6 +278,9 @@ pub struct Traqueur {
     row_frames: u64,
     /// The next row's start frame, once the engine has rendered that far.
     next_row: Option<(u64, i32, i32)>,
+    /// The playhead with the audio callback's timing jitter filtered out:
+    /// it advances with the frame clock and is steered towards the engine's.
+    clock: f64,
     /// Keep animating until this time even if nothing is playing.
     wake_until: Instant,
 
@@ -362,17 +366,19 @@ impl Traqueur {
             loading: false,
             failures: 0,
             mutes: Vec::new(),
-            subsong: -1,
             tempo: 1.0,
             pitch_semitones: 0,
             snap: Snapshot::default(),
             row_start: 0,
             row_frames: 0,
             next_row: None,
+            clock: 0.0,
             wake_until: now,
             visuals: Rc::new(RefCell::new(Visuals {
                 spectrum: Spectrum::new(),
                 scope_peak: Vec::new(),
+                scope_memory: Vec::new(),
+                master_memory: Vec::new(),
                 vu: Vec::new(),
                 master: [0.0; 2],
                 master_hold: [0.0; 2],
@@ -418,23 +424,6 @@ impl Traqueur {
                 this.current = session.current.filter(|index| *index < this.playlist.len());
             }
         }
-
-        // The welcome screen's logo turns slowly; nothing else needs frames
-        // while no module is loaded.
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(66)).await;
-                let alive = this.update(cx, |this, cx| {
-                    if this.track.is_none() {
-                        cx.notify();
-                    }
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
 
         // Settings changed with the keyboard are written out lazily.
         cx.spawn(async move |this, cx| {
@@ -714,7 +703,6 @@ impl Traqueur {
             Ok(track::Loaded { track, info }) => {
                 self.failures = 0;
                 self.engine.send(Command::Load { track, flush, play: true });
-                info.prewarm();
                 if let Some(entry) = self.playlist.get_mut(index) {
                     entry.failed = false;
                     entry.probe = Some(Probe {
@@ -725,7 +713,6 @@ impl Traqueur {
                     });
                 }
                 self.mutes = vec![false; info.channels];
-                self.subsong = -1;
                 self.overview = None;
                 self.seek_preview = None;
                 self.snap = Snapshot { generation, ..Snapshot::default() };
@@ -735,6 +722,7 @@ impl Traqueur {
                 {
                     let mut visuals = self.visuals.borrow_mut();
                     visuals.scope_peak = vec![0.0; info.channels];
+                    visuals.scope_memory = vec![Vec::new(); info.channels];
                     visuals.vu = vec![0.0; info.channels];
                     visuals.flash = vec![0.0; info.instruments.len().max(info.samples.len())];
                     visuals.pattern_scroll = 0.0;
@@ -745,11 +733,11 @@ impl Traqueur {
                     self.notice = None;
                 }
 
-                let data = info.data.clone();
+                let song = info.song.clone();
                 cx.spawn(async move |this, cx| {
                     let overview = cx
                         .background_executor()
-                        .spawn(async move { track::overview(&data, 1200) })
+                        .spawn(async move { track::overview(&song, 1200) })
                         .await;
                     this.update(cx, |this, cx| {
                         if this.generation == generation {
@@ -841,13 +829,7 @@ impl Traqueur {
     }
 
     pub(crate) fn duration(&self) -> f64 {
-        let Some(track) = &self.track else { return 0.0 };
-        if self.subsong >= 0 {
-            if let Some(duration) = track.subsong_durations.get(self.subsong as usize) {
-                return *duration;
-            }
-        }
-        track.duration
+        self.track.as_ref().map_or(0.0, |track| track.duration)
     }
 
     pub(crate) fn position(&self) -> f64 {
@@ -892,18 +874,12 @@ impl Traqueur {
         self.wake(cx);
     }
 
-    pub(crate) fn select_subsong(&mut self, subsong: i32, cx: &mut Context<Self>) {
-        self.subsong = subsong;
-        self.engine.send(Command::SelectSubsong(subsong));
-        self.wake(cx);
-    }
-
     pub(crate) fn audition(&mut self, instrument: usize, cx: &mut Context<Self>) {
         if self.track.is_none() {
             return;
         }
-        // Middle C; notes only sound while the engine is rendering.
-        self.engine.send(Command::PlayNote { instrument: instrument as i32, note: 60 });
+        // C-5; notes only sound while the engine is rendering.
+        self.engine.send(Command::PlayNote { instrument: instrument + 1, note: 61 });
         if !self.shared.is_playing() {
             self.engine.send(Command::Play);
         }
@@ -929,7 +905,19 @@ impl Traqueur {
     /// Brings the view's idea of the song position up to the audible
     /// playhead, and advances the per-frame visual state.
     fn sync(&mut self) -> u64 {
-        let playhead = self.shared.playhead();
+        let measured = self.shared.playhead() as f64;
+        let rate = self.shared.rate() as f64;
+        let elapsed = self.visuals.borrow().last_frame.elapsed().as_secs_f64().min(0.1);
+        let predicted = self.clock + elapsed * rate;
+        let error = measured - predicted;
+        // Within a few callbacks' worth, glide; beyond that (a seek, a
+        // pause, a new device) jump.
+        self.clock = if self.shared.is_playing() && error.abs() < rate * 0.06 {
+            predicted + error * 0.06
+        } else {
+            measured
+        };
+        let playhead = self.clock.max(0.0) as u64;
         let generation = self.track.as_ref().map_or(0, |track| track.generation);
         let mut row_changed = false;
         {
@@ -1271,7 +1259,6 @@ impl Traqueur {
         let directory = track.path.parent().map(PathBuf::from).unwrap_or_default();
         let receiver = cx.prompt_for_new_path(&directory, Some(&format!("{stem}.wav")));
         let settings = self.cfg.config.render_settings(self.tempo, 2f64.powf(self.pitch_semitones as f64 / 12.0));
-        let subsong = self.subsong;
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(path))) = receiver.await else { return };
             let progress = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -1282,10 +1269,10 @@ impl Traqueur {
             })
             .ok();
             let target = path.clone();
-            let data = track.data.clone();
+            let song = track.song.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { crate::export::wav(&data, &target, settings, subsong, &progress) })
+                .spawn(async move { crate::export::wav(&song, &target, settings, &progress) })
                 .await;
             this.update(cx, |this, cx| {
                 this.exporting = None;
@@ -1464,7 +1451,9 @@ impl Render for Traqueur {
         }
 
         let playhead = self.sync();
-        let animating = self.is_playing() || self.loading || Instant::now() < self.wake_until;
+        // The welcome screen's logo is drawn at the display's own rate.
+        let animating =
+            self.is_playing() || self.loading || self.track.is_none() || Instant::now() < self.wake_until;
         if animating {
             window.request_animation_frame();
         }

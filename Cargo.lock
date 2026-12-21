@@ -3888,6 +3888,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "piste"
+version = "0.1.0"
+
+[[package]]
 name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5313,7 +5317,6 @@ name = "traqueur"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "cc",
  "cpal",
  "futures",
  "gpui",
@@ -5321,14 +5324,13 @@ dependencies = [
  "log",
  "objc2 0.6.5",
  "parking_lot",
- "pkg-config",
+ "piste",
  "raw-window-handle",
  "rtrb",
  "rustfft",
  "serde",
  "serde_json",
  "toml 0.9.12+spec-1.1.0",
- "vcpkg",
 ]
 
 [[package]]
@@ -5483,12 +5485,6 @@ dependencies = [
  "num-traits",
  "wasm-bindgen",
 ]
-
-[[package]]
-name = "vcpkg"
-version = "0.2.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "version_check"

@@ -1,0 +1,7 @@
+[package]
+name = "piste"
+version = "0.1.0"
+edition = "2024"
+description = "A tracker module replayer (MOD, S3M, XM, IT) in safe Rust"
+
+[dependencies]

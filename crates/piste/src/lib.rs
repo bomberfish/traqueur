@@ -1,0 +1,21 @@
+//! A tracker module replayer in safe Rust: ProTracker MOD, Scream Tracker 3
+//! S3M, FastTracker 2 XM and Impulse Tracker IT.
+//!
+//! [`Song::load`] parses a file; a [`Player`] renders it, along with each
+//! channel's own signal for oscilloscopes.
+#![forbid(unsafe_code)]
+
+pub mod load;
+pub mod mixer;
+pub mod module;
+mod player;
+mod song;
+mod tables;
+pub mod text;
+mod wave;
+
+pub use load::LoadError;
+pub use mixer::Interpolation;
+pub use module::{Format, Module};
+pub use player::Player;
+pub use song::Song;

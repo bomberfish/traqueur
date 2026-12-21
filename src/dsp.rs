@@ -97,20 +97,31 @@ impl Default for Spectrum {
     }
 }
 
-/// Finds where to start drawing so a periodic waveform stands still.
+/// Points kept of the last waveform drawn, to hold the next one against.
+const MEMORY_POINTS: usize = 96;
+
+/// Finds where to start drawing so a waveform stands still from one frame
+/// to the next.
 ///
-/// `samples` holds the display window plus slack on both sides. Returns an
-/// offset in `0..=samples.len() - window`: the rising zero crossing nearest
-/// the centre whose following swing is strong, judged on a smoothed copy so
-/// the fundamental wins over harmonics.
-pub fn trigger(samples: &[f32], window: usize, scratch: &mut Vec<f32>) -> usize {
+/// `samples` holds the display window plus slack on both sides. Candidates
+/// are the rising zero crossings of a smoothed copy (so the fundamental
+/// wins over harmonics); each is scored by how strongly the wave swings
+/// through it, how near the middle it is, and above all how well the
+/// window it would give matches `memory`, a thumbnail of what was drawn
+/// last time. The match is what keeps complex waves, with several
+/// crossings a cycle, locked to the same one.
+///
+/// Returns the offset to draw from, in `0..=samples.len() - window`, and
+/// the fraction of a sample (-1.0..=0.0) by which the true crossing lies
+/// before the middle of that window, for sub-sample placement.
+pub fn trigger(samples: &[f32], window: usize, scratch: &mut Vec<f32>, memory: &mut Vec<f32>) -> (usize, f32) {
     let slack = samples.len().saturating_sub(window);
-    if slack == 0 || window < 8 {
-        return 0;
+    if slack == 0 || window < MEMORY_POINTS {
+        return (0, 0.0);
     }
     let centre = slack / 2;
 
-    // Two passes of a short box filter approximate a gentle low-pass.
+    // A short box filter approximates a gentle low-pass.
     let radius = (window / 48).clamp(1, 24);
     scratch.clear();
     scratch.resize(samples.len(), 0.0);
@@ -128,8 +139,13 @@ pub fn trigger(samples: &[f32], window: usize, scratch: &mut Vec<f32>) -> usize 
 
     let peak = scratch.iter().fold(0.0f32, |peak, sample| peak.max((sample - mean).abs()));
     if peak < 1e-5 {
-        return centre;
+        memory.clear();
+        return (centre, 0.0);
     }
+
+    let step = window / MEMORY_POINTS;
+    let remembered = memory.len() == MEMORY_POINTS;
+    let memory_energy: f32 = memory.iter().map(|value| value * value).sum();
 
     // A crossing sits mid-window on screen, so look half a window ahead.
     let half = window / 2;
@@ -138,7 +154,7 @@ pub fn trigger(samples: &[f32], window: usize, scratch: &mut Vec<f32>) -> usize 
     let mut best_score = f32::MIN;
     for offset in 0..slack {
         let at = offset + half;
-        if at == 0 || at + reach >= scratch.len() || at < reach {
+        if at < reach || at + reach >= scratch.len() {
             continue;
         }
         let (before, after) = (scratch[at - 1] - mean, scratch[at] - mean);
@@ -149,13 +165,40 @@ pub fn trigger(samples: &[f32], window: usize, scratch: &mut Vec<f32>) -> usize 
         let dip = scratch[at - reach..at].iter().fold(f32::MAX, |m, s| m.min(*s - mean));
         let swing = (rise - dip) / (2.0 * peak);
         let distance = (offset as f32 - centre as f32).abs() / centre.max(1) as f32;
-        let score = swing - distance * 0.25;
+        let mut score = swing - distance * 0.25;
+        if remembered && memory_energy > 1e-9 {
+            let (mut dot, mut energy) = (0.0f32, 0.0f32);
+            for (point, value) in memory.iter().enumerate() {
+                let sample = samples[offset + point * step] - mean;
+                dot += sample * value;
+                energy += sample * sample;
+            }
+            if energy > 1e-12 {
+                score += 2.0 * dot / (energy * memory_energy).sqrt();
+            }
+        }
         if score > best_score {
             best_score = score;
             best = offset;
         }
     }
-    best
+
+    // Where between two samples the wave actually crosses.
+    let at = best + half;
+    let (before, after) = (scratch[at - 1] - mean, scratch[at] - mean);
+    let phase = if before < 0.0 && after > before { -(after / (after - before)).clamp(0.0, 1.0) } else { 0.0 };
+
+    // Remember this window, easing so the picture can still evolve.
+    let scale = 1.0 / peak;
+    if !remembered {
+        memory.clear();
+        memory.extend((0..MEMORY_POINTS).map(|point| (samples[best + point * step] - mean) * scale));
+    } else {
+        for (point, value) in memory.iter_mut().enumerate() {
+            *value += ((samples[best + point * step] - mean) * scale - *value) * 0.35;
+        }
+    }
+    (best, phase)
 }
 
 #[cfg(test)]
@@ -166,6 +209,7 @@ mod tests {
     fn trigger_locks_onto_a_sine() {
         let window = 512;
         let mut scratch = Vec::new();
+        let mut memory = Vec::new();
         let mut phases = Vec::new();
         // The same sine captured at different moments should start at the
         // same phase once triggered.
@@ -173,12 +217,37 @@ mod tests {
             let samples: Vec<f32> = (0..window * 2)
                 .map(|i| ((i + shift) as f32 * std::f32::consts::TAU / 100.0).sin())
                 .collect();
-            let offset = trigger(&samples, window, &mut scratch);
+            let (offset, phase) = trigger(&samples, window, &mut scratch, &mut memory);
             assert!(offset <= window);
+            assert!((-1.0..=0.0).contains(&phase));
             phases.push((offset + shift) % 100);
         }
         let spread = phases.iter().max().unwrap() - phases.iter().min().unwrap();
         assert!(spread <= 2 || spread >= 98, "phases {phases:?}");
+    }
+
+    #[test]
+    fn trigger_holds_a_wave_with_several_crossings_a_cycle() {
+        // Two harmonics give two rising crossings per cycle of 200; the
+        // memory of the first frame must keep later frames on the same one.
+        let window = 600;
+        let wave = |i: usize| {
+            let t = i as f32 * std::f32::consts::TAU / 200.0;
+            t.sin() * 0.6 + (2.0 * t + 0.4).sin()
+        };
+        let mut scratch = Vec::new();
+        let mut memory = Vec::new();
+        let mut phases = Vec::new();
+        for shift in [0usize, 13, 57, 101, 150, 188, 233] {
+            let samples: Vec<f32> = (0..window * 2).map(|i| wave(i + shift)).collect();
+            let (offset, _) = trigger(&samples, window, &mut scratch, &mut memory);
+            phases.push((offset + shift) % 200);
+        }
+        let first = phases[0] as i32;
+        for phase in &phases {
+            let difference = (*phase as i32 - first).rem_euclid(200);
+            assert!(difference <= 3 || difference >= 197, "phases {phases:?}");
+        }
     }
 
     #[test]

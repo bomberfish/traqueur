@@ -4,7 +4,7 @@ use gpui::{Div, MouseButton};
 
 use super::*;
 use crate::config::Config;
-use crate::mpt::Interpolation;
+use crate::audio::Interpolation;
 use crate::ui::tip::tip;
 
 impl Traqueur {
@@ -115,11 +115,6 @@ impl Traqueur {
             );
         }
 
-        let ramping = match config.audio.ramping {
-            value if value < 0 => "auto".to_string(),
-            value => format!("{value}"),
-        };
-
         div()
             .absolute()
             .top(px(TITLEBAR_HEIGHT + 2.))
@@ -217,32 +212,34 @@ impl Traqueur {
             )
             .child(section("sound", t))
             .child(line("interpolation", t).child(interpolation))
+            .child(line("stereo", t).child(stepper(
+                "separation",
+                format!("{}%", config.audio.separation),
+                t,
+                cx,
+                |config, delta| {
+                    config.audio.separation = (config.audio.separation as i32 + delta as i32 * 10).clamp(0, 200) as u32;
+                },
+            )))
             .child(
-                line("stereo", t)
-                    .child(stepper(
-                        "separation",
-                        format!("{}%", config.audio.separation),
-                        t,
-                        cx,
-                        |config, delta| {
-                            config.audio.separation = (config.audio.separation + delta as i32 * 10).clamp(0, 200);
-                        },
-                    ))
-                    .child(stepper("ramping", ramping, t, cx, |config, delta| {
-                        config.audio.ramping = (config.audio.ramping + delta as i32).clamp(-1, 10);
-                    })),
-            )
-            .child(
-                line("emulation", t).child(
+                line("playback", t).child(
                     chips()
                         .child(toggle(
-                            "amiga",
-                            config.audio.amiga,
-                            Some("emulate the Amiga's sound chip and filter for MOD files"),
+                            "ramping",
+                            config.audio.ramping,
+                            Some("smooth volume changes over a millisecond or so, which removes clicks"),
                             t,
                             cx,
-                            |config| config.audio.amiga = !config.audio.amiga,
+                            |config| config.audio.ramping = !config.audio.ramping,
                         ))
+                        .child(toggle(
+                            "tracker quirks",
+                            config.audio.quirks,
+                            Some("imitate the oddities of the tracker each format came from. Off plays every format by the same idealised rules"),
+                            t,
+                            cx,
+                            |config| config.audio.quirks = !config.audio.quirks,
+                        )),
                 ),
             )
             .child(section("session", t))

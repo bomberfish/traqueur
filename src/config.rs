@@ -10,8 +10,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::audio::RenderSettings;
-use crate::mpt::Interpolation;
+use crate::audio::{Interpolation, RenderSettings};
 
 /// Family name of the bundled font.
 pub const BUNDLED_FONT: &str = "Berkeley Mono";
@@ -117,25 +116,20 @@ impl Default for UiConfig {
 pub struct AudioConfig {
     /// 0.0..=1.0
     pub volume: f32,
-    /// `default`, `nearest`, `linear`, `cubic` or `sinc`.
+    /// `nearest`, `linear`, `cubic` or `sinc`.
     pub interpolation: Interpolation,
     /// Stereo separation in percent, 0..=200.
-    pub separation: i32,
-    /// Volume ramping strength: -1 (automatic) or 0..=10.
-    pub ramping: i32,
-    /// Emulate the Amiga's sound chip for MOD files.
-    pub amiga: bool,
+    pub separation: u32,
+    /// Smooth volume changes over a millisecond or so, to stop clicks.
+    pub ramping: bool,
+    /// Imitate the oddities of the trackers each format came from. Off
+    /// plays every format by the same idealised rules.
+    pub quirks: bool,
 }
 
 impl Default for AudioConfig {
     fn default() -> Self {
-        AudioConfig {
-            volume: 1.0,
-            interpolation: Interpolation::Default,
-            separation: 100,
-            ramping: -1,
-            amiga: true,
-        }
+        AudioConfig { volume: 1.0, interpolation: Interpolation::default(), separation: 100, ramping: true, quirks: true }
     }
 }
 
@@ -169,9 +163,9 @@ impl Config {
     pub fn render_settings(&self, tempo: f64, pitch: f64) -> RenderSettings {
         RenderSettings {
             interpolation: self.audio.interpolation,
-            separation: self.audio.separation.clamp(0, 200),
-            ramping: self.audio.ramping.clamp(-1, 10),
-            amiga: self.audio.amiga,
+            separation: self.audio.separation.min(200),
+            ramping: self.audio.ramping,
+            quirks: self.audio.quirks,
             repeat_track: self.playback.repeat == Repeat::One,
             tempo,
             pitch,
