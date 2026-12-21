@@ -14,16 +14,20 @@ render. "Closer" means a score at least 0.02 higher.
 | MOD | pt2-clone (ProTracker 2.3D), A1200 Paula emulation | 31 | 30 | 1 | 0 |
 | XM | ft2play (FastTracker 2.09) | 64 | 32 | 32 | 0 |
 | IT | it2play (Impulse Tracker 2.15, SB16 or SB16 MMX driver) | 116 | 46 | 70 | 0 |
-| S3M | st3play (Scream Tracker 3.21) | 22 | 1 | 21 | 0 |
+| S3M | st3play (Scream Tracker 3.21) | 22 | 10 | 12 | 0 |
 
 The same comparison on the XM, S3M and IT files outside the core corpus,
 mostly OpenMPT's and libxmp's test files, scored on sixth-octave spectra:
 
 | Format | Reference | Files | piste closer | Tied | libopenmpt closer |
 |---|---|---|---|---|---|
-| XM | ft2play | 142 | 84 | 58 | 0 |
-| S3M | st3play | 43 | 6 | 37 | 0 |
-| IT | it2play | 224 | 92 | 132 | 0 |
+| XM | ft2play | 142 | 86 | 56 | 0 |
+| S3M | st3play | 43 | 12 | 31 | 0 |
+| IT | it2play | 226 | 94 | 132 | 0 |
+
+A song that never ends plays on in the original players until their
+time limit; piste and libopenmpt are both scored up to the earlier of
+their own ends, so that both are judged on the same stretch.
 
 S3M AdLib instruments play on an emulated OPL2 chip, ported from
 st3play's, which matches st3play sample for sample. On OpenMPT's AdLib
@@ -63,7 +67,9 @@ Tracker's, so it is not used as a reference.)
 Like the trackers themselves, piste steps through IT, XM and S3M samples
 in 16.16 fixed point, from whole-hertz frequencies. IT notes and linear
 slides come from Impulse Tracker's own tables, and S3M samples are stepped
-at Scream Tracker's own Sound Blaster rate. So long notes stay in phase
+at Scream Tracker's own Sound Blaster rate, then played at the rate the
+card really ran at (in stereo about 1.2% slower than Scream Tracker
+counted on), with ticks of a whole number of its samples. So long notes stay in phase
 with the original players instead of drifting ahead. Schism Tracker's IT
 files play as Impulse Tracker plays them, whichever release saved them.
 
