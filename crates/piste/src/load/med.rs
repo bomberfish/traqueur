@@ -1825,8 +1825,9 @@ fn script_track(table: &[u8], speed: u8, hold: Option<(u8, u8)>, volume: bool, f
 }
 
 /// A synthetic or hybrid instrument's scripts: the level's, then the
-/// waveform's. `samples` is how many samples the file has.
-fn synth(script: &Script, samples: usize, rest: u16) -> Synth {
+/// waveform's. `samples` is how many samples the file has; no period is
+/// ever shorter than `shortest`.
+fn synth(script: &Script, samples: usize, rest: u16, shortest: u16) -> Synth {
     let hold = (script.hold != 0 && script.hold != 0xFF).then_some((script.hold, script.decay));
     let mut tracks = vec![
         script_track(&script.volume, script.volume_speed, hold, true, script.first, samples),
@@ -1859,7 +1860,7 @@ fn synth(script: &Script, samples: usize, rest: u16) -> Synth {
             }
         }
     }
-    Synth { tracks, periods: Vec::new(), period_range: (0, u16::MAX), rest }
+    Synth { tracks, periods: Vec::new(), period_range: (shortest, u16::MAX), rest }
 }
 
 /// `round(8363 * 2^(semitones / 12 + finetune / 96))`: the rate a sample
@@ -2117,7 +2118,8 @@ pub fn load(data: &[u8]) -> Result<Module> {
                 *entry = (played as u8, sample as u8);
             }
             if uses_instruments {
-                instrument.synth = mapping.script.as_ref().map(|script| synth(script, samples, rest));
+                let shortest = if hardware_mixing { 113 } else { 55 };
+                instrument.synth = mapping.script.as_ref().map(|script| synth(script, samples, rest, shortest));
                 instrument.global_volume = mapping.volume.min(64) * 2;
                 if mapping.hold != 0 {
                     instrument.volume_envelope = hold_envelope(mapping.hold, mapping.decay);
@@ -2707,7 +2709,7 @@ mod tests {
         ];
         let script = Script { volume, wave, volume_speed: 2, wave_speed: 3, hold: 3, decay: 9, first: 2 };
         // Waveforms 2 to 4 are in the file; the rest sample is 9.
-        let synth = synth(&script, 4, 9);
+        let synth = synth(&script, 4, 9, 113);
         use Step::*;
         assert_eq!(
             synth.tracks[0],
@@ -2730,12 +2732,12 @@ mod tests {
                 Mark(19), Wait(0), Mark(20), Wait(0), Mark(22), Restart { track: 0, step: 2 }, Mark(24), End,
             ]
         );
-        assert_eq!((synth.periods.len(), synth.rest), (0, 9));
+        assert_eq!((synth.periods.len(), synth.period_range, synth.rest), (0, (113, u16::MAX), 9));
 
         // Jumps that find nothing: within the track it ends; into the
         // other it does nothing. No hold without a hold time, nor with 255.
         let script = Script { volume: vec![0xFE, 0x7F, 0xFA, 0x7F], wave: vec![], hold: 255, ..script };
-        let synth = super::synth(&script, 4, 9);
+        let synth = super::synth(&script, 4, 9, 113);
         assert_eq!(synth.tracks[0], [Pace(2), Mark(0), Jump(u16::MAX), Mark(2), ArpeggioNote(0)]);
         assert_eq!(synth.tracks[1], [Pace(3)]);
     }
