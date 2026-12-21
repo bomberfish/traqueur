@@ -66,11 +66,15 @@ fn keyed(module: &Module, instrument: &Instrument, note: u8) -> Option<usize> {
 }
 
 /// The period of a note: `real` counts semitones from FastTracker's C-0,
-/// and finetune counts in sixteenths of a semitone, its low bits unused.
+/// and finetune in 128ths of a semitone.
 fn period_of(linear: bool, real: i32, finetune: i32) -> i32 {
     let real = real.max(0);
-    let fine = finetune >> 3;
-    if linear { (7680 - real * 64 - fine * 4).max(1) } else { fasttracker_period(real, fine * 8).max(1) }
+    if linear { (7680 - real * 64 - finetune / 2).max(1) } else { fasttracker_period(real, finetune).max(1) }
+}
+
+/// A sample's finetune as the channel takes it up.
+fn finetune_of(sample: &crate::module::Sample, quirks: Quirks) -> i8 {
+    if quirks.has(Quirk::FinetuneEighths) { sample.finetune & !7 } else { sample.finetune }
 }
 
 /// The pattern note nearest a period: the note an arpeggio or a glissando
@@ -760,6 +764,7 @@ impl Player {
     /// `envelopes` they start over.
     fn fasttracker_instrument(&mut self, song: &Song, channel: usize, number: usize, glide: bool, volume: bool, envelopes: bool) {
         let module = &song.module;
+        let quirks = self.quirks;
         let state = &self.channels[channel];
         let from_cell = state.cell.instrument != 0;
         let named = definition(module, number);
@@ -824,7 +829,7 @@ impl Player {
         state.sample = sample;
         // (A finetune set by `E5x` outlasts a glide.)
         if !glide || sample_changed {
-            state.finetune = module.samples[sample].finetune;
+            state.finetune = finetune_of(&module.samples[sample], quirks);
         }
         state.ft.transpose = module.samples[sample].relative_note;
     }
@@ -855,7 +860,7 @@ impl Player {
         if !glide {
             if let Some(sample) = sample {
                 state.ft.transpose = module.samples[sample].relative_note;
-                state.finetune = module.samples[sample].finetune;
+                state.finetune = finetune_of(&module.samples[sample], self.quirks);
             }
         }
         if glide && !sounding {
@@ -1262,6 +1267,19 @@ mod tests {
         peaks(&mut empty, 960 * 12);
         let (left, right) = peaks(&mut empty, 960 * 6 * 2);
         assert!(left < 1e-4 && right < 1e-4, "{left} {right}");
+    }
+
+    #[test]
+    fn finetune_in_eighths() {
+        // A finetune of 13 128ths of a semitone: FastTracker hears 8 of
+        // them; without the quirk all 13 count.
+        let mut module = song(vec![cell(61, 1)]);
+        module.samples[0].finetune = 13;
+        let mut ft2 = player(module.clone());
+        assert_eq!(periods(&mut ft2, 1), vec![4608 - 4]);
+        module.quirks.unset(Quirk::FinetuneEighths);
+        let mut fine = player(module);
+        assert_eq!(periods(&mut fine, 1), vec![4608 - 6]);
     }
 
     #[test]

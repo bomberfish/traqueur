@@ -660,7 +660,7 @@ fn decode_pcm(
 /// from the traces each leaves, and how loud that program mixed.
 /// FastTracker writes its name in the header, and so do ModPlug Tracker
 /// and others that copied it; they give themselves away in the details.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Origin {
     /// The `MAY_BE_*` and `SURE` flags below.
     flags: u16,
@@ -678,6 +678,8 @@ struct Origin {
     /// volume (0..=256).
     preamp: Option<u32>,
     global_volume: Option<u32>,
+    /// The FastTracker behaviours OpenMPT was told to follow, a bit each.
+    behaviours: Option<Vec<u8>>,
     /// What the instruments and samples have shown so far.
     instrument_kind: Option<u8>,
     sample_reserved: Option<u8>,
@@ -947,6 +949,7 @@ impl Origin {
                     b"SPA." => self.preamp = Some(value),
                     b"DGV." => self.global_volume = Some(value),
                     b"LSWV" if value != 0 => self.version = value,
+                    b"MSF." => self.behaviours = Some(field.to_vec()),
                     _ => {}
                 }
             }
@@ -962,10 +965,58 @@ impl Origin {
         }
     }
 
+    /// Whether OpenMPT plays the file with one of FastTracker's ways: bit
+    /// `bit` of its list of behaviours, which versions before 1.26 did not
+    /// store and which `learned` says when OpenMPT took up (before 1.26,
+    /// counted only in its compatible mode, or after, counted always).
+    fn openmpt_follows(&self, bit: usize, learned: (Option<u32>, Option<u32>)) -> bool {
+        let stored = |bit: usize| match &self.behaviours {
+            Some(bytes) => bytes.get(bit / 8).is_some_and(|byte| byte >> (bit % 8) & 1 != 0),
+            None => true,
+        };
+        let version = self.version;
+        // (Its compatible mode came in with 1.17.02.46.)
+        let compatible =
+            stored(0) && (version >= mpt_version(1, 0x17, 2, 0x46) || version == mpt_version(1, 0x17, 0, 0));
+        let mut follows = stored(bit);
+        if let (true, Some(since)) = (compatible && version < mpt_version(1, 0x26, 0, 0), learned.0) {
+            follows = version >= since;
+        }
+        if learned.1.is_some_and(|since| version < since) {
+            follows = false;
+        }
+        follows
+    }
+
     /// Sets the module's levels, quirks and the name of its tracker.
     fn apply(&self, module: &mut Module) {
         if self.madtracker || self.skale {
             module.quirks.unset(Quirk::ArpeggioCountsDown);
+        }
+        if self.version != 0 && !self.modplug() {
+            // OpenMPT plays its own files as the version that saved them
+            // did, without the FastTracker quirks it had yet to learn.
+            let before = |version| (Some(version), None);
+            let after = |version| (None, Some(version));
+            let learned = [
+                (Quirk::ArpeggioCountsDown, 51, before(mpt_version(1, 0x17, 3, 2))),
+                (Quirk::ArpeggioTableOverrun, 51, before(mpt_version(1, 0x17, 3, 2))),
+                (Quirk::RetriggerFirstTick, 52, before(mpt_version(1, 0x17, 3, 2))),
+                (Quirk::DelayedNoteRetriggers, 59, before(mpt_version(1, 0x18, 0, 0))),
+                (Quirk::EnvelopePositionNeedsSustain, 60, before(mpt_version(1, 0x18, 0, 0))),
+                (Quirk::PanSlideZero, 62, before(mpt_version(1, 0x18, 1, 0))),
+                (Quirk::LoopRestartsNextPattern, 63, before(mpt_version(1, 0x18, 2, 1))),
+                (Quirk::FrequencyWraps, 73, before(mpt_version(1, 0x22, 3, 1))),
+                (Quirk::FinetuneEighths, 76, before(mpt_version(1, 0x22, 7, 0x19))),
+                (Quirk::TremoloRampFollowsVibrato, 88, after(mpt_version(1, 0x27, 0, 0x37))),
+                (Quirk::PanEnvelopeSticks, 92, after(mpt_version(1, 0x28, 0, 9))),
+                (Quirk::GlideArrivesFromBelow, 111, after(mpt_version(1, 0x30, 0, 0x40))),
+            ];
+            for (quirk, bit, since) in learned {
+                if !self.openmpt_follows(bit, since) {
+                    module.quirks.unset(quirk);
+                }
+            }
         }
         if self.modplug() {
             module.quirks = super::modplug_quirks(Format::Xm);
@@ -1774,6 +1825,38 @@ mod tests {
         assert_eq!((module.pan_law, module.tracker.as_str()), (PanLaw::Linear, "OpenMPT 1.20.00.39"));
         let module = load(&signed(b"plain title         ", b"OpenMPT 1.24.00.16  ", 0, 0, &[])).unwrap();
         assert_eq!(module.pan_law, PanLaw::EqualPower);
+    }
+
+    #[test]
+    fn openmpt_files_play_as_their_version_did() {
+        // OpenMPT 1.20 had FastTracker's arpeggio and retriggering, but not
+        // yet its coarse finetune, its wrapping pitch, or what it learned
+        // after 1.26.
+        let module = load(&signed(b"plain title         ", b"OpenMPT 1.20.00.39  ", 0, 0, &[])).unwrap();
+        for quirk in [Quirk::ArpeggioCountsDown, Quirk::DelayedNoteRetriggers, Quirk::LoopRestartsNextPattern] {
+            assert!(module.quirks.has(quirk), "{quirk:?}");
+        }
+        let unlearned = [Quirk::FinetuneEighths, Quirk::FrequencyWraps, Quirk::PanEnvelopeSticks, Quirk::GlideArrivesFromBelow];
+        for quirk in unlearned {
+            assert!(!module.quirks.has(quirk), "{quirk:?}");
+        }
+        // Later versions store the list, a bit for each: here only the
+        // compatible mode and FastTracker's finetune (bit 76).
+        let mut tail = b"STPM".to_vec();
+        let mut bits = [0u8; 17];
+        bits[0] = 1;
+        bits[76 / 8] |= 1 << (76 % 8);
+        for (code, value) in [(b"VWSL", &0x0131_0600u32.to_le_bytes()[..]), (b".FSM", &bits[..])] {
+            tail.extend(code);
+            tail.extend((value.len() as u16).to_le_bytes());
+            tail.extend(value);
+        }
+        let module = load(&signed(b"plain title         ", b"OpenMPT 1.31.06.00  ", 0, 0, &tail)).unwrap();
+        assert!(module.quirks.has(Quirk::FinetuneEighths));
+        assert!(!module.quirks.has(Quirk::ArpeggioCountsDown) && !module.quirks.has(Quirk::PanEnvelopeSticks));
+        // FastTracker's own files keep every quirk.
+        let module = load(&signed(b"plain title         ", b"FastTracker v2.00   ", 0, 5, &[])).unwrap();
+        assert_eq!(module.quirks, Quirks::of(Format::Xm));
     }
 
     #[test]

@@ -110,10 +110,13 @@ pub enum Quirk {
     /// FastTracker: a period slid below its lowest octave wraps round to
     /// high pitches rather than falling silent.
     FrequencyWraps,
+    /// FastTracker: a sample's finetune counts only in eighths of its
+    /// steps, sixteen to the semitone.
+    FinetuneEighths,
 }
 
 impl Quirk {
-    pub const ALL: [Quirk; 30] = [
+    pub const ALL: [Quirk; 31] = [
         Quirk::VblankTiming,
         Quirk::VblankSuspect,
         Quirk::TempoOnSecondTick,
@@ -144,6 +147,7 @@ impl Quirk {
         Quirk::RetriggerFirstTick,
         Quirk::ArpeggioCountsDown,
         Quirk::FrequencyWraps,
+        Quirk::FinetuneEighths,
     ];
 
     /// A short name for display.
@@ -179,6 +183,7 @@ impl Quirk {
             Quirk::RetriggerFirstTick => "Rxy first-tick rules",
             Quirk::ArpeggioCountsDown => "arpeggio counts down",
             Quirk::FrequencyWraps => "pitch wraps round",
+            Quirk::FinetuneEighths => "coarse finetune",
         }
     }
 }
@@ -218,6 +223,7 @@ impl Quirks {
                 Quirk::RetriggerFirstTick,
                 Quirk::ArpeggioCountsDown,
                 Quirk::FrequencyWraps,
+                Quirk::FinetuneEighths,
             ],
             Format::It => &[
                 Quirk::WholeHertz,
