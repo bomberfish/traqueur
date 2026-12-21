@@ -75,6 +75,19 @@ fn residual() -> &'static [f32] {
     })
 }
 
+/// The correction laid out by where in an output frame the step falls:
+/// for each of `OVERSAMPLE + 1` phases, the `2 * HALF` values the frames
+/// after it take, in order.
+fn phases() -> &'static [[f32; 2 * HALF]] {
+    static TABLE: OnceLock<Vec<[f32; 2 * HALF]>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let table = residual();
+        (0..=OVERSAMPLE)
+            .map(|phase| std::array::from_fn(|tap| table[(tap * OVERSAMPLE + phase).min(table.len() - 1)]))
+            .collect()
+    })
+}
+
 /// A voice's Paula channel: the value being held and the corrections
 /// already laid down for output still to come.
 #[derive(Clone, Copy, Debug, Default)]
@@ -89,7 +102,7 @@ impl Channel {
     /// 16-bit sample values. Returns the frames produced before the wave
     /// ran out; the output lags the position by `HALF` frames.
     pub fn render(&mut self, wave: &Wave, cursor: &mut Cursor, out: &mut [f32]) -> usize {
-        let table = residual();
+        let phases = phases();
         let looping = wave.loops();
         let limit = (if looping { wave.loop_end } else { wave.end } as u64) << FRAC_BITS;
         let loop_start = (wave.loop_start as u64) << FRAC_BITS;
@@ -131,9 +144,14 @@ impl Channel {
                     let phase = ((1.0 - offset) * OVERSAMPLE as f64) as usize;
                     // The step lands between frames `at` and `at + 1`; the
                     // next frames take the ideal step through `hold`.
-                    for tap in 0..2 * HALF {
-                        let index = (tap * OVERSAMPLE + phase).min(table.len() - 1);
-                        self.ring[(self.at + 1 + tap) % RING] += step * table[index];
+                    let correction = &phases[phase.min(OVERSAMPLE)];
+                    let first = (self.at + 1) % RING;
+                    let (head, tail) = correction.split_at((RING - first).min(2 * HALF));
+                    for (slot, value) in self.ring[first..].iter_mut().zip(head) {
+                        *slot += step * value;
+                    }
+                    for (slot, value) in self.ring.iter_mut().zip(tail) {
+                        *slot += step * value;
                     }
                     self.hold = value;
                 }
