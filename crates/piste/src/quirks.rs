@@ -75,10 +75,38 @@ pub enum Quirk {
     /// Settled when the song is prepared: switching quirks off in the
     /// player does not undo it.
     ModPlugPingPong,
+    /// FastTracker: a panning envelope that reaches its sustain point
+    /// while the key is still down stays there for good.
+    PanEnvelopeSticks,
+    /// FastTracker: a delayed cell (`EDx`) starts the envelopes over
+    /// whatever it holds: with no note the last one plays again, and a
+    /// key-off releases nothing.
+    DelayedNoteRetriggers,
+    /// FastTracker: a glide in the volume column beside a `3xx` counts
+    /// double, and the `3xx` not at all.
+    DoubledVolumeGlide,
+    /// FastTracker: a volume-column pan slide left by 0 goes hard left.
+    PanSlideZero,
+    /// FastTracker: `Lxx` moves the panning envelope only if the volume
+    /// envelope has a sustain point.
+    EnvelopePositionNeedsSustain,
+    /// FastTracker: the tremolo's ramp is a triangle whose direction
+    /// depends on where the vibrato is.
+    TremoloRampFollowsVibrato,
+    /// FastTracker: an arpeggio on a row of sixteen ticks or more reads
+    /// past the end of its table.
+    ArpeggioTableOverrun,
+    /// FastTracker: a glide that came up to its note from below treats
+    /// later glides to that note as coming from above.
+    GlideArrivesFromBelow,
+    /// FastTracker: on a row's first tick `Rxy` counts oddly: an
+    /// instrument number sets its count back, and a volume in the volume
+    /// column holds it off.
+    RetriggerFirstTick,
 }
 
 impl Quirk {
-    pub const ALL: [Quirk; 19] = [
+    pub const ALL: [Quirk; 28] = [
         Quirk::VblankTiming,
         Quirk::VblankSuspect,
         Quirk::TempoOnSecondTick,
@@ -98,6 +126,15 @@ impl Quirk {
         Quirk::ModPlugOscillators,
         Quirk::ModPlugPeriods,
         Quirk::ModPlugPingPong,
+        Quirk::PanEnvelopeSticks,
+        Quirk::DelayedNoteRetriggers,
+        Quirk::DoubledVolumeGlide,
+        Quirk::PanSlideZero,
+        Quirk::EnvelopePositionNeedsSustain,
+        Quirk::TremoloRampFollowsVibrato,
+        Quirk::ArpeggioTableOverrun,
+        Quirk::GlideArrivesFromBelow,
+        Quirk::RetriggerFirstTick,
     ];
 
     /// A short name for display.
@@ -122,6 +159,15 @@ impl Quirk {
             Quirk::ModPlugOscillators => "modplug vibrato",
             Quirk::ModPlugPeriods => "modplug periods",
             Quirk::ModPlugPingPong => "modplug ping-pong",
+            Quirk::PanEnvelopeSticks => "pan envelope sticks",
+            Quirk::DelayedNoteRetriggers => "delayed notes retrigger",
+            Quirk::DoubledVolumeGlide => "Mx doubles beside 3xx",
+            Quirk::PanSlideZero => "pan slide by 0 goes left",
+            Quirk::EnvelopePositionNeedsSustain => "Lxx spares the pan envelope",
+            Quirk::TremoloRampFollowsVibrato => "tremolo ramp follows vibrato",
+            Quirk::ArpeggioTableOverrun => "arpeggio past 16 ticks",
+            Quirk::GlideArrivesFromBelow => "glide sticks above",
+            Quirk::RetriggerFirstTick => "Rxy first-tick rules",
         }
     }
 }
@@ -147,7 +193,19 @@ impl Quirks {
                 Quirk::LoopAfterDelaySkipsRow,
             ],
             Format::S3m => &[Quirk::SharedEffectMemory],
-            Format::Xm => &[Quirk::LoopAfterDelaySkipsRow, Quirk::LoopRestartsNextPattern],
+            Format::Xm => &[
+                Quirk::LoopAfterDelaySkipsRow,
+                Quirk::LoopRestartsNextPattern,
+                Quirk::PanEnvelopeSticks,
+                Quirk::DelayedNoteRetriggers,
+                Quirk::DoubledVolumeGlide,
+                Quirk::PanSlideZero,
+                Quirk::EnvelopePositionNeedsSustain,
+                Quirk::TremoloRampFollowsVibrato,
+                Quirk::ArpeggioTableOverrun,
+                Quirk::GlideArrivesFromBelow,
+                Quirk::RetriggerFirstTick,
+            ],
             Format::It => &[
                 Quirk::WholeHertz,
                 Quirk::EmptyKeySwallowsCell,

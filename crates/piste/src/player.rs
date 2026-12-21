@@ -7,6 +7,7 @@
 //! module's flags.
 
 mod effects;
+mod fasttracker;
 mod impulse;
 mod synth;
 mod voice;
@@ -143,6 +144,8 @@ struct Channel {
     active_macro: u8,
     /// A slide that carries on from row to row (synthetic formats).
     auto_slide: synth::AutoSlide,
+    /// What FastTracker keeps for the channel.
+    ft: fasttracker::State,
     /// Level for the interface's meters.
     level: [f32; 2],
 }
@@ -474,6 +477,12 @@ impl Player {
             }
         }
         self.voices = (0..module.channels + BACKGROUND_VOICES).map(|_| Voice::default()).collect();
+        if module.format == Format::Xm {
+            // A FastTracker channel's voice is the channel's for good.
+            for voice in self.voices.iter_mut().take(module.channels) {
+                voice.prime_fasttracker();
+            }
+        }
         self.order = order.min(module.orders.len().saturating_sub(1));
         self.row = row;
         self.settle_order(module);
@@ -1411,6 +1420,9 @@ impl Player {
         let separation = self.separation * module.pan_separation as f32 / 128.0;
         for index in 0..self.voices.len() {
             if !self.voices[index].active {
+                if module.format == Format::Xm && index < self.channels.len() {
+                    self.voices[index].fasttracker_idle(module, self.quirks);
+                }
                 continue;
             }
             {
@@ -1442,8 +1454,13 @@ impl Player {
                 // late, and its envelope switches (`S77`..`S7C`) overrule
                 // the instrument's own.
                 let released = if fasttracker { voice.key_off } else { voice.was_key_off };
+                // (FastTracker's envelopes and fade are worked out apart.)
+                if fasttracker {
+                    let sounding = !voice.dying || !voice.foreground;
+                    (envelope_volume, envelope_pan) = voice.fasttracker_envelopes(instrument, sounding, self.quirks);
+                }
                 let runs = |envelope: &crate::module::Envelope, switched_on: bool| {
-                    switched_on && (envelope.enabled || !fasttracker) && !envelope.points.is_empty()
+                    switched_on && !fasttracker && !envelope.points.is_empty()
                 };
                 // Switched off, an Impulse Tracker envelope does not go
                 // away: it stops where it is and goes on being applied
@@ -1484,7 +1501,7 @@ impl Player {
                         pitch_semitones = (value as f64 - 32.0) * 0.5;
                     }
                 }
-                if voice.fading {
+                if voice.fading && !fasttracker {
                     voice.fade -= instrument.fadeout as i32;
                 }
             }
@@ -1493,11 +1510,14 @@ impl Player {
             }
             voice.fade -= voice.audition_fade;
             // Impulse Tracker's fade level counts only while fading: a
-            // note taken out of its fade is back at full level.
-            let fade = if module.format == Format::It && !voice.fading { 65536 } else { voice.fade };
+            // note taken out of its fade is back at full level. The same
+            // goes for a FastTracker channel, whose faded note also plays
+            // on unheard, for a later row to bring back.
+            let lasting = module.format == Format::Xm && voice.foreground;
+            let fade = if (module.format == Format::It || lasting) && !voice.fading { 65536 } else { voice.fade };
             if fade <= 0 {
                 voice.fade = 0;
-                voice.dying = true;
+                voice.dying |= !lasting;
             }
             voice.was_key_off = voice.key_off;
 
@@ -1513,7 +1533,8 @@ impl Player {
             // the song counts its periods.
             let vibrato = voice.auto_vibrato(module.format, sample);
             if vibrato != 0.0 {
-                period = self.transpose(module, period, -vibrato / 64.0);
+                // (FastTracker's is a plain addition to the period.)
+                period = if module.format == Format::Xm { period + vibrato } else { self.transpose(module, period, -vibrato / 64.0) };
             }
             let period = if linear || self.hertz(module) { period } else { period.max(1.0) };
             let frequency = self.frequency(module, period, voice.c5_speed) * self.pitch_factor;
@@ -1725,6 +1746,15 @@ mod tests {
                     cells.resize(64, Cell::default());
                     let mut module = module(format, cells);
                     module.linear_slides = linear;
+                    if format == Format::Xm {
+                        // FastTracker plays samples only through instruments.
+                        module.use_instruments = true;
+                        let mut instrument = crate::module::Instrument::default();
+                        for (index, entry) in instrument.keymap.iter_mut().enumerate() {
+                            *entry = (index as u8 + 1, 1);
+                        }
+                        module.instruments.push(instrument);
+                    }
                     let mut player = Player::new(Song::new(module), 48_000);
                     player.set_amiga(Amiga::Off);
                     crossings(&render(&mut player, 48_000).0) as f64

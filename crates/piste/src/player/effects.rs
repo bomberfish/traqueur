@@ -261,6 +261,9 @@ impl Player {
         let format = module.format;
         let scream = matches!(format, Format::S3m | Format::It);
         let quirks = self.quirks;
+        if format == Format::Xm {
+            return self.fasttracker_row(song, channel, cell);
+        }
         let cell = if format == Format::It { self.impulse_cell(module, channel, cell) } else { cell };
         let state = &mut self.channels[channel];
         state.cell = cell;
@@ -384,7 +387,7 @@ impl Player {
     }
 
     /// What a channel's effect does on the first tick of its row.
-    fn first_tick(&mut self, song: &Song, channel: usize) {
+    pub(super) fn first_tick(&mut self, song: &Song, channel: usize) {
         let module = &song.module;
         let format = module.format;
         let scream = matches!(format, Format::S3m | Format::It);
@@ -724,6 +727,9 @@ impl Player {
         let rule = self.slides(module);
         let tick = self.tick;
         let glide = if format == Format::It { super::impulse::glide } else { tone_porta };
+        if format == Format::Xm {
+            return self.fasttracker_tick(song, channel);
+        }
 
         let delay = self.channels[channel].delay;
         if delay != 0 {
