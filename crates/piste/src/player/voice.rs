@@ -55,6 +55,12 @@ impl EnvelopeCursor {
 }
 
 impl EnvelopeCursor {
+    /// The value last read from an Impulse Tracker envelope that is not
+    /// moving, or `None` if it has not been read at all.
+    pub fn held(&self, envelope: &Envelope) -> Option<f32> {
+        (self.tick > 0 && !envelope.points.is_empty()).then(|| value_at(envelope, self.tick - 1))
+    }
+
     /// Impulse Tracker's envelope clock. `tick` is the position the next
     /// tick will read. While the key is held the sustain loop is all there
     /// is; after that the envelope's own loop takes over, and a position

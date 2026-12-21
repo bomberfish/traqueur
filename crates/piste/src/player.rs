@@ -1382,6 +1382,12 @@ impl Player {
                 let runs = |envelope: &crate::module::Envelope, switched_on: bool| {
                     switched_on && (envelope.enabled || !fasttracker) && !envelope.points.is_empty()
                 };
+                // Switched off, an Impulse Tracker envelope does not go
+                // away: it stops where it is and goes on being applied
+                // (unless it never started).
+                let paused = |envelope: &crate::module::Envelope, cursor: &EnvelopeCursor| {
+                    if fasttracker || !envelope.enabled { None } else { cursor.held(envelope) }
+                };
                 if runs(&instrument.volume_envelope, voice.volume_envelope_on) {
                     let (value, ended) = voice.volume_envelope.step(&instrument.volume_envelope, released, fasttracker);
                     envelope_volume = value / 64.0;
@@ -1394,13 +1400,21 @@ impl Player {
                             voice.fade = 0;
                         }
                     }
+                } else if let Some(value) = paused(&instrument.volume_envelope, &voice.volume_envelope) {
+                    envelope_volume = value / 64.0;
                 }
                 if runs(&instrument.panning_envelope, voice.panning_envelope_on) {
                     let (value, _) = voice.panning_envelope.step(&instrument.panning_envelope, released, fasttracker);
                     envelope_pan = (value - 32.0) as i32;
+                } else if let Some(value) = paused(&instrument.panning_envelope, &voice.panning_envelope) {
+                    envelope_pan = (value - 32.0) as i32;
                 }
-                if runs(&instrument.pitch_envelope, voice.pitch_envelope_on) {
-                    let (value, _) = voice.pitch_envelope.step(&instrument.pitch_envelope, released, fasttracker);
+                let pitch = if runs(&instrument.pitch_envelope, voice.pitch_envelope_on) {
+                    Some(voice.pitch_envelope.step(&instrument.pitch_envelope, released, fasttracker).0)
+                } else {
+                    paused(&instrument.pitch_envelope, &voice.pitch_envelope)
+                };
+                if let Some(value) = pitch {
                     if instrument.pitch_envelope.filter {
                         filter_scale = value / 64.0;
                     } else {
@@ -2012,6 +2026,31 @@ mod tests {
         assert_eq!(player.global_volume, 128);
         run(&mut player, 6);
         assert_eq!(player.global_volume, 64);
+    }
+
+    #[test]
+    fn switching_an_impulse_tracker_envelope_off_stops_it_where_it_is() {
+        use crate::module::{Envelope, EnvelopePoint, Instrument};
+        // A volume envelope falling to nothing; S77 on the second row.
+        let mut cells = vec![note(61), effect(19, 0x77)];
+        cells.resize(4, Cell::default());
+        let envelope = Envelope {
+            enabled: true,
+            points: vec![EnvelopePoint { tick: 0, value: 64 }, EnvelopePoint { tick: 16, value: 0 }],
+            ..Envelope::default()
+        };
+        let instrument = Instrument { volume_envelope: envelope, ..Instrument::default() };
+        let mut player = Player::new(Song::new(with_instrument(module(Format::It, cells), instrument)), 48_000);
+        run(&mut player, 1);
+        let full = player.voices[0].gains.target_left;
+        run(&mut player, 6);
+        let (position, level) = (player.voices[0].volume_envelope.tick, player.voices[0].gains.target_left);
+        // Six ticks were read; the sixth value, 44 of 64, is what holds.
+        assert_eq!(position, 6);
+        assert!((level / full - 44.0 / 64.0).abs() < 0.001);
+        run(&mut player, 8);
+        assert_eq!(player.voices[0].volume_envelope.tick, position);
+        assert_eq!(player.voices[0].gains.target_left, level);
     }
 
     #[test]
