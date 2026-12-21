@@ -42,8 +42,9 @@ How each format is scored:
     libopenmpt. libopenmpt keeps a PC clock, not the Amiga's, and drifts
     out of step within seconds.
   - A second set of 34 files, OpenMPT's ProTracker tests and Aminet
-    songs, was scored the same way. piste is closer on 33 and tied on
-    one; 31 of the 34 score 0.95 or more, against 2 with libopenmpt.
+    songs, was scored the same way. piste is closer on 32 and tied on
+    two, where both players score 0.99 or more; 31 of the 34 score 0.95
+    or more with piste, against 2 with libopenmpt.
     The clone renders them with 128 KB samples, as piste plays them.
   - The ProTracker behaviour this covers includes per-channel finetune,
     its vibrato table worked in whole periods, glide targets that stick,
@@ -146,10 +147,10 @@ two minutes of each song, at these speeds:
 
 | Format | Times real time |
 |---|---|
-| MOD | 820 (950 with Amiga emulation) |
-| XM | 1,900 |
-| IT | 1,200 |
-| S3M | 3,800 |
+| MOD | 1,300 |
+| XM | 2,400 |
+| IT | 1,300 to 1,450 (it varies from run to run) |
+| S3M | 3,900 |
 
 The slowest single song, a many-channel MOD, still renders at 520 times
 real time.
