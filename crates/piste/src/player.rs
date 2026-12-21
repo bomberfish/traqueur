@@ -473,7 +473,7 @@ impl Player {
             }
             let count = (self.frames_left as usize).min(frames - produced).min(CHUNK);
             self.mix(&song, &mut left[produced..produced + count], &mut right[produced..produced + count], taps.as_deref_mut(), produced, frames);
-            if self.amiga != Amiga::Off && song.module.format == Format::Mod {
+            if self.amiga != Amiga::Off && song.module.amiga {
                 self.amiga_output.process(
                     self.amiga,
                     self.led_filter,
@@ -499,7 +499,7 @@ impl Player {
     ) {
         let count = left.len();
         let channels = song.module.channels;
-        let paula = self.amiga != Amiga::Off && song.module.format == Format::Mod;
+        let paula = self.amiga != Amiga::Off && song.module.amiga;
         let scratch = &mut self.scratch[..count];
         for voice in self.voices.iter_mut().filter(|voice| voice.active) {
             let Some(prepared) = song.waves.get(voice.sample) else {
@@ -1536,7 +1536,9 @@ mod tests {
     fn paula_plays_the_same_note_as_a_staircase() {
         let mut cells = vec![note(61)];
         cells.resize(64, Cell::default());
-        let song = Song::new(module(Format::Mod, cells));
+        let mut module = module(Format::Mod, cells);
+        module.amiga = true;
+        let song = Song::new(module);
         let render_with = |amiga: Amiga| {
             let mut player = Player::new(song.clone(), 48_000);
             player.set_amiga(amiga);

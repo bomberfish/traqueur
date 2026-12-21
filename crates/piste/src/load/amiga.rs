@@ -538,6 +538,9 @@ fn load_signed(data: &[u8]) -> Result<Module> {
         && matches!(&magic, b"M.K." | b"M!K!" | b"M&K!" | b"N.T." | b"FLT4")
         && only_amiga_notes
         && !has_zero_loop_length;
+    // Files with a channel count in their signature came from PC trackers.
+    let generic = magic.ends_with(b"CHN") || magic.ends_with(b"CH") || magic.ends_with(b"CN") || magic.starts_with(b"TDZ");
+    module.amiga = only_amiga_notes && !generic;
     module.warnings = warnings;
     let long_samples = module.samples.iter().any(|sample| sample.data.len() > 65535);
     if matches!(&magic, b"M.K." | b"M!K!") && slow_tempos && !surely_cia && !long_samples {
@@ -891,6 +894,7 @@ fn load_soundtracker(data: &[u8]) -> Result<Module> {
     module.initial_tempo = initial_tempo;
     module.global_volume = 128;
     module.amiga_limits = true;
+    module.amiga = true;
     module.warnings = warnings;
     Ok(module)
 }

@@ -16,6 +16,9 @@ fn main() {
     let run = |tapped: bool| {
         let mut player = Player::new(song.clone(), rate);
         player.set_repeat(true);
+        if std::env::var_os("NO_AMIGA").is_some() {
+            player.set_amiga(piste::Amiga::Off);
+        }
         let (mut left, mut right) = (vec![0f32; block], vec![0f32; block]);
         let mut taps = vec![0f32; channels * block];
         let started = Instant::now();

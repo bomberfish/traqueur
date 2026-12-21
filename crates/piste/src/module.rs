@@ -320,6 +320,8 @@ pub struct Module {
     pub fast_volume_slides: bool,
     /// Periods are clamped to the Amiga's range (ProTracker, S3M's flag).
     pub amiga_limits: bool,
+    /// Music for the Amiga's own sound chip, which the player can imitate.
+    pub amiga: bool,
     /// The quirks of the tracker that made the file.
     pub quirks: crate::quirks::Quirks,
     /// Pattern highlighting hints.
@@ -364,6 +366,7 @@ impl Module {
             compatible_gxx: false,
             fast_volume_slides: false,
             amiga_limits: false,
+            amiga: false,
             quirks: crate::quirks::Quirks::of(format),
             rows_per_beat: 4,
             rows_per_measure: 16,

@@ -1,0 +1,161 @@
+# traqueur
+
+A tracker module player: a pattern view that follows the music, an
+oscilloscope for every channel, and a replayer written from scratch in
+safe Rust.
+
+Built with [GPUI](https://www.gpui.rs). Runs on macOS, Linux (Wayland and
+X11) and Windows.
+
+## Building
+
+```sh
+cargo run --release             # the player
+cargo run --release -- song.xm  # open files or folders straight away
+cargo test --workspace
+```
+
+There is nothing to install besides a Rust toolchain: no C libraries, no
+build script. On Linux the usual GPUI packages are needed (Vulkan, a font
+stack, ALSA headers for audio).
+
+## What it plays
+
+The replayer is `piste`, a crate in this repository (`crates/piste`): no
+dependencies, `#![forbid(unsafe_code)]`, and fast enough to render a
+module several hundred to a few thousand times faster than real time.
+
+FORMATS
+
+Files packed with PowerPacker, XPK (SQSH) or MMCMP are unpacked on the
+way in.
+
+Playback is checked against libopenmpt, file by file: the same rows at
+the same moments, and the same sound. Nothing of libopenmpt is linked or
+shipped; it is the yardstick during development, no more.
+
+### Tracker quirks
+
+Every tracker had habits that music written in it came to depend on:
+ProTracker changes tempo a tick late, Scream Tracker shares one memory
+between effects, FastTracker restarts the next pattern on the row of a
+stray `E60`, ModPlug mixed louder. `piste` works out which tracker made a
+file and plays it that tracker's way. The info pane lists the quirks in
+force, and `audio.quirks = false` (or the switch in settings) plays every
+file by the plain rules of its format instead.
+
+### Amiga sound
+
+MOD files are played through an emulation of the Amiga's sound chip,
+which held each sample value until the next rather than smoothing between
+them; much of how these files are meant to sound is in those hard edges.
+`audio.amiga` chooses the machine: `a1200` (the default, brighter),
+`a500` (with that machine's fixed low-pass) or `off` (ordinary
+interpolation). The LED filter follows the music's `E0x` commands.
+
+## Using it
+
+Drop files or folders on the window, or open them with the keys below.
+Click a channel's oscilloscope or header to mute it, right-click to solo.
+Drag on the overview strip to seek and on the volume bar to set the
+level. Click a sample or instrument in the details pane to hear it.
+
+| Key | |
+| --- | --- |
+| `space` | play / pause |
+| `.` | stop |
+| `n` `p` | next / previous song |
+| `←` `→` | seek 5 seconds |
+| `shift-←` `shift-→` | previous / next order |
+| `↑` `↓` | volume |
+| `r` | repeat: off, playlist, song |
+| `s` | shuffle |
+| `1`…`0` | mute channels 1–10; `u` unmutes all |
+| `[` `]` | tempo; `-` `=` pitch; `backspace` resets both |
+| `v` | channel oscilloscopes |
+| `cmd-b` `cmd-i` | playlist pane, details pane |
+| `cmd-o` `cmd-shift-o` | open files, open a folder |
+| `cmd-e` | export the song as a WAV file |
+| `cmd-t` `cmd-shift-t` | next / previous theme |
+| `cmd-=` `cmd--` | text size |
+| `cmd-,` | settings |
+| `?` | help |
+
+`cmd` is `ctrl` on Linux and Windows.
+
+## Configuration
+
+Settings live in `$XDG_CONFIG_HOME/traqueur/config.toml` (`~/.config` by
+default) and are written back when changed in the app. Everything is
+optional.
+
+```toml
+[ui]
+theme = "traqueur"       # see below
+font = "Berkeley Mono"   # the bundled font; any installed family works
+font_size = 12
+line_height = 1.4
+padding = 4
+radius = 0
+square_corners = true
+smooth_scroll = true
+channel_colours = false
+hex_rows = false
+fps_meter = false
+
+[audio]
+volume = 1.0
+interpolation = "sinc"   # nearest, linear, cubic, sinc
+separation = 100         # stereo separation, 0 (mono) to 200
+ramping = true           # smooth volume changes to avoid clicks
+quirks = true            # imitate each tracker's habits
+amiga = "a1200"          # a500, a1200, off
+
+[playback]
+repeat = "off"           # off, all, one
+shuffle = false
+restore_session = true
+
+[colors]                 # override single colours of the current theme
+accent = "#ff8800"
+```
+
+Themes: `traqueur` (white on black, the default), `kanagawa`,
+`gruvbox-dark`, `gruvbox-light`, `catppuccin-mocha`, `tokyo-night`,
+`nord`, `dracula`, `solarized-dark`, `one-dark`, and a set after the
+trackers themselves: `fasttracker`, `impulse`, `protracker`,
+`screamtracker`, `openmpt`, `milkytracker`, `renoise`. Define your own
+under `[themes.<name>]` with the same keys as `[colors]`.
+
+## How it is put together
+
+```
+crates/piste     the replayer: loaders, sequencer, mixer
+src/audio        the engine: a render thread feeding the sound card
+src/ui           the window: pattern, oscilloscopes, panes
+```
+
+A render thread runs `piste` a little ahead of the sound card and pushes
+audio through a lock-free ring to the output callback. Alongside the
+audio it records where the song was at each moment and what each channel
+was playing, stamped with frame numbers; the interface reads those back
+at the frame now leaving the speakers, so the pattern cursor and the
+oscilloscopes show what is being heard, not what was last computed.
+
+Each channel's oscilloscope is the channel's own signal, tapped inside
+the mixer as the song is rendered (one mono plane per channel), so it
+costs almost nothing. Traces are locked to the waveform's own period by
+correlation, with sub-sample precision, which is what keeps them still.
+
+### Developing
+
+In debug builds, `TRAQUEUR_DEBUG` drives the interface without input
+events, for screenshots: a comma-separated list of `settings`, `help`,
+`tab:samples`, `tab:instruments`, `tab:message`, `seek:<seconds>`,
+`pause`, `mute:<channel>`, `solo:<channel>`, `theme:<name>`, `unload`,
+applied `TRAQUEUR_DEBUG_AT` thirtieths of a second after launch
+(default 90). Point `XDG_CONFIG_HOME` at a scratch directory to leave
+your own settings alone.
+
+`cargo run --release --example probe -- song.mod` measures how fast
+`piste` renders a file.
