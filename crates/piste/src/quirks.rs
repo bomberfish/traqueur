@@ -103,10 +103,14 @@ pub enum Quirk {
     /// instrument number sets its count back, and a volume in the volume
     /// column holds it off.
     RetriggerFirstTick,
+    /// ProTracker: an instrument number without a note swaps in the new
+    /// sample only when the playing one reaches the end of its loop, and
+    /// brings a stopped channel's looped sample back to life.
+    SampleSwap,
 }
 
 impl Quirk {
-    pub const ALL: [Quirk; 28] = [
+    pub const ALL: [Quirk; 29] = [
         Quirk::VblankTiming,
         Quirk::VblankSuspect,
         Quirk::TempoOnSecondTick,
@@ -135,6 +139,7 @@ impl Quirk {
         Quirk::ArpeggioTableOverrun,
         Quirk::GlideArrivesFromBelow,
         Quirk::RetriggerFirstTick,
+        Quirk::SampleSwap,
     ];
 
     /// A short name for display.
@@ -168,6 +173,7 @@ impl Quirk {
             Quirk::ArpeggioTableOverrun => "arpeggio past 16 ticks",
             Quirk::GlideArrivesFromBelow => "glide sticks above",
             Quirk::RetriggerFirstTick => "Rxy first-tick rules",
+            Quirk::SampleSwap => "sample swap at loop end",
         }
     }
 }
@@ -188,6 +194,7 @@ impl Quirks {
         let list: &[Quirk] = match format {
             Format::Mod => &[
                 Quirk::TempoOnSecondTick,
+                Quirk::SampleSwap,
                 Quirk::NoSlideMemory,
                 Quirk::DelayBreakSkipsRow,
                 Quirk::LoopAfterDelaySkipsRow,

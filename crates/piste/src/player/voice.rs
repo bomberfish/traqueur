@@ -152,6 +152,12 @@ pub(super) struct Voice {
     pub filter: Filter,
     /// The voice as an Amiga sound channel, when Paula is being imitated.
     pub paula: crate::paula::Channel,
+    /// ProTracker: the sample to take over when this one's loop ends.
+    pub swap: Option<usize>,
+    /// Frames to go until it does, when that falls in this chunk.
+    pub swap_due: u32,
+    /// How far past the old sample's end the cursor will then be.
+    pub swap_past: u64,
 
     pub period: i32,
     pub arpeggio: i32,

@@ -223,6 +223,23 @@ pub struct Player {
     audition: Option<usize>,
 }
 
+/// Puts a voice's pending sample in place, `past` (in fixed-point frames)
+/// beyond where the old one's loop or data ended: the new sample plays
+/// from its own loop, or not at all if it has none.
+fn swap_in(song: &Song, voice: &mut Voice, past: u64) {
+    let Some(next) = voice.swap.take() else { return };
+    voice.sample = next;
+    voice.swap_due = 0;
+    match song.waves.get(next).map(|prepared| &prepared.main) {
+        Some(new) if new.loops() => {
+            let length = ((new.loop_end - new.loop_start) as u64) << FRAC_BITS;
+            voice.cursor.position = ((new.loop_start as u64) << FRAC_BITS) + past % length.max(1);
+            voice.active = true;
+        }
+        _ => voice.active = false,
+    }
+}
+
 /// ProTracker's period for a key (semitones up from C-0): its own table
 /// where it reaches, else the finetuned octave shifted into place.
 fn protracker_period(key: i32, finetune: i8) -> i32 {
@@ -411,7 +428,9 @@ impl Player {
             // (In steps, where synthetic voices change waveform.)
             loop {
                 let count = self.frames_to_wave_change(&song, frames);
+                let count = self.frames_to_swap(&song, count);
                 self.advance_voices(count as u64);
+                self.swap_samples(&song, count);
                 self.change_waves(&song, count);
                 frames -= count;
                 if frames == 0 {
@@ -548,8 +567,10 @@ impl Player {
             let count = (self.frames_left as usize).min(frames - produced).min(CHUNK);
             // A synthetic voice changing waveform ends the chunk there.
             let count = self.frames_to_wave_change(&song, count);
+            let count = self.frames_to_swap(&song, count);
             self.mix(&song, &mut left[produced..produced + count], &mut right[produced..produced + count], taps.as_deref_mut(), produced, frames);
             self.change_waves(&song, count);
+            self.swap_samples(&song, count);
             if self.amiga != Amiga::Off && song.module.amiga {
                 self.amiga_output.process(
                     self.amiga,
@@ -1271,6 +1292,77 @@ impl Player {
         self.voices[channel] = voice;
     }
 
+    /// ProTracker: an instrument number with no note to start, or beside
+    /// a glide. A sounding sample plays its loop out and the new one takes
+    /// over from its own loop; a stopped channel whose new sample loops
+    /// starts it afresh, at the pitch it was left at.
+    fn protracker_swap(&mut self, song: &Song, channel: usize, sample: usize, has_note: bool) {
+        let voice = &mut self.voices[channel];
+        if voice.active && !voice.dying {
+            voice.swap = (voice.sample != sample).then_some(sample);
+        } else if !has_note && song.waves.get(sample).is_some_and(|wave| wave.main.loops()) {
+            let state = &self.channels[channel];
+            let (period, target, note, pattern_note) = (state.period, state.target_period, state.note, state.pattern_note);
+            if note == 0 || period == 0 {
+                return;
+            }
+            self.start_note(song, channel, sample, note, pattern_note);
+            let state = &mut self.channels[channel];
+            state.period = period;
+            state.target_period = target;
+        }
+    }
+
+    /// Frames until the first pending ProTracker sample swap falls due,
+    /// at most `frames`. Each voice with a swap notes how many frames it
+    /// has to go and where past its end it will then be.
+    fn frames_to_swap(&mut self, song: &Song, frames: usize) -> usize {
+        if !self.quirks.has(Quirk::SampleSwap) {
+            return frames;
+        }
+        let mut frames = frames;
+        for index in 0..self.voices.len() {
+            let voice = &mut self.voices[index];
+            voice.swap_due = 0;
+            if voice.swap.is_none() || voice.dying {
+                continue;
+            }
+            let Some(wave) = song.waves.get(voice.sample).map(|prepared| &prepared.main) else { continue };
+            let end = (if wave.loops() { wave.loop_end } else { wave.end } as u64) << FRAC_BITS;
+            let (position, increment) = (voice.cursor.position, voice.cursor.increment);
+            if position >= end {
+                // It ran out as the last chunk ended: swap now.
+                swap_in(song, voice, position - end);
+                continue;
+            }
+            if !voice.active || increment == 0 {
+                continue;
+            }
+            let left = (end - position - 1) / increment + 1;
+            if left as usize <= frames {
+                frames = left as usize;
+                voice.swap_due = left as u32;
+                voice.swap_past = position + left * increment - end;
+            }
+        }
+        frames
+    }
+
+    /// Carries out the ProTracker sample swaps that fell due at the end of
+    /// a chunk of `frames` frames.
+    fn swap_samples(&mut self, song: &Song, frames: usize) {
+        if !self.quirks.has(Quirk::SampleSwap) {
+            return;
+        }
+        for voice in self.voices.iter_mut() {
+            if voice.swap_due != 0 && voice.swap_due as usize == frames {
+                let past = voice.swap_past;
+                swap_in(song, voice, past);
+            }
+            voice.swap_due = 0;
+        }
+    }
+
     /// Handles the note, instrument and volume columns of a channel's cell.
     fn trigger(&mut self, song: &Song, channel: usize) {
         let module = &song.module;
@@ -1301,6 +1393,11 @@ impl Player {
                 if let Some(pan) = sample.panning {
                     state.pan = pan as i32;
                     state.surround = false;
+                }
+            }
+            if let Some((sample_index, _)) = found {
+                if self.quirks.has(Quirk::SampleSwap) && (!has_note || glide) {
+                    self.protracker_swap(song, channel, sample_index, has_note);
                 }
             }
             if module.lone_instrument_restarts_envelopes && module.use_instruments && !has_note {
@@ -1788,6 +1885,35 @@ mod tests {
                 assert!((ratio - 2.0).abs() < 0.03, "{format:?} linear={linear}: {ratio}");
             }
         }
+    }
+
+    #[test]
+    fn protracker_swaps_samples_where_the_old_loop_ends() {
+        // Row 0 plays sample 1; row 1 names sample 2 with no note.
+        let mut cells = vec![note(61), Cell { instrument: 2, ..Cell::default() }];
+        cells.resize(64, Cell::default());
+        let mut module = module(Format::Mod, cells);
+        module.samples.push(Sample {
+            data: vec![10_000; 32],
+            loop_: Loop { kind: LoopKind::Forward, start: 16, end: 32 },
+            c5_speed: 8363,
+            volume: 64,
+            global_volume: 64,
+            ..Sample::default()
+        });
+        let mut player = Player::new(Song::new(module), 48_000);
+        player.set_amiga(Amiga::Off);
+        // Just into row 1 (0.12 s): the swap waits for the loop.
+        render(&mut player, 5_770);
+        assert_eq!(player.voices[0].sample, 0);
+        assert_eq!(player.voices[0].swap, Some(1));
+        // A 64-frame loop at about 8 kHz comes round within 8 ms.
+        render(&mut player, 480);
+        assert_eq!(player.voices[0].sample, 1);
+        assert!(player.voices[0].swap.is_none());
+        // And the new sample plays from its own loop.
+        let position = player.voices[0].cursor.position >> FRAC_BITS;
+        assert!((16..32).contains(&position), "{position}");
     }
 
     #[test]
