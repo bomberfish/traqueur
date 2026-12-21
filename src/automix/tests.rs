@@ -409,7 +409,8 @@ fn keys_meet_half_way_and_the_incoming_song_glides_home() {
     assert!(last.1.abs() < 0.01, "{last:?}");
     let peak = pitches.iter().map(|(out, _)| *out).fold(0.0, f64::max);
     assert!((peak - 1.0).abs() < 1e-3, "the outgoing song ends a semitone up: {peak}");
-    assert!(voices.contains(&8363.0), "{voices:?}");
+    // (To within the sixteen-bit steps Impulse Tracker's mixer takes.)
+    assert!(voices.iter().any(|rate| (rate - 8363.0).abs() < 4.0), "{voices:?}");
     // Smoothly: no step between blocks of more than a few cents.
     for pair in pitches.windows(2) {
         assert!((pair[1].0 - pair[0].0).abs() < 0.03 && (pair[1].1 - pair[0].1).abs() < 0.03, "{pair:?}");

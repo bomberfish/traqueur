@@ -2196,7 +2196,15 @@ impl Player {
             };
             let frequency = self.frequency(module, period, voice.c5_speed) * self.pitch_factor;
             let step = (frequency / self.rate as f64).clamp(0.0, 1024.0);
-            voice.cursor.increment = (step * (1u64 << FRAC_BITS) as f64) as u64;
+            voice.cursor.increment = if module.format == Format::It && !self.quirks.has(Quirk::ModPlugPeriods) {
+                // Impulse Tracker's mixers step through a sample in
+                // sixteenths of sixteen bits, from a frequency in whole
+                // hertz: over a long note the small shortfall adds up.
+                let hertz = frequency.clamp(0.0, (self.rate as f64) * 1024.0) as u64;
+                ((hertz << 16) / self.rate as u64) << (FRAC_BITS - 16)
+            } else {
+                (step * (1u64 << FRAC_BITS) as f64) as u64
+            };
 
             // Level.
             let level_instrument = match voice.level_instrument {
@@ -3845,6 +3853,19 @@ mod tests {
         assert_eq!(player.voices[0].final_volume, 64);
         render(&mut player, 960);
         assert_eq!(player.channels[0].cutoff, 64);
+    }
+
+    #[test]
+    fn impulse_tracker_steps_through_samples_in_sixteen_bit_fractions() {
+        // C-5 at 8363 Hz, mixed at 48 kHz: 8363 * 65536 / 48000 = 11418.6,
+        // which Impulse Tracker's mixer keeps as 11418 sixty-five-thousandths.
+        let mut player = Player::new(Song::new(module(Format::It, vec![note(61)])), 48_000);
+        render(&mut player, 960);
+        assert_eq!(player.voices[0].cursor.increment, 11418 << (FRAC_BITS - 16));
+        // Other formats keep the finer step.
+        let mut player = Player::new(Song::new(module(Format::S3m, vec![note(61)])), 48_000);
+        render(&mut player, 960);
+        assert_ne!(player.voices[0].cursor.increment & 0xFFFF, 0);
     }
 
     #[test]
