@@ -358,7 +358,7 @@ impl Player {
             }
             return;
         } else {
-            sample = if number <= module.samples.len() { number } else { 0 };
+            sample = number;
         }
 
         let state = &mut self.channels[channel];
@@ -422,7 +422,14 @@ impl Player {
             }
         }
         let Some(data) = module.samples.get(sample.wrapping_sub(1)) else {
-            state.sample_number = 0;
+            // A number with no sample behind it is a silent sample all the
+            // same: whatever was sounding stops.
+            state.sample_number = sample;
+            if sample != 0 {
+                voice.active = false;
+                voice.key_off = false;
+                voice.fading = false;
+            }
             return;
         };
 
