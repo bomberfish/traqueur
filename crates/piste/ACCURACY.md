@@ -23,7 +23,7 @@ mostly OpenMPT's and libxmp's test files, scored on sixth-octave spectra:
 |---|---|---|---|---|---|
 | XM | ft2play | 143 | 65 | 78 | 0 |
 | S3M | st3play | 43 | 6 | 37 | 0 |
-| IT | it2play | 227 | 86 | 136 | 5 |
+| IT | it2play | 227 | 90 | 132 | 5 |
 
 S3M AdLib instruments play on an emulated OPL2 chip, ported from
 st3play's, which matches st3play sample for sample. On OpenMPT's AdLib
