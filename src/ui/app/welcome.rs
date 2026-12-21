@@ -39,18 +39,49 @@ pub(super) fn tube(x: f32, y: f32, time: f32) -> f32 {
     (beam + bloom + rim + glass).clamp(0.0, 1.0)
 }
 
-/// Which cells of an `n`x`n` grid are lit, and whether each is a dense cell
-/// (drawn brighter): ordered dithering of [`tube`].
-pub(super) fn logo_cells(n: usize, time: f32) -> Vec<(usize, usize, bool)> {
+/// How a lit cell of the logo is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Lit {
+    Dim,
+    Dense,
+    /// Colour fringes, where the red or blue image of the tube lands
+    /// apart from the rest, as through a cheap lens.
+    Red,
+    Blue,
+    Both,
+}
+
+/// Which cells of an `n`x`n` grid are lit and how: ordered dithering of
+/// [`tube`], with colour fringes around the trace when `fringe` is set.
+pub(super) fn logo_cells(n: usize, time: f32, fringe: bool) -> Vec<(usize, usize, Lit)> {
+    // How far the red and blue images spread from the centre, at the rim.
+    const SPREAD: f32 = 0.07;
     let mut out = Vec::new();
     for cell_y in 0..n {
         for cell_x in 0..n {
             let x = (cell_x as f32 + 0.5) / n as f32 * 2.0 - 1.0;
             let y = (cell_y as f32 + 0.5) / n as f32 * 2.0 - 1.0;
-            let brightness = tube(x, y, time);
             let threshold = (BAYER[cell_y % 8][cell_x % 8] as f32 + 0.5) / 64.0;
+            let brightness = tube(x, y, time);
             if brightness > threshold {
-                out.push((cell_x, cell_y, brightness > 0.7));
+                out.push((cell_x, cell_y, if brightness > 0.7 { Lit::Dense } else { Lit::Dim }));
+                continue;
+            }
+            if !fringe {
+                continue;
+            }
+            // The red image is larger than the rest, the blue smaller, and
+            // a little out of step in time, so the fringes shimmer.
+            // Only edges fringe: where the shifted image is clearly
+            // brighter, not the faint glow evenly everywhere.
+            let fringes = |shifted: f32| shifted > threshold && shifted > brightness + 0.12;
+            let red = fringes(tube(x * (1.0 - SPREAD), y * (1.0 - SPREAD), time - 0.04));
+            let blue = fringes(tube(x * (1.0 + SPREAD), y * (1.0 + SPREAD), time + 0.04));
+            match (red, blue) {
+                (true, true) => out.push((cell_x, cell_y, Lit::Both)),
+                (true, false) => out.push((cell_x, cell_y, Lit::Red)),
+                (false, true) => out.push((cell_x, cell_y, Lit::Blue)),
+                (false, false) => {}
             }
         }
     }
@@ -116,15 +147,25 @@ impl Traqueur {
 
     pub(super) fn render_welcome(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
         const N: usize = 56;
-        let cells = logo_cells(N, self.started.elapsed().as_secs_f32());
+        // With channel colours on, the tube's colours come apart at the
+        // edges.
+        let cells = logo_cells(N, self.started.elapsed().as_secs_f32(), self.cfg.config.ui.channel_colours);
         let (dim, bright) = (t.fg_faint, t.accent);
+        let (red, blue, both) = (t.red.opacity(0.8), t.blue.opacity(0.8), t.purple.opacity(0.8));
         let cell = px(2.);
         let logo = canvas(
             |_, _, _| (),
             move |bounds: Bounds<Pixels>, _, window, _| {
-                for &(x, y, dense) in &cells {
+                for &(x, y, lit) in &cells {
                     let origin = point(bounds.left() + cell * x as f32, bounds.top() + cell * y as f32);
-                    window.paint_quad(fill(Bounds::new(origin, size(cell, cell)), if dense { bright } else { dim }));
+                    let colour = match lit {
+                        Lit::Dim => dim,
+                        Lit::Dense => bright,
+                        Lit::Red => red,
+                        Lit::Blue => blue,
+                        Lit::Both => both,
+                    };
+                    window.paint_quad(fill(Bounds::new(origin, size(cell, cell)), colour));
                 }
             },
         )
@@ -245,13 +286,25 @@ mod tests {
 
     #[test]
     fn the_logo_is_a_disc_with_a_trace() {
-        let cells = logo_cells(56, 1.0);
+        let cells = logo_cells(56, 1.0, false);
         assert!(cells.len() > 300, "{}", cells.len());
         // Nothing lights outside the glass.
         for (x, y, _) in &cells {
             let (x, y) = ((*x as f32 + 0.5) / 28.0 - 1.0, (*y as f32 + 0.5) / 28.0 - 1.0);
             assert!(x * x + y * y <= 1.0);
         }
-        assert!(cells.iter().any(|(_, _, dense)| *dense));
+        assert!(cells.iter().any(|(_, _, lit)| *lit == Lit::Dense));
+        assert!(!cells.iter().any(|(_, _, lit)| matches!(lit, Lit::Red | Lit::Blue | Lit::Both)));
+    }
+
+    #[test]
+    fn colour_fringes_only_add_cells() {
+        let plain = logo_cells(56, 1.0, false);
+        let fringed = logo_cells(56, 1.0, true);
+        // Every plain cell is still there, unchanged, and fringes of both
+        // colours appear beside them.
+        assert!(plain.iter().all(|cell| fringed.contains(cell)));
+        assert!(fringed.iter().any(|(_, _, lit)| *lit == Lit::Red));
+        assert!(fringed.iter().any(|(_, _, lit)| *lit == Lit::Blue));
     }
 }
