@@ -1647,6 +1647,37 @@ impl Player {
         }
     }
 
+    /// Scream Tracker takes up an instrument named without a note (or
+    /// with a glide's) at once: the sounding note goes on from where it
+    /// is in the new sample's data, at the same pitch, and a glide's
+    /// note is found at the new sample's speed.
+    fn scream_tracker_swap(&mut self, song: &Song, channel: usize, sample: usize) {
+        let Some(wave) = song.waves.get(sample) else { return };
+        let new = &song.module.samples[sample];
+        if new.adlib.is_some() {
+            return;
+        }
+        let state = &mut self.channels[channel];
+        state.sample = sample;
+        state.c5_speed = new.c5_speed;
+        let voice = &mut self.voices[channel];
+        if !voice.active || voice.dying || voice.sample == sample {
+            return;
+        }
+        voice.sample = sample;
+        let wave = &wave.main;
+        let position = voice.cursor.position >> FRAC_BITS;
+        if wave.loops() {
+            if position >= wave.loop_end as u64 {
+                let length = ((wave.loop_end - wave.loop_start) as u64) << FRAC_BITS;
+                let past = voice.cursor.position - ((wave.loop_end as u64) << FRAC_BITS);
+                voice.cursor.position = ((wave.loop_start as u64) << FRAC_BITS) + past % length.max(1);
+            }
+        } else if position >= wave.end as u64 {
+            voice.active = false;
+        }
+    }
+
     /// Starts the channel's sample again from the top at the pitch the
     /// channel was left at, as when it last played.
     fn restart_stopped(&mut self, song: &Song, channel: usize) {
@@ -1762,6 +1793,9 @@ impl Player {
             if let Some((sample_index, _)) = found {
                 if self.quirks.has(Quirk::SampleSwap) && (!has_note || glide) {
                     self.protracker_swap(song, channel, sample_index);
+                }
+                if module.format == Format::S3m && module.pitch == Pitch::Family && (!has_note || glide) {
+                    self.scream_tracker_swap(song, channel, sample_index);
                 }
             }
             if module.lone_instrument_restarts_envelopes && module.use_instruments && (!has_note || glide) {
@@ -3173,6 +3207,27 @@ mod tests {
         assert_eq!((wave.end, wave.loop_start, wave.loop_end), (96, 64, 96));
         assert_eq!(song.sample_frames(0), 64);
         assert_eq!(song.module.samples[0].loop_.end, 32);
+    }
+
+    #[test]
+    fn scream_tracker_takes_up_a_new_sample_at_once() {
+        // Row 0 plays sample 1; row 1 names sample 2 with a glide.
+        let glide = Cell { note: 61, instrument: 2, effect: 7, param: 1, ..Cell::default() };
+        let mut module = module(Format::S3m, vec![note(61), glide]);
+        module.samples.push(Sample {
+            data: vec![-10_000; 1000],
+            loop_: Loop { kind: LoopKind::Forward, start: 0, end: 1000 },
+            c5_speed: 8363,
+            volume: 64,
+            global_volume: 64,
+            ..Sample::default()
+        });
+        let mut player = Player::new(Song::new(module), 48_000);
+        let speed = player.speed as usize;
+        render(&mut player, 960 * speed + 100);
+        let position = player.voices[0].cursor.position;
+        assert_eq!(player.voices[0].sample, 1);
+        assert!(position > 0);
     }
 
     #[test]
