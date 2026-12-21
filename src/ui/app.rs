@@ -414,7 +414,7 @@ impl Traqueur {
             applied_square: None,
             started: now,
             playlist: Vec::new(),
-            recent: crate::config::Session::load().recent.into_iter().filter(|path| path.is_file()).collect(),
+            recent: crate::config::Session::load().recent.into_iter().filter(|path| path.exists()).collect(),
             current: None,
             history: Vec::new(),
             playlist_scroll: UniformListScrollHandle::new(),
@@ -595,6 +595,16 @@ impl Traqueur {
     /// `play`, the first of them starts playing, whether or not it was in
     /// the playlist already.
     pub(crate) fn add_paths(&mut self, paths: Vec<PathBuf>, play: bool, cx: &mut Context<Self>) {
+        // What the user opened (files and folders alike; not a session being
+        // brought back) is remembered among the recently opened.
+        if play {
+            for path in paths.iter().rev() {
+                self.recent.retain(|recent| recent != path);
+                self.recent.insert(0, path.clone());
+            }
+            self.recent.truncate(crate::config::RECENT);
+            self.save_session();
+        }
         cx.spawn(async move |this, cx| {
             let modules = cx
                 .background_executor()
@@ -771,14 +781,6 @@ impl Traqueur {
         match result {
             Ok(track::Loaded { track, info }) => {
                 self.failures = 0;
-                // Remembered among the recently opened, and kept at once.
-                if let Some(entry) = self.playlist.get(index) {
-                    let path = entry.path.clone();
-                    self.recent.retain(|recent| *recent != path);
-                    self.recent.insert(0, path);
-                    self.recent.truncate(crate::config::RECENT);
-                    self.save_session();
-                }
                 self.engine.send(Command::Load { track, flush, play: true });
                 if let Some(entry) = self.playlist.get_mut(index) {
                     entry.failed = false;

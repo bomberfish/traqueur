@@ -78,7 +78,11 @@ impl Traqueur {
                 .into_any_element(),
         );
         for (index, path) in self.recent.iter().enumerate() {
-            let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            let folder_itself = path.is_dir();
+            let mut name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            if folder_itself {
+                name.push('/');
+            }
             let folder = path
                 .parent()
                 .and_then(|parent| parent.file_name())
@@ -97,7 +101,7 @@ impl Traqueur {
                     .rounded(t.radius)
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
-                    .child(div().flex_none().w(t.ch * 2.).flex().items_center().child(icon(Icon::Note, t.fg_dim, t.font_size)))
+                    .child(div().flex_none().w(t.ch * 2.).flex().items_center().child(icon(if folder_itself { Icon::Folder } else { Icon::Note }, t.fg_dim, t.font_size)))
                     .child(div().flex_1().min_w_0().overflow_hidden().text_color(t.fg).child(name))
                     .child(div().flex_none().text_color(t.fg_faint).child(folder))
                     .on_mouse_down(

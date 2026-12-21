@@ -325,7 +325,7 @@ impl ConfigFile {
 pub struct Session {
     pub playlist: Vec<PathBuf>,
     pub current: Option<usize>,
-    /// Modules opened lately, the latest first.
+    /// Modules and folders opened lately, the latest first.
     pub recent: Vec<PathBuf>,
 }
 
