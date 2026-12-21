@@ -131,6 +131,9 @@ struct Channel {
     panbrello_wave: u8,
     /// This tick's contributions.
     vibrato_delta: i32,
+    /// The part of this tick's vibrato from a first one, when a second
+    /// came after it: Impulse Tracker slides by each in turn.
+    vibrato_split: i32,
     tremolo_delta: i32,
     panbrello_delta: i32,
     arpeggio_semitones: i32,
@@ -2035,7 +2038,12 @@ impl Player {
                 state.level = [0.0; 2];
                 continue;
             }
-            voice.period = effects::bend(state.period, -state.vibrato_delta, rule);
+            voice.period = if state.vibrato_split != 0 {
+                let first = effects::bend(state.period, -state.vibrato_split, rule);
+                effects::bend(first, state.vibrato_split - state.vibrato_delta, rule)
+            } else {
+                effects::bend(state.period, -state.vibrato_delta, rule)
+            };
             voice.arpeggio = state.arpeggio_semitones;
             if voice.arpeggio != 0 && module.format == Format::Mod && module.pitch == Pitch::Family {
                 // ProTracker finds the note its period is in the table, and

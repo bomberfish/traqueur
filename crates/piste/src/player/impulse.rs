@@ -985,7 +985,8 @@ impl Player {
         // doubles the depth and turns the wave upside down.
         let amount = if module.old_effects { -((wave * depth * 8 + 128) >> 8) } else { (wave * depth * 4 + 128) >> 8 };
         // A vibrato in each column makes two of these in a tick, and
-        // both count.
+        // both count, each slid on its own.
+        state.vibrato_split = state.vibrato_delta;
         state.vibrato_delta -= amount;
     }
 

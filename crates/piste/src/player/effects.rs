@@ -318,6 +318,7 @@ impl Player {
         let state = &mut self.channels[channel];
         state.cell = cell;
         state.vibrato_delta = 0;
+        state.vibrato_split = 0;
         state.tremolo_delta = 0;
         state.panbrello_delta = 0;
         state.arpeggio_semitones = 0;
@@ -951,6 +952,7 @@ impl Player {
             return;
         }
         state.vibrato_delta = 0;
+        state.vibrato_split = 0;
         state.tremolo_delta = 0;
         state.panbrello_delta = 0;
         if song.module.format == Format::It {
@@ -1012,6 +1014,7 @@ impl Player {
 
         let state = &mut self.channels[channel];
         state.vibrato_delta = 0;
+        state.vibrato_split = 0;
         state.tremolo_delta = 0;
         state.panbrello_delta = 0;
         let cell = state.cell;
