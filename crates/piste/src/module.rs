@@ -354,8 +354,12 @@ pub struct Module {
     pub channel_settings: Vec<ChannelSetting>,
     /// Ticks per row at the start.
     pub initial_speed: u32,
-    /// Beats per minute at the start.
+    /// Beats per minute at the start: the whole part.
     pub initial_tempo: u32,
+    /// The rest of the starting tempo, in ten-thousandths of a beat per
+    /// minute (0..=9999), for the formats whose own timing does not land
+    /// on whole tempos.
+    pub initial_tempo_fraction: u32,
     /// 0..=128.
     pub global_volume: u8,
     /// 0..=128: the overall mixing level the file asks for (IT "mixing
@@ -372,6 +376,10 @@ pub struct Module {
     pub compatible_gxx: bool,
     /// S3M: volume slides also run on the first tick of a row.
     pub fast_volume_slides: bool,
+    /// Scream Tracker 2: the speed effect's parameter is the tracker's
+    /// tempo byte. Its high nibble is the ticks per row, and the whole of
+    /// it sets the length of a tick, which seldom makes a whole tempo.
+    pub st2_tempo: bool,
     /// Periods are clamped to the Amiga's range (ProTracker, S3M's flag).
     pub amiga_limits: bool,
     /// Music for the Amiga's own sound chip, which the player can imitate.
@@ -416,6 +424,7 @@ impl Module {
             channel_settings: Vec::new(),
             initial_speed: 6,
             initial_tempo: 125,
+            initial_tempo_fraction: 0,
             global_volume: 128,
             mix_volume: 48,
             pan_separation: 128,
@@ -423,6 +432,7 @@ impl Module {
             old_effects: false,
             compatible_gxx: false,
             fast_volume_slides: false,
+            st2_tempo: false,
             amiga_limits: false,
             amiga: false,
             pan_law: if format == Format::Xm { PanLaw::EqualPower } else { PanLaw::Linear },
@@ -431,6 +441,17 @@ impl Module {
             rows_per_beat: 4,
             rows_per_measure: 16,
             warnings: Vec::new(),
+        }
+    }
+
+    /// Sets the starting tempo from beats per minute, kept to the nearest
+    /// ten-thousandth. A tempo below one is no tempo at all: the usual
+    /// 125 stands in.
+    pub fn set_initial_tempo(&mut self, tempo: f64) {
+        let exact = (tempo.clamp(0.0, 65_535.0) * 10_000.0).round() as u32;
+        (self.initial_tempo, self.initial_tempo_fraction) = (exact / 10_000, exact % 10_000);
+        if self.initial_tempo == 0 {
+            (self.initial_tempo, self.initial_tempo_fraction) = (125, 0);
         }
     }
 

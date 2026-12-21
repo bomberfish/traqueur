@@ -23,7 +23,7 @@ use crate::module::{
 };
 use crate::paula::Amiga;
 use crate::quirks::{Quirk, Quirks};
-use crate::song::Song;
+use crate::song::{Song, TEMPO_UNIT};
 use crate::tables::{
     OCTAVE_PERIODS, PAL_CLOCK, PERIOD_CLOCK, PROTRACKER_NOTES, PROTRACKER_PERIODS, fasttracker_period,
     hertz_note,
@@ -172,6 +172,8 @@ pub struct Player {
     tick: u32,
     speed: u32,
     tempo: u32,
+    /// What the tempo has beyond its whole number, in ten-thousandths.
+    tempo_fraction: u32,
     global_volume: i32,
     /// A tempo waiting for the next tick (ProTracker).
     pending_tempo: Option<u32>,
@@ -240,6 +242,7 @@ impl Player {
             tick: 0,
             speed: 6,
             tempo: 125,
+            tempo_fraction: 0,
             global_volume: 128,
             pending_tempo: None,
             pattern_delay: 0,
@@ -350,9 +353,9 @@ impl Player {
         self.speed
     }
 
-    /// Beats per minute as the song sets it.
+    /// Beats per minute as the song sets it, to the nearest whole number.
     pub fn tempo(&self) -> u32 {
-        self.tempo
+        self.tempo + (self.tempo_fraction + TEMPO_UNIT / 2) / TEMPO_UNIT
     }
 
     /// Song time in seconds.
@@ -422,6 +425,7 @@ impl Player {
         let module = &song.module;
         self.speed = module.initial_speed;
         self.tempo = module.initial_tempo;
+        self.tempo_fraction = module.initial_tempo_fraction;
         self.global_volume = module.global_volume as i32;
         self.pending_tempo = None;
         self.led_filter = false;
@@ -646,6 +650,7 @@ impl Player {
         // that asked for them.
         if let Some(tempo) = self.pending_tempo.take() {
             self.tempo = tempo;
+            self.tempo_fraction = 0;
         }
 
         if std::mem::take(&mut self.row_done) {
@@ -678,7 +683,8 @@ impl Player {
 
         // Tempo is beats per minute at 24 ticks per beat. A tick is a whole
         // number of frames, as it is in the trackers themselves.
-        let tempo = (self.tempo.max(1) as f64) * self.tempo_factor;
+        let tempo = (self.tempo as f64 + self.tempo_fraction as f64 / TEMPO_UNIT as f64).max(1.0 / TEMPO_UNIT as f64);
+        let tempo = tempo * self.tempo_factor;
         let frames = (self.rate as f64 * 2.5 / tempo).floor().max(1.0);
         self.seconds += frames / self.rate as f64 * self.tempo_factor;
 
@@ -1730,6 +1736,39 @@ mod tests {
         render(&mut player, 48_000 / 2);
         assert_eq!(player.row(), 4);
         assert!((player.position_seconds() - 0.5).abs() < 0.021);
+    }
+
+    #[test]
+    fn a_tempo_may_have_a_fraction() {
+        // 122.547 beats per minute: 979 frames a tick at 48 kHz, where
+        // 122 gives 983 and 123 gives 975.
+        let mut fractional = module(Format::Mod, vec![Cell::default(); 4]);
+        fractional.set_initial_tempo(122.547);
+        assert_eq!((fractional.initial_tempo, fractional.initial_tempo_fraction), (122, 5470));
+        let mut player = Player::new(Song::new(fractional), 48_000);
+        assert_eq!(player.next_tick(), 979);
+        assert_eq!(player.tempo(), 123);
+        // A tempo effect leaves no fraction behind.
+        let mut with_effect = self::module(Format::S3m, vec![effect(20, 125); 4]);
+        with_effect.set_initial_tempo(122.547);
+        let mut player = Player::new(Song::new(with_effect), 48_000);
+        assert_eq!(player.next_tick(), 960);
+    }
+
+    #[test]
+    fn scream_tracker_2_speeds_set_the_tempo_too() {
+        // Byte 0x45: four ticks a row at 118.37 beats per minute.
+        let mut scream = module(Format::S3m, vec![effect(1, 0x45), Cell::default()]);
+        scream.st2_tempo = true;
+        let mut player = Player::new(Song::new(scream), 48_000);
+        let frames = player.next_tick();
+        assert_eq!((player.speed(), player.tempo()), (4, 118));
+        assert_eq!(frames, (48_000.0 * 2.5 / (crate::tables::st2_tempo(0x45) as f64 / 1e4)) as u32);
+        // Without the flag it is the plain speed 0x45.
+        let plain = module(Format::S3m, vec![effect(1, 0x45), Cell::default()]);
+        let mut player = Player::new(Song::new(plain), 48_000);
+        player.next_tick();
+        assert_eq!((player.speed(), player.tempo()), (0x45, 125));
     }
 
     #[test]

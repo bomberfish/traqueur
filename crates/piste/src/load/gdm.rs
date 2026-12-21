@@ -4,9 +4,8 @@
 //! The header names the format the song was converted from, and, as in
 //! libopenmpt, the song is played by that format's rules.
 
-use crate::load::common::{Cmd, Event, Grid, MAX_PADDING, Retry, Rules, no_pattern, orders, read_sample};
+use crate::load::common::{Cmd, Event, Grid, MAX_PADDING, Rules, no_pattern, orders, read_sample};
 use crate::load::reader::{LoadError, Pcm, Reader, Result, decode_text};
-use crate::load::stm::{MIN_TEMPO, st2_tempo};
 use crate::module::{ChannelSetting, Format, Loop, LoopKind, Module, NOTE_MIN, Sample, VolCmd};
 
 const HEADER_LENGTH: usize = 157;
@@ -272,7 +271,6 @@ pub fn load(data: &[u8]) -> Result<Module> {
     }
 
     let mut only_amiga_notes = true;
-    let mut slow = false;
     let mut reader = file.at(pattern_offset).unwrap_or(file.at(data.len())?);
     for _ in 0..=last_pattern {
         let length = reader.u16le().unwrap_or(0) as usize;
@@ -312,13 +310,6 @@ pub fn load(data: &[u8]) -> Result<Module> {
             for channel in 0..channels {
                 let Some(event) = grid.get_mut(row, channel) else { continue };
                 match (event.cmd, origin) {
-                    // Played as Scream Tracker 2 would: the byte is a speed and a tempo.
-                    (Cmd::Speed, Origin::Stm) if event.param != 0 => {
-                        let tempo = st2_tempo(event.param).round().clamp(1.0, 255.0) as u8;
-                        event.param = (event.param >> 4).max(1);
-                        slow |= tempo < MIN_TEMPO;
-                        grid.write_effect(row, Cmd::Tempo, tempo.max(MIN_TEMPO), Retry::PreviousRow);
-                    }
                     // MultiTracker's vibrato is half as deep as Scream
                     // Tracker's: the fine vibrato, a quarter as deep, with
                     // the depth doubled.
@@ -335,9 +326,9 @@ pub fn load(data: &[u8]) -> Result<Module> {
         }
         module.patterns.push(grid.pattern(&rules));
     }
-    if slow {
-        module.warnings.push(format!("tempos below {MIN_TEMPO} are played as {MIN_TEMPO}"));
-    }
+    // Played as Scream Tracker 2 would: a speed's byte is a speed and a
+    // tempo in one.
+    module.st2_tempo = origin == Origin::Stm;
     module.amiga_limits = origin == Origin::Mod && channels == 4 && only_amiga_notes;
 
     if message_length > 0
@@ -456,11 +447,12 @@ mod tests {
         assert_eq!((cells[0].vol_cmd, cells[0].effect, cells[0].param), (VolCmd::None, 1, 0xF0));
         assert_eq!((cells[1].effect, cells[1].param), (14, 0x8F));
         assert_eq!((module.samples[0].finetune, module.samples[0].c5_speed), (1, 8424));
-        // From an STM: the speed byte is a speed and a tempo.
+        // From an STM: the speed byte is a speed and a tempo, left whole.
         let module = load(&demo(7)).unwrap();
+        assert!(module.st2_tempo);
         let cells = &module.patterns[0].cells;
-        assert_eq!((cells[2].effect, cells[2].param), (1, 4));
-        assert_eq!((cells[3].effect, cells[3].param), (20, 118));
+        assert_eq!((cells[2].effect, cells[2].param), (1, 0x45));
+        assert_eq!((cells[3].effect, cells[3].param), (0, 0));
         // From a ULT: Impulse Tracker's numbering.
         assert_eq!(load(&demo(6)).unwrap().format, Format::It);
     }

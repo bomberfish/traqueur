@@ -258,9 +258,8 @@ pub fn load(data: &[u8]) -> Result<Module> {
     module.patterns = patterns;
     module.samples = samples;
     module.initial_speed = 6;
-    // The file's speed is a timer period; the nearest whole tempo stands
-    // in for it.
-    module.initial_tempo = ((14565.0 * 122.0) / speed as f64).round() as u32;
+    // The file's speed is a timer period, which seldom makes a whole tempo.
+    module.set_initial_tempo((14565.0 * 122.0) / speed as f64);
     // No mixing level in the file: as with MOD, fewer channels play louder.
     module.mix_volume = (256 / module.channels.max(1)).clamp(32, 128) as u8;
     Ok(module)

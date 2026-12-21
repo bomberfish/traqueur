@@ -215,7 +215,8 @@ pub fn load(data: &[u8]) -> Result<Module> {
     }
 
     let speed = if speed != 0 { speed } else { 6 };
-    let mut tempo = if tempo != 0 { tempo } else { 125 };
+    let tempo = if tempo != 0 { tempo } else { 125 };
+    let mut tempo_fraction = 0.0;
     let mut settings = if stereo_mode == 0 { amiga_panning(channels) } else { vec![ChannelSetting::default(); channels] };
 
     let mut sequence = chunk(&chunks, b"S.Q.");
@@ -236,11 +237,8 @@ pub fn load(data: &[u8]) -> Result<Module> {
     let mut global = chunk(&chunks, b"SV19");
     if global.len() != 0 {
         global.skip(2);
-        // The tempo's fraction, of which the player can keep the nearer
-        // whole number.
-        if global.u32be() >= 1 << 31 {
-            tempo += 1;
-        }
+        // The tempo's fraction, in 2^32ths.
+        tempo_fraction = global.u32be() as f64 / 4_294_967_296.0;
         // 0..=180 degrees, 90 in the middle.
         let panning = global.take(64).unwrap_or(&[0; 64]);
         for (setting, raw) in settings.iter_mut().zip(panning.as_chunks::<2>().0) {
@@ -454,7 +452,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
     module.use_instruments = !instruments.is_empty();
     module.instruments = instruments;
     module.initial_speed = speed;
-    module.initial_tempo = tempo;
+    module.set_initial_tempo(tempo as f64 + tempo_fraction);
     module.global_volume = global_volume;
     module.mix_volume = mix_volume;
     module.linear_slides = linear_slides;

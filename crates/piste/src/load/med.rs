@@ -1839,8 +1839,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
         Some(settings) => {
             module.channel_settings = std::mem::take(&mut settings.channels);
             module.initial_speed = settings.speed;
-            // Zero is no tempo at all; fractions are beyond the model.
-            module.initial_tempo = if settings.tempo < 1.0 { 125 } else { settings.tempo.round().min(65535.0) as u32 };
+            module.set_initial_tempo(settings.tempo);
             if let Some(rows) = settings.rows_per_beat {
                 module.rows_per_beat = rows;
                 module.rows_per_measure = rows.saturating_mul(4);
@@ -2435,7 +2434,7 @@ mod tests {
         let load_with = |tempo: u16, tempo2: u8, flags: u8, flags2: u8| {
             let song = TestSong { tempo, tempo2, flags, flags2, orders: vec![0], ..TestSong::default() };
             let module = load(&TestFile { version: 1, songs: vec![song], samples: Vec::new() }.build()).unwrap();
-            (module.initial_speed, module.initial_tempo)
+            (module.initial_speed, (module.initial_tempo as f64 + module.initial_tempo_fraction as f64 / 1e4).round() as u32)
         };
         // The old tempos: Soundtracker's up to 10, then a timer's.
         assert_eq!(load_with(33, 6, 0, 0), (6, 125));

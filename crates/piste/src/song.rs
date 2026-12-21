@@ -8,6 +8,9 @@ use crate::player::Player;
 use crate::quirks::Quirk;
 use crate::wave::{Prepared, Turn};
 
+/// Tempo fractions count ten-thousandths of a beat per minute.
+pub(crate) const TEMPO_UNIT: u32 = 10_000;
+
 /// A module together with its samples laid out for playback. Immutable and
 /// cheap to share: players and the interface hold it by [`Arc`].
 pub struct Song {
@@ -97,7 +100,8 @@ fn sanitise(module: &mut Module) {
         module.restart = 0;
     }
     module.initial_speed = module.initial_speed.clamp(1, 255);
-    module.initial_tempo = module.initial_tempo.clamp(1, 1000);
+    module.initial_tempo = module.initial_tempo.clamp(1, 65_535);
+    module.initial_tempo_fraction = module.initial_tempo_fraction.min(TEMPO_UNIT - 1);
     module.global_volume = module.global_volume.min(128);
     module.mix_volume = module.mix_volume.min(128);
     module.pan_separation = module.pan_separation.min(128);

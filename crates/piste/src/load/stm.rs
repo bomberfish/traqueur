@@ -2,10 +2,12 @@
 //! which wrap the same patterns and effects in a layout close to S3M's.
 //!
 //! Scream Tracker 2 times its ticks from a "tempo" byte that also holds
-//! the speed; here, as in libopenmpt, each one becomes a speed and the
-//! nearest whole tempo.
+//! the speed. The speed effect keeps that byte whole, and the module says
+//! so ([`Module::st2_tempo`]): the player works out the tempo, which is
+//! seldom a whole one.
 
 use crate::load::common::{Cmd, Event, Grid, MAX_PADDING, Retry, Rules, read_sample, trim_orders};
+use crate::tables::st2_tempo;
 use crate::load::reader::{LoadError, Pcm, Reader, Result, decode_text};
 use crate::module::{ChannelSetting, Format, Loop, LoopKind, Module, NOTE_CUT, NOTE_MAX, NOTE_MIN, ORDER_END, Sample};
 
@@ -13,19 +15,6 @@ const CHANNELS: usize = 4;
 const ROWS: usize = 64;
 const STM_HEADER: usize = 48;
 const STX_HEADER: usize = 64;
-/// The slowest tempo an effect can set; slower ones are not reproduced.
-pub(crate) const MIN_TEMPO: u8 = 32;
-
-/// The tempo, in beats per minute, a Scream Tracker 2 tempo byte stands
-/// for at its highest mixing rate.
-pub(crate) fn st2_tempo(tempo: u8) -> f64 {
-    const FACTOR: [i32; 16] = [140, 50, 25, 15, 10, 7, 6, 4, 3, 3, 2, 2, 2, 2, 1, 1];
-    const MIXING_RATE: i32 = 23863;
-    let divisor = 50 - ((FACTOR[(tempo >> 4) as usize] * (tempo & 0x0F) as i32) >> 4);
-    // The tracker's own arithmetic underflows here.
-    let per_tick = if divisor <= 0 { 65536 } else { MIXING_RATE / divisor };
-    MIXING_RATE as f64 * 5.0 / (per_tick as f64 * 2.0)
-}
 
 /// What the effects of a pattern leave to be settled at its end.
 struct PatternState {
@@ -35,13 +24,11 @@ struct PatternState {
     break_position: Option<u8>,
     /// The row to put that jump on.
     break_row: usize,
-    /// A tempo byte met on the current row.
-    new_tempo: u8,
 }
 
 impl PatternState {
     fn new(version: u8) -> PatternState {
-        PatternState { version, break_position: None, break_row: ROWS - 1, new_tempo: 0 }
+        PatternState { version, break_position: None, break_row: ROWS - 1 }
     }
 
     /// Translates one effect into `event`.
@@ -90,11 +77,9 @@ impl PatternState {
                 if self.version < 21 {
                     param = ((param / 10) << 4).wrapping_add(param % 10);
                 }
+                // The byte stays whole: it is a speed and a tempo in one.
                 if param == 0 {
                     cmd = Cmd::None;
-                } else {
-                    self.new_tempo = param;
-                    param = (param >> 4).max(1);
                 }
             }
             // Without a value the others do nothing: there is no effect memory.
@@ -102,16 +87,6 @@ impl PatternState {
             _ => {}
         }
         (event.cmd, event.param) = if cmd == Cmd::None { (Cmd::None, 0) } else { (cmd, param) };
-    }
-
-    /// At the end of a row: writes the tempo a speed effect implied.
-    fn end_row(&mut self, grid: &mut Grid, row: usize, slow: &mut bool) {
-        if self.new_tempo != 0 {
-            let tempo = st2_tempo(self.new_tempo).round().clamp(1.0, 255.0) as u8;
-            *slow |= tempo < MIN_TEMPO;
-            grid.write_effect(row, Cmd::Tempo, tempo.max(MIN_TEMPO), Retry::PreviousRow);
-            self.new_tempo = 0;
-        }
     }
 
     /// At the end of a pattern: writes the pending jump.
@@ -148,18 +123,13 @@ fn new_module(title: &[u8], tempo: u8, global_volume: Option<u8>) -> Module {
     module.channels = CHANNELS;
     module.channel_settings = vec![ChannelSetting::default(); CHANNELS];
     let tempo = if tempo == 0 { 0x60 } else { tempo };
-    module.initial_tempo = (st2_tempo(tempo).round() as u32).max(1);
+    module.set_initial_tempo(st2_tempo(tempo) as f64 / 10_000.0);
+    module.st2_tempo = true;
     module.initial_speed = if tempo >> 4 == 0 { 6 } else { (tempo >> 4) as u32 };
     if let Some(volume) = global_volume {
         module.global_volume = volume.min(64) * 2;
     }
     module
-}
-
-fn slow_warning(module: &mut Module, slow: bool) {
-    if slow {
-        module.warnings.push(format!("tempos below {MIN_TEMPO} are played as {MIN_TEMPO}"));
-    }
 }
 
 pub fn load(data: &[u8]) -> Result<Module> {
@@ -235,7 +205,6 @@ pub fn load(data: &[u8]) -> Result<Module> {
     module.orders = orders;
 
     let rules = Rules::new(Format::S3m);
-    let mut slow = false;
     for _ in 0..pattern_count {
         let mut grid = Grid::new(ROWS, CHANNELS);
         let mut state = PatternState::new(minor);
@@ -273,12 +242,10 @@ pub fn load(data: &[u8]) -> Result<Module> {
                 }
                 state.convert(event, vol_cmd & 0x0F, info, row);
             }
-            state.end_row(&mut grid, row, &mut slow);
         }
         state.end_pattern(&mut grid);
         module.patterns.push(grid.pattern(&rules));
     }
-    slow_warning(&mut module, slow);
 
     let mut padding = MAX_PADDING;
     for (sample, (offset, length)) in module.samples.iter_mut().zip(offsets) {
@@ -412,7 +379,6 @@ pub fn load_stx(data: &[u8]) -> Result<Module> {
         }
     }
     let rules = Rules::new(Format::S3m);
-    let mut slow = false;
     for offset in pattern_offsets {
         let mut reader = file.at(offset).map_err(|_| outside.clone())?;
         if version == 0 && reader.u16le().unwrap_or(0) > 0x840 {
@@ -424,8 +390,7 @@ pub fn load_stx(data: &[u8]) -> Result<Module> {
         while row < ROWS {
             let info = reader.u8().unwrap_or(0);
             if info == 0 {
-                state.end_row(&mut grid, row, &mut slow);
-                row += 1;
+                    row += 1;
                 continue;
             }
             // Channels past the fourth are read and dropped.
@@ -452,7 +417,6 @@ pub fn load_stx(data: &[u8]) -> Result<Module> {
         state.end_pattern(&mut grid);
         module.patterns.push(grid.pattern(&rules));
     }
-    slow_warning(&mut module, slow);
     module.tracker = format!("STM2STX 1.{version}");
     Ok(module)
 }
@@ -517,6 +481,8 @@ mod tests {
         assert_eq!(module.tracker, "Scream Tracker 2.2 - 2.3 or compatible");
         assert_eq!(module.title, "demo");
         assert_eq!((module.channels, module.initial_speed, module.initial_tempo), (4, 6, 125));
+        assert_eq!(module.initial_tempo_fraction, 681);
+        assert!(module.st2_tempo);
         assert_eq!(module.global_volume, 96);
         assert_eq!(module.orders, vec![0]);
         let cells = &module.patterns[0].cells;
@@ -526,10 +492,10 @@ mod tests {
         // The jump waits for the break.
         assert!(cells[1].is_empty());
         assert_eq!(cells[2].note, NOTE_CUT);
-        // Speed 4, and the tempo that byte 0x45 stands for beside it.
-        assert_eq!((cells[4].effect, cells[4].param), (1, 4));
+        // The tempo byte 0x45, whole: speed 4 and the tempo it stands for.
+        assert_eq!((cells[4].effect, cells[4].param), (1, 0x45));
         assert_eq!((cells[5].note, cells[5].vol_cmd, cells[5].vol), (37, VolCmd::Volume, 0));
-        assert_eq!((cells[5].effect, cells[5].param), (20, 118));
+        assert_eq!((cells[5].effect, cells[5].param), (0, 0));
         assert_eq!((cells[8].effect, cells[8].param), (2, 3));
 
         let sample = &module.samples[0];
@@ -538,14 +504,6 @@ mod tests {
         assert_eq!((sample.volume, sample.c5_speed), (40, 8448));
         assert_eq!(sample.loop_, Loop { kind: LoopKind::Forward, start: 2, end: 6 });
         assert!(module.samples[1].data.is_empty());
-    }
-
-    #[test]
-    fn tempo_bytes() {
-        assert!((st2_tempo(0x60) - 125.07).abs() < 0.01);
-        assert_eq!(st2_tempo(0x45).round(), 118.0);
-        // The underflow.
-        assert!(st2_tempo(0x06) < 1.0);
     }
 
     fn stx() -> Vec<u8> {
@@ -608,9 +566,9 @@ mod tests {
         assert_eq!(cells.len(), 256);
         let cell = cells[0];
         assert_eq!((cell.note, cell.instrument, cell.vol_cmd, cell.vol), (62, 1, VolCmd::Volume, 30));
-        // Tempo byte 0x30: speed 3, with the tempo in the next free channel.
-        assert_eq!((cell.effect, cell.param), (1, 3));
-        assert_eq!((cells[1].effect, cells[1].param), (20, 125));
+        // Tempo byte 0x30, whole.
+        assert_eq!((cell.effect, cell.param), (1, 0x30));
+        assert_eq!((cells[1].effect, cells[1].param), (0, 0));
         // Two rows on, a break whose row is misread just as libopenmpt misreads it.
         assert_eq!((cells[9].effect, cells[9].param), (3, bcd_of(0x20 * 10 + 1)));
         let sample = &module.samples[0];

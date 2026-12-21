@@ -4,7 +4,7 @@
 use super::{Player, recall};
 use crate::module::{Format, NewNoteAction, VolCmd};
 use crate::quirks::Quirk;
-use crate::song::Song;
+use crate::song::{Song, TEMPO_UNIT};
 use crate::tables::{IT_VOLUME_PORTA, hertz_linear_slide, hertz_slide, modplug_slide, retrigger_volume, waveform};
 
 /// An effect, whichever format wrote it.
@@ -393,6 +393,14 @@ impl Player {
         let state = &mut self.channels[channel];
 
         match fx {
+            // Scream Tracker 2's tempo byte: ticks per row and tick length.
+            Fx::Speed(p) if module.st2_tempo => {
+                if p > 0 {
+                    self.speed = (p as u32 >> 4).max(1);
+                    let tempo = crate::tables::st2_tempo(p);
+                    (self.tempo, self.tempo_fraction) = (tempo / TEMPO_UNIT, tempo % TEMPO_UNIT);
+                }
+            }
             Fx::Speed(p) => {
                 if p > 0 {
                     self.speed = p as u32;
@@ -408,6 +416,7 @@ impl Player {
                         self.pending_tempo = Some(p as u32);
                     } else {
                         self.tempo = p as u32;
+                        self.tempo_fraction = 0;
                     }
                 }
             }
@@ -784,6 +793,7 @@ impl Player {
                 let step = (p & 15) as i32;
                 let tempo = self.tempo as i32 + if p & 0x10 != 0 { step } else { -step };
                 self.tempo = tempo.clamp(32, 255) as u32;
+                self.tempo_fraction = 0;
             }
             _ => {}
         }
