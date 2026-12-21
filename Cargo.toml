@@ -2,6 +2,7 @@
 name = "traqueur"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 description = "A tracker module player built with GPUI, with its own replayer in safe Rust"
 
 [workspace]

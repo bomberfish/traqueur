@@ -214,3 +214,8 @@ sRGB).
 
 `cargo run --release --example probe -- song.mod` measures how fast
 `piste` renders a file.
+
+## Licence
+
+MIT; see [LICENCE](LICENCE). The vendored copy of GPUI's macOS backend in
+`vendor/gpui_platform_macos` keeps its own Apache 2.0 licence.
