@@ -94,6 +94,13 @@ impl Traqueur {
         if !track.tracker.is_empty() {
             info = info.child(row("tracker", track.tracker.clone(), t));
         }
+        // The tracker habits being imitated for this file, when any are.
+        let quirks = track.song.module.quirks;
+        if !quirks.is_empty() {
+            let names: Vec<&str> = quirks.iter().map(|quirk| quirk.name()).collect();
+            let shown = if self.cfg.config.audio.quirks { names.join(", ") } else { "off".to_string() };
+            info = info.child(row("quirks", shown, t));
+        }
         info = info
             .child(row("file", track.file_name.clone(), t))
             .child(row("size", size_text(track.file_size), t))

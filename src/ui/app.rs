@@ -323,6 +323,7 @@ pub struct Traqueur {
     device: SharedString,
     exporting: Option<Arc<std::sync::atomic::AtomicU32>>,
     frames: FrameMeter,
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     debug_at: Option<Instant>,
     sidebar_view: Entity<PaneView>,
     detail_view: Entity<PaneView>,
