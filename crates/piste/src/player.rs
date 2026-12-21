@@ -2176,6 +2176,29 @@ mod tests {
     }
 
     #[test]
+    fn a_retrigger_may_bring_back_a_note_that_has_ended() {
+        // A one-shot sample far shorter than a tick, retriggered every
+        // other tick (E92).
+        let play = |revive: bool| {
+            let cells = vec![Cell { effect: 14, param: 0x92, ..note(61) }, Cell::default()];
+            let mut module = module(Format::Mod, cells);
+            module.samples[0].loop_ = Loop::default();
+            module.samples[0].data.truncate(16);
+            module.retrigger_restarts_ended_notes = revive;
+            let mut player = Player::new(Song::new(module), 48_000);
+            player.set_amiga(Amiga::Off);
+            // The first tick plays the sample out; the second has nothing.
+            render(&mut player, 1920);
+            let sounding = player.voices[0].active;
+            // The third retriggers it.
+            let (left, _) = render(&mut player, 960);
+            (sounding, left.iter().any(|sample| sample.abs() > 0.01))
+        };
+        assert_eq!(play(false), (false, false));
+        assert_eq!(play(true), (false, true));
+    }
+
+    #[test]
     fn impulse_tracker_vibrato_moves_before_it_sounds() {
         // H4F: a sixteen-tick cycle, fifteen sixteenths of a semitone
         // deep, already under way on the row's first tick.

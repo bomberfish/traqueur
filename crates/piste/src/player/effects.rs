@@ -1007,7 +1007,12 @@ impl Player {
     fn retrigger(&mut self, song: &Song, channel: usize) {
         let voice = &mut self.voices[channel];
         if !voice.active {
-            return;
+            // A note that played to its end, where that is no obstacle.
+            let ended = voice.foreground && !voice.dying && song.waves.get(voice.sample).is_some();
+            if !(ended && song.module.retrigger_restarts_ended_notes) {
+                return;
+            }
+            voice.active = true;
         }
         voice.cursor.position = 0;
         voice.in_sustain = !voice.key_off && song.waves.get(voice.sample).is_some_and(|wave| wave.sustain.is_some());

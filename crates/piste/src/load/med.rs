@@ -1825,6 +1825,8 @@ pub fn load(data: &[u8]) -> Result<Module> {
     module.first_tick_vibrato = FirstTick::Run;
     module.envelopes_skip_first_tick = true;
     module.period_limits = Some((if hardware_mixing { 113 * 4 } else { 55 * 4 }, u32::MAX));
+    // A retrigger brings back a note that has played to its end.
+    module.retrigger_restarts_ended_notes = true;
     module.warnings = std::mem::take(&mut songs.warnings);
     if song_count > 1 {
         module.warnings.push(format!("The file holds {song_count} songs: only the first is played"));
@@ -2289,6 +2291,7 @@ mod tests {
         assert_eq!((module.initial_speed, module.initial_tempo), (4, 122));
         assert_eq!((module.global_volume, module.mix_volume), (96, 32));
         assert!(!module.fast_volume_slides && !module.amiga_limits && !module.linear_slides);
+        assert!(module.retrigger_restarts_ended_notes);
         let channels = &module.channel_settings;
         assert_eq!(channels.iter().map(|channel| channel.pan).collect::<Vec<_>>(), [64, 192, 192, 64]);
         assert_eq!(channels.iter().map(|channel| channel.volume).collect::<Vec<_>>(), [64, 32, 64, 0]);

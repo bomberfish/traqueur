@@ -453,6 +453,9 @@ pub struct Module {
     /// first step on the first tick of a row, and further steps on every
     /// tick after it only at a speed of 1 (Oktalyzer).
     pub note_slides_on_first_tick: bool,
+    /// A retrigger (`E9x`, `Qxy`) starts a channel's last note over even
+    /// when it has played to its end (OctaMED).
+    pub retrigger_restarts_ended_notes: bool,
     /// The lowest and highest period a channel may reach, in the player's
     /// units (four to an Amiga period), for formats with limits of their
     /// own. Applied whatever `amiga_limits` says.
@@ -520,6 +523,7 @@ impl Module {
             envelopes_skip_first_tick: false,
             lone_instrument_restarts_envelopes: false,
             note_slides_on_first_tick: false,
+            retrigger_restarts_ended_notes: false,
             period_limits: None,
             st2_tempo: false,
             amiga_limits: false,
