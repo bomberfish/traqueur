@@ -2270,8 +2270,11 @@ impl Player {
 
             // Filter.
             if module.format == Format::It {
-                let cutoff = voice.cutoff as f32 * filter_scale;
-                if voice.cutoff < 127 || voice.resonance > 0 || filter_scale < 1.0 {
+                // Impulse Tracker's mixer multiplies the cutoff by the filter
+                // envelope as a byte, 0 to 255 out of 256: wide open is 255.
+                let level = (filter_scale * 256.0).min(255.0);
+                let cutoff = voice.cutoff as f32 * level / 256.0;
+                if voice.cutoff < 127 || voice.resonance > 0 || level < 255.0 {
                     voice.filter.set(cutoff, voice.resonance, self.rate);
                 } else if started {
                     // Wide open and without resonance, a note starts with
