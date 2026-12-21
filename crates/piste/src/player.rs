@@ -1359,9 +1359,11 @@ impl Player {
             return period.clamp(0, 32767);
         }
         if self.own_ways(module) && module.amiga_limits {
-            // The Amiga's hardware range, in quarter periods.
+            // The Amiga's hardware range, in quarter periods (Scream
+            // Tracker's own idea of it: B-5 down to C-3).
             match module.format {
                 Format::Mod => period.clamp(113 * 4, 856 * 4),
+                Format::S3m => period.clamp(453, 3424),
                 _ => period.clamp(64 * 4, 32767),
             }
         } else {
@@ -2183,10 +2185,11 @@ impl Player {
             let period = if module.format == Format::S3m && self.quirks.has(Quirk::St3PeriodLimits) {
                 // As a sixteen-bit speed: 0 stops the note, and below 0 is
                 // read as far beyond the top.
+                let (lowest, highest) = if module.amiga_limits { (453.0, 3424.0) } else { (64.0, 32767.0) };
                 match voice.period {
                     0 => 0.0,
-                    ..0 => 32767.0,
-                    _ => period.clamp(64.0, 32767.0),
+                    ..0 => highest,
+                    _ => period.clamp(lowest, highest),
                 }
             } else {
                 period
@@ -3365,6 +3368,21 @@ mod tests {
         let (audio, _) = render(&mut player, 960 * speed);
         assert_eq!(player.channels[0].period, 0);
         assert!(audio.iter().all(|value| value.abs() < 1e-6));
+    }
+
+    #[test]
+    fn scream_tracker_amiga_limits_hold_notes_between_c3_and_b5() {
+        // A very high note, slid further up, then a very low one slid down.
+        let up = Cell { effect: 6, param: 0x10, ..Cell::default() };
+        let down = Cell { effect: 5, param: 0x10, ..Cell::default() };
+        let mut module = module(Format::S3m, vec![note(100), up, note(13), down]);
+        module.amiga_limits = true;
+        let mut player = Player::new(Song::new(module), 48_000);
+        let speed = player.speed as usize;
+        render(&mut player, 960 * speed * 2);
+        assert_eq!(player.channels[0].period, 453);
+        render(&mut player, 960 * speed * 2);
+        assert_eq!(player.channels[0].period, 3424);
     }
 
     #[test]
