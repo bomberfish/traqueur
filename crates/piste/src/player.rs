@@ -90,6 +90,9 @@ struct Channel {
     /// Scream Tracker keeps one memory for nearly every effect.
     mem_shared: u8,
     high_offset: u32,
+    /// Where the channel's notes start (ProTracker's moved start, Scream
+    /// Tracker's remembered offset), in frames.
+    note_offset: u32,
 
     // Oscillators.
     vibrato_speed: u8,
@@ -1186,16 +1189,53 @@ impl Player {
 
         // Sample offset, when the row asks for one.
         let mut offset = 0u32;
+        let stacked = self.quirks.has(Quirk::StackedOffset);
+        let remembered = stacked || self.quirks.has(Quirk::OffsetWithoutInstrument);
+        let frames = song.sample_frames(sample_index);
         if let Fx::Offset(_) = state.fx {
-            let frames = song.sample_frames(sample_index);
-            let wanted = state.high_offset + ((state.mem_offset as u32) << 8);
-            if wanted < frames {
-                offset = wanted;
-            } else if module.format == Format::Xm {
-                // FastTracker: an offset past the end plays nothing.
-                self.displace(module, channel);
-                return;
+            let mut wanted = state.high_offset + ((state.mem_offset as u32) << 8);
+            let state = &mut self.channels[channel];
+            if stacked {
+                // ProTracker adds the amount once as the note starts, and
+                // once more after.
+                let amount = wanted;
+                state.note_offset = state.note_offset.saturating_add(amount);
+                wanted = state.note_offset;
+                state.note_offset = state.note_offset.saturating_add(amount);
+            } else if remembered {
+                state.note_offset = wanted;
             }
+            let loop_ = module.samples[sample_index].loop_;
+            let looped = loop_.kind != crate::module::LoopKind::None && loop_.end > loop_.start;
+            if wanted < frames && !(looped && wanted >= loop_.end) {
+                offset = wanted;
+            } else {
+                match module.format {
+                    // FastTracker: an offset past the end plays nothing.
+                    Format::Xm => {
+                        self.displace(module, channel);
+                        return;
+                    }
+                    // ProTracker goes to the loop, or off the sample's end.
+                    Format::Mod if looped => offset = loop_.start,
+                    Format::Mod => {
+                        self.displace(module, channel);
+                        return;
+                    }
+                    // Scream Tracker wraps an offset round the loop, and
+                    // plays nothing past the end of an unlooped sample.
+                    Format::S3m if looped => offset = (wanted - loop_.start) % (loop_.end - loop_.start) + loop_.start,
+                    Format::S3m => {
+                        self.displace(module, channel);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        } else if remembered && state.cell.instrument == 0 {
+            offset = state.note_offset.min(frames.saturating_sub(1));
+        } else {
+            self.channels[channel].note_offset = 0;
         }
 
         let instrument = if module.use_instruments { self.channels[channel].instrument } else { 0 };
@@ -1389,6 +1429,10 @@ impl Player {
         if cell.instrument != 0 {
             let state = &mut self.channels[channel];
             state.instrument = cell.instrument as usize;
+            // An instrument number puts ProTracker's moved start back.
+            if self.quirks.has(Quirk::StackedOffset) {
+                state.note_offset = 0;
+            }
             let note = if has_note { cell.note } else { state.pattern_note };
             let instrument = state.instrument;
             let found = self.resolve(module, instrument, note).or_else(|| {

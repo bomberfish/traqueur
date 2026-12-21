@@ -110,10 +110,17 @@ pub enum Quirk {
     /// ProTracker: `E9x` also retriggers on a row's first tick when the
     /// row has no note, and brings back a sample that has stopped.
     RetriggerWithoutNote,
+    /// ProTracker: `9xx` moves the channel's start for good, adding its
+    /// amount twice over; notes without an instrument number start from
+    /// there, and an instrument number puts it back.
+    StackedOffset,
+    /// Scream Tracker: a note without an instrument number starts from the
+    /// last sample offset the channel used.
+    OffsetWithoutInstrument,
 }
 
 impl Quirk {
-    pub const ALL: [Quirk; 30] = [
+    pub const ALL: [Quirk; 32] = [
         Quirk::VblankTiming,
         Quirk::VblankSuspect,
         Quirk::TempoOnSecondTick,
@@ -144,6 +151,8 @@ impl Quirk {
         Quirk::RetriggerFirstTick,
         Quirk::SampleSwap,
         Quirk::RetriggerWithoutNote,
+        Quirk::StackedOffset,
+        Quirk::OffsetWithoutInstrument,
     ];
 
     /// A short name for display.
@@ -179,6 +188,8 @@ impl Quirk {
             Quirk::RetriggerFirstTick => "Rxy first-tick rules",
             Quirk::SampleSwap => "sample swap at loop end",
             Quirk::RetriggerWithoutNote => "E9x on the first tick",
+            Quirk::StackedOffset => "9xx stacks",
+            Quirk::OffsetWithoutInstrument => "offset without instrument",
         }
     }
 }
@@ -201,11 +212,12 @@ impl Quirks {
                 Quirk::TempoOnSecondTick,
                 Quirk::SampleSwap,
                 Quirk::RetriggerWithoutNote,
+                Quirk::StackedOffset,
                 Quirk::NoSlideMemory,
                 Quirk::DelayBreakSkipsRow,
                 Quirk::LoopAfterDelaySkipsRow,
             ],
-            Format::S3m => &[Quirk::SharedEffectMemory],
+            Format::S3m => &[Quirk::SharedEffectMemory, Quirk::OffsetWithoutInstrument],
             Format::Xm => &[
                 Quirk::LoopAfterDelaySkipsRow,
                 Quirk::LoopRestartsNextPattern,
