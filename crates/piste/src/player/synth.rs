@@ -394,10 +394,8 @@ fn synth_jump(synth: &Synth, state: &mut SynthVoice, to: u8) {
     let Some(steps) = synth.tracks.get(1) else { return };
     let Some(target) = steps.iter().position(|step| matches!(step, Step::Mark(mark) if *mark >= to as u16)) else { return };
     let track = &mut state.tracks[1];
-    if track.next == 0 {
-        if let Some(Step::Pace(ticks)) = steps.first() {
-            (track.pace, track.countdown) = (*ticks, 0);
-        }
+    if let (0, Some(Step::Pace(ticks))) = (track.next, steps.first()) {
+        (track.pace, track.countdown) = (*ticks, 0);
     }
     (track.next, track.wait) = (target as u32, 0);
 }
