@@ -1,8 +1,6 @@
 //! Circular sample history for the oscilloscopes, addressed by absolute
 //! output frame so readers can ask for "the window ending at the playhead".
 
-use super::Voice;
-
 /// Samples of history kept per source (about 0.68 s at 48 kHz).
 pub const SCOPE_CAPACITY: usize = 1 << 15;
 const MASK: usize = SCOPE_CAPACITY - 1;
@@ -12,8 +10,8 @@ pub struct ScopeStore {
     /// One past the newest absolute frame written.
     pub end: u64,
     master: [Box<[f32]>; 2],
-    /// Indexed by module channel; `None` when no voice feeds that channel.
-    channels: Vec<Option<Box<[f32]>>>,
+    /// One ring per module channel; empty when channels are not tapped.
+    channels: Vec<Box<[f32]>>,
 }
 
 fn ring() -> Box<[f32]> {
@@ -25,32 +23,30 @@ impl ScopeStore {
         ScopeStore { generation: 0, end: 0, master: [ring(), ring()], channels: Vec::new() }
     }
 
-    pub(super) fn reset(&mut self, generation: u64, channels: usize, voices: &[Voice]) {
+    /// Starts over for a new module with `channels` tapped channels.
+    pub(super) fn reset(&mut self, generation: u64, channels: usize) {
         self.generation = generation;
-        let mut rings: Vec<Option<Box<[f32]>>> = (0..channels).map(|_| None).collect();
-        for voice in voices {
-            if let Some(slot) = rings.get_mut(voice.channel) {
-                *slot = Some(ring());
-            }
+        self.channels.resize_with(channels, ring);
+        for ring in &mut self.channels {
+            ring.fill(0.0);
         }
-        self.channels = rings;
     }
 
-    pub(super) fn write(&mut self, frame: u64, left: &[f32], right: &[f32], voices: &[Voice]) {
+    /// Appends a block. `taps` holds one plane of `stride` frames per
+    /// channel, of which the first `left.len()` are valid.
+    pub(super) fn write(&mut self, frame: u64, left: &[f32], right: &[f32], taps: &[f32], stride: usize) {
         let frames = left.len();
         let start = frame as usize & MASK;
         copy_in(&mut self.master[0], start, left);
         copy_in(&mut self.master[1], start, right);
-        for voice in voices {
-            if let Some(Some(ring)) = self.channels.get_mut(voice.channel) {
-                copy_in(ring, start, voice.samples(frames));
-            }
+        for (ring, plane) in self.channels.iter_mut().zip(taps.chunks_exact(stride.max(1))) {
+            copy_in(ring, start, &plane[..frames]);
         }
         self.end = frame + frames as u64;
     }
 
     pub fn has_channel(&self, channel: usize) -> bool {
-        matches!(self.channels.get(channel), Some(Some(_)))
+        channel < self.channels.len()
     }
 
     pub fn channel_count(&self) -> usize {
@@ -65,10 +61,10 @@ impl ScopeStore {
     }
 
     /// Like [`Self::read_master`] for one channel. Returns `false` when the
-    /// channel has no scope voice.
+    /// channel is not tapped.
     pub fn read_channel(&self, channel: usize, end: u64, out: &mut [f32]) -> bool {
         match self.channels.get(channel) {
-            Some(Some(ring)) => {
+            Some(ring) => {
                 self.read(ring, end, out);
                 true
             }

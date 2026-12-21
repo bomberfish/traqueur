@@ -6,8 +6,8 @@
 //!
 //!  * a [`Snapshot`] of the song position, stamped with the absolute output
 //!    frame at which that position becomes audible, and
-//!  * the block's samples (master mix and every isolated channel voice) into
-//!    the [`ScopeStore`].
+//!  * the block's samples (the master mix, and each channel's own signal as
+//!    tapped inside libopenmpt's mixer) into the [`ScopeStore`].
 //!
 //! The UI asks [`Shared::playhead`] which frame is being heard right now and
 //! uses that to look up the matching snapshot and scope window, so the
@@ -27,7 +27,6 @@ use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::UnboundedSender;
 use parking_lot::Mutex;
-use rayon::prelude::*;
 
 use crate::mpt::{Interpolation, Module};
 
@@ -35,36 +34,10 @@ use crate::mpt::{Interpolation, Module};
 /// with ~5 ms precision.
 pub const BLOCK: usize = 256;
 
-/// How a voice module is reduced to a single channel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Isolation {
-    /// Mute every other channel. Exact for most formats.
-    Mute,
-    /// Zero every other channel's volume before each block. Needed for
-    /// Scream Tracker modules, where muted channels stop processing effects
-    /// (which would let a voice drift away from the main mix).
-    Volume,
-}
-
-/// A copy of the module that only plays one channel, feeding its scope.
-pub struct Voice {
-    pub channel: usize,
-    pub module: Module,
-    buffer: Vec<f32>,
-}
-
-impl Voice {
-    pub fn new(channel: usize, module: Module) -> Self {
-        Voice { channel, module, buffer: vec![0.0; BLOCK] }
-    }
-}
-
 /// Everything the engine needs to play one module.
 pub struct LoadedTrack {
     pub generation: u64,
     pub main: Module,
-    pub voices: Vec<Voice>,
-    pub isolation: Isolation,
     pub channels: usize,
 }
 
@@ -296,6 +269,11 @@ struct Renderer {
     written: u64,
     left: Vec<f32>,
     right: Vec<f32>,
+    /// Channel signals of the block being rendered, `channels` planes of
+    /// `BLOCK` frames.
+    taps: Vec<f32>,
+    /// Whether the loaded module is recording its channels.
+    tapped: bool,
     load: f32,
 }
 
@@ -315,6 +293,8 @@ impl Renderer {
             written: 0,
             left: vec![0.0; BLOCK],
             right: vec![0.0; BLOCK],
+            taps: Vec::new(),
+            tapped: false,
             load: 0.0,
         }
     }
@@ -410,12 +390,6 @@ impl Renderer {
         track.main.set_repeat_count(repeat);
         track.main.set_tempo_factor(settings.tempo);
         track.main.set_pitch_factor(settings.pitch);
-        for voice in &mut track.voices {
-            voice.module.ctl_set_boolean("render.resampler.emulate_amiga", settings.amiga);
-            voice.module.set_repeat_count(repeat);
-            voice.module.set_tempo_factor(settings.tempo);
-            voice.module.set_pitch_factor(settings.pitch);
-        }
     }
 
     fn apply_mutes(&mut self) {
@@ -427,8 +401,12 @@ impl Renderer {
 
     fn handle(&mut self, command: Command) {
         match command {
-            Command::Load { track, flush, play } => {
-                self.shared.scopes.lock().reset(track.generation, track.channels, &track.voices);
+            Command::Load { mut track, flush, play } => {
+                self.tapped = track.main.tap_enable(BLOCK) > 0;
+                self.taps.clear();
+                self.taps.resize(track.channels * BLOCK, 0.0);
+                let tapped = if self.tapped { track.channels } else { 0 };
+                self.shared.scopes.lock().reset(track.generation, tapped);
                 self.track = Some(track);
                 self.mutes.clear();
                 self.audition = None;
@@ -446,7 +424,7 @@ impl Renderer {
                 self.shared.playing.store(false, Ordering::Release);
                 self.shared.ended.store(false, Ordering::Release);
                 self.flush();
-                self.shared.scopes.lock().reset(0, 0, &[]);
+                self.shared.scopes.lock().reset(0, 0);
             }
             Command::Play => {
                 if self.shared.ended.load(Ordering::Relaxed) {
@@ -497,14 +475,10 @@ impl Renderer {
         }
     }
 
-    /// Applies the same repositioning to the main module and every voice so
-    /// that they stay sample-locked.
+    /// Repositions the module and drops what was buffered from before.
     fn seek(&mut self, reposition: impl Fn(&mut Module)) {
         let Some(track) = self.track.as_mut() else { return };
         reposition(&mut track.main);
-        for voice in &mut track.voices {
-            reposition(&mut voice.module);
-        }
         self.audition = None;
         self.shared.ended.store(false, Ordering::Release);
         self.flush();
@@ -531,44 +505,23 @@ impl Renderer {
             vu: Vec::new(),
         };
 
+        track.main.tap_clear();
         let frames = track.main.read_stereo(rate, &mut self.left, &mut self.right);
         if frames == 0 {
             self.shared.ended.store(true, Ordering::Release);
             let _ = self.events.unbounded_send(Event::Finished(track.generation));
             return;
         }
-
-        let isolation = track.isolation;
-        let channels = track.channels as i32;
-        let render_voice = |voice: &mut Voice| {
-            if isolation == Isolation::Volume {
-                for other in 0..channels {
-                    if other as usize != voice.channel {
-                        voice.module.set_channel_volume(other, 0.0);
-                    }
-                }
-            }
-            let got = voice.module.read_mono(rate, &mut voice.buffer[..frames]);
-            voice.buffer[got..frames].fill(0.0);
-        };
-        if track.voices.len() >= 8 {
-            track.voices.par_iter_mut().for_each(render_voice);
-        } else {
-            track.voices.iter_mut().for_each(render_voice);
-        }
-
-        // Safety net: a voice that wandered off (some exotic effect behaving
-        // differently when its neighbours are silenced) is snapped back.
-        let order = track.main.current_order();
-        let row = track.main.current_row();
-        for voice in &mut track.voices {
-            if voice.module.current_order() != order || voice.module.current_row() != row {
-                voice.module.set_position_order_row(order, row);
+        let channels = track.channels;
+        if self.tapped {
+            for (channel, plane) in self.taps.chunks_exact_mut(BLOCK).enumerate() {
+                let got = track.main.tap_read(channel, &mut plane[..frames]);
+                plane[got..frames].fill(0.0);
             }
         }
 
         snapshot.playing_channels = track.main.current_playing_channels();
-        snapshot.vu = (0..channels).map(|channel| track.main.channel_vu(channel)).collect();
+        snapshot.vu = (0..channels as i32).map(|channel| track.main.channel_vu(channel)).collect();
 
         if let Ok(mut chunk) = output.producer.write_chunk(frames * 2) {
             let (first, second) = chunk.as_mut_slices();
@@ -586,7 +539,8 @@ impl Renderer {
             self.written,
             &self.left[..frames],
             &self.right[..frames],
-            &track.voices,
+            &self.taps,
+            BLOCK,
         );
 
         {
@@ -603,11 +557,5 @@ impl Renderer {
         let ratio = started.elapsed().as_secs_f32() / (frames as f32 / rate as f32);
         self.load += (ratio - self.load) * 0.02;
         self.shared.load.store(self.load.to_bits(), Ordering::Relaxed);
-    }
-}
-
-impl Voice {
-    pub(crate) fn samples(&self, frames: usize) -> &[f32] {
-        &self.buffer[..frames]
     }
 }

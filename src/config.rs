@@ -125,9 +125,6 @@ pub struct AudioConfig {
     pub ramping: i32,
     /// Emulate the Amiga's sound chip for MOD files.
     pub amiga: bool,
-    /// Load an isolated copy of the module per channel to drive the
-    /// per-channel oscilloscopes. Costs memory and a little CPU.
-    pub channel_scopes: bool,
 }
 
 impl Default for AudioConfig {
@@ -138,7 +135,6 @@ impl Default for AudioConfig {
             separation: 100,
             ramping: -1,
             amiga: true,
-            channel_scopes: true,
         }
     }
 }

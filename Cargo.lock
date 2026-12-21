@@ -5313,6 +5313,7 @@ name = "traqueur"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "cc",
  "cpal",
  "futures",
  "gpui",
@@ -5322,7 +5323,6 @@ dependencies = [
  "parking_lot",
  "pkg-config",
  "raw-window-handle",
- "rayon",
  "rtrb",
  "rustfft",
  "serde",

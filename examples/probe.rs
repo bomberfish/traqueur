@@ -1,87 +1,55 @@
-//! Development probe: checks pattern formatting and per-channel sync.
+//! Development probe: checks that libopenmpt's per-channel taps add up to
+//! the mix, and what they cost.
+use std::time::{Duration, Instant};
 use traqueur::mpt::Module;
 
 fn main() {
     let path = std::env::args().nth(1).expect("path");
     let data = std::fs::read(&path).unwrap();
-    let t = std::time::Instant::now();
-    let mut main = Module::load(&data, &[]).unwrap();
-    println!("load main: {:?}", t.elapsed());
-    let n = main.num_channels();
-    println!("lib {} ext {:?}", traqueur::mpt::library_version(), &traqueur::mpt::supported_extensions()[..8]);
-    println!(
-        "title={:?} type={} ch={} orders={} patterns={} ins={} smp={} dur={:.1}",
-        main.metadata("title"), main.metadata("type"), n, main.num_orders(), main.num_patterns(),
-        main.num_instruments(), main.num_samples(), main.duration()
-    );
-    let pat = main.order_pattern(0);
-    for row in 0..4 {
-        let mut line = String::new();
-        let mut hl = String::new();
-        for ch in 0..n.min(4) {
-            let (t, h) = main.format_cell(pat, row, ch);
-            line += &format!("[{t}]");
-            hl += &format!("[{h}]");
-        }
-        println!("{line}\n{hl}");
-    }
-    let t = std::time::Instant::now();
-    let mut voices: Vec<Module> = (0..n)
-        .map(|c| {
-            let mut m = Module::load(&data, &[]).unwrap();
-            for other in 0..n {
-                if std::env::var("VOL").is_ok() {
-                    if other != c { m.set_channel_volume(other, 0.0); }
-                } else {
-                    if other != c { m.set_channel_mute(other, true); }
+    let rate = 48_000;
+    let block = 256;
+    let seconds = 40;
+
+    let render = |tapped: bool| {
+        let mut module = Module::load(&data, &[]).unwrap();
+        // Compare against the centre of the stereo field.
+        module.set_stereo_separation(0);
+        let channels = module.num_channels() as usize;
+        let taps = if tapped { module.tap_enable(block) } else { 0 };
+        let (mut left, mut right) = (vec![0f32; block], vec![0f32; block]);
+        let mut tap = vec![0f32; block];
+        let mut sum = vec![0f32; block];
+        let (mut elapsed, mut worst, mut peak) = (Duration::ZERO, 0f32, 0f32);
+        for index in 0..(rate as usize * seconds / block) {
+            if index == 2000 {
+                module.set_position_seconds(70.0);
+            }
+            let started = Instant::now();
+            module.tap_clear();
+            let frames = module.read_stereo(rate, &mut left, &mut right);
+            sum.fill(0.0);
+            for channel in 0..taps {
+                let got = module.tap_read(channel, &mut tap);
+                for (total, sample) in sum.iter_mut().zip(&tap[..got]) {
+                    *total += sample;
                 }
             }
-            m
-        })
-        .collect();
-    println!("load {} voices: {:?}", n, t.elapsed());
-    let t = std::time::Instant::now();
-    let info = Module::load(&data, &[("load.skip_samples", "1")]).unwrap();
-    println!("load info (skip samples): {:?} rows={}", t.elapsed(), info.pattern_num_rows(pat));
-
-    let rate = 48000;
-    let block = 256;
-    let mut l = vec![0f32; block];
-    let mut r = vec![0f32; block];
-    let mut mono = vec![0f32; block];
-    let mut sum = vec![0f32; block];
-    let (mut tm, mut tv) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
-    let mut worst = 0f32;
-    let mut peak = 0f32;
-    let seconds = 40;
-    for i in 0..(rate as usize * seconds / block) {
-        if i == 2000 {
-            main.set_position_seconds(70.0);
-            for v in &mut voices { v.set_position_seconds(70.0); }
-        }
-        let t = std::time::Instant::now();
-        let got = main.read_stereo(rate, &mut l, &mut r);
-        tm += t.elapsed();
-        if got == 0 { break; }
-        sum.fill(0.0);
-        let t = std::time::Instant::now();
-        for (c, v) in voices.iter_mut().enumerate() {
-            if std::env::var("VOL").is_ok() {
-                for other in 0..n { if other != c as i32 { v.set_channel_volume(other, 0.0); } }
+            elapsed += started.elapsed();
+            if frames == 0 {
+                break;
             }
-            v.read_mono(rate, &mut mono);
-            for (s, m) in sum.iter_mut().zip(&mono) { *s += m; }
+            for frame in 0..frames {
+                let mono = (left[frame] + right[frame]) * 0.5;
+                peak = peak.max(mono.abs());
+                worst = worst.max((mono - sum[frame]).abs());
+            }
         }
-        tv += t.elapsed();
-        for k in 0..block {
-            let m = (l[k] + r[k]) * 0.5;
-            peak = peak.max(m.abs());
-            worst = worst.max((m - sum[k]).abs());
-        }
-        if voices.iter().any(|v| v.current_row() != main.current_row() || v.current_order() != main.current_order()) {
-            println!("DESYNC at block {i}");
-            break;
-        }
-    }
-    println!("main render {:?}, voices render {:?} for {seconds}s audio; peak {peak:.3}, worst sum error {worst:.4}", tm, tv);
+        (channels, taps, elapsed, worst, peak)
+    };
+
+    let (channels, _, plain, _, peak) = render(false);
+    let (_, taps, tapped, worst, _) = render(true);
+    println!(
+        "{channels} ch, {taps} tapped: render {plain:?} plain, {tapped:?} tapped for {seconds}s; peak {peak:.3}, taps vs mix differ by at most {worst:.4}"
+    );
 }

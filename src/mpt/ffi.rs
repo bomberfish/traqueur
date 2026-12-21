@@ -165,6 +165,19 @@ unsafe extern "C" {
         pad: c_int,
     ) -> *const c_char;
 
+    // Per-channel taps, added by the patch in vendor/libopenmpt.
+    #[cfg(feature = "vendored-libopenmpt")]
+    pub fn openmpt_module_tap_enable(m: *mut openmpt_module, capacity: usize) -> i32;
+    #[cfg(feature = "vendored-libopenmpt")]
+    pub fn openmpt_module_tap_clear(m: *mut openmpt_module);
+    #[cfg(feature = "vendored-libopenmpt")]
+    pub fn openmpt_module_tap_read(
+        m: *mut openmpt_module,
+        channel: i32,
+        dst: *mut f32,
+        count: usize,
+    ) -> usize;
+
     pub fn openmpt_module_ctl_set_boolean(m: *mut openmpt_module, ctl: *const c_char, value: c_int) -> c_int;
     pub fn openmpt_module_ctl_set_integer(m: *mut openmpt_module, ctl: *const c_char, value: i64) -> c_int;
     pub fn openmpt_module_ctl_set_floatingpoint(m: *mut openmpt_module, ctl: *const c_char, value: f64) -> c_int;

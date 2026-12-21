@@ -226,6 +226,33 @@ impl Traqueur {
                         cx.listener(|this, _, window, cx| this.on_toggle_settings(&ToggleSettings, window, cx)),
                     ),
             );
+        // Where the top bar replaces the native title bar and the platform
+        // draws no buttons of its own, provide them.
+        let own_controls = cfg!(target_os = "windows")
+            || (cfg!(not(target_os = "macos"))
+                && matches!(window.window_decorations(), gpui::Decorations::Client { .. }));
+        if own_controls && !window.is_fullscreen() {
+            bar = bar
+                .child(self.sep(t))
+                .child(
+                    self.icon_chip(Icon::Minus, None, false, t)
+                        .id("window-minimise")
+                        .window_control_area(WindowControlArea::Min)
+                        .on_click(cx.listener(|_, _, window, _| window.minimize_window())),
+                )
+                .child(
+                    self.icon_chip(Icon::Square, None, false, t)
+                        .id("window-maximise")
+                        .window_control_area(WindowControlArea::Max)
+                        .on_click(cx.listener(|_, _, window, _| window.zoom_window())),
+                )
+                .child(
+                    self.icon_chip(Icon::Close, None, false, t)
+                        .id("window-close")
+                        .window_control_area(WindowControlArea::Close)
+                        .on_click(cx.listener(|this, _, window, cx| this.on_quit(&Quit, window, cx))),
+                );
+        }
         bar
     }
 

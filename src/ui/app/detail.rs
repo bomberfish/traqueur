@@ -240,9 +240,6 @@ impl Traqueur {
                 .child(section("warnings", t))
                 .child(div().text_color(t.orange).child(track.warnings.clone()));
         }
-        if let Some(note) = &track.scope_note {
-            info = info.child(section("scopes", t)).child(div().text_color(t.fg_dim).child(note.clone()));
-        }
         info
     }
 

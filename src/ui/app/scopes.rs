@@ -105,12 +105,11 @@ fn grid(count: usize, width: f32, height: f32) -> (usize, usize) {
 }
 
 impl Traqueur {
-    /// The per-channel oscilloscope grid. Without channel voices (scopes
-    /// off, or a module too large for them) it shows the master bus instead.
+    /// The per-channel oscilloscope grid. When channels cannot be told
+    /// apart (a system libopenmpt) it shows the master bus instead.
     pub(super) fn render_scopes(
         &self,
         track: &Arc<TrackInfo>,
-        voiced: bool,
         playhead: u64,
         t: &Theme,
         cx: &mut Context<Self>,
@@ -125,6 +124,7 @@ impl Traqueur {
         let coloured = self.cfg.config.ui.channel_colours;
         let playing = self.is_playing();
         let generation = track.generation;
+        let tapped = track.channel_scopes;
 
         canvas(
             |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
@@ -143,7 +143,7 @@ impl Traqueur {
                 // Scopes of the previous song may linger for a moment.
                 let fresh = store.generation == generation;
 
-                if !voiced || !fresh {
+                if !tapped || !fresh {
                     // One wide scope of the mix.
                     let window_len = (rate as f32 * MASTER_SPAN) as usize;
                     let total = window_len * 2;
@@ -163,20 +163,10 @@ impl Traqueur {
                         faded(t.border, 0.7),
                     ));
                     paint_trace(window, bounds, view, 0.9, t.accent, glow);
-                    if let Some(note) = &track.scope_note {
-                        mono.paint(
-                            window,
-                            note,
-                            point(bounds.left() + ch, bounds.bottom() - small * 0.6),
-                            small,
-                            ch,
-                            t.fg_faint,
-                        );
-                    }
                     return;
                 }
 
-                let channels: Vec<usize> = (0..track.channels).filter(|channel| track.voiced[*channel]).collect();
+                let channels: Vec<usize> = (0..track.channels).filter(|channel| track.used[*channel]).collect();
                 let count = channels.len();
                 let (columns, rows) = grid(count, bounds.size.width / px(1.), bounds.size.height / px(1.));
                 let cell_width = bounds.size.width / columns as f32;

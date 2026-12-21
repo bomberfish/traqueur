@@ -8,9 +8,9 @@ fn main() {
     let (tx, mut rx) = futures::channel::mpsc::unbounded();
     let engine = Engine::new(tx);
     engine.shared.set_volume(if std::env::var("AUDIBLE").is_ok() { 0.5 } else { 0.0 });
-    let loaded = traqueur::track::load(std::path::Path::new(&path), 1, true).unwrap();
-    println!("{} [{}] {} ch, voiced {:?}", loaded.info.display_title(), loaded.info.format, loaded.info.channels,
-        loaded.info.voiced.iter().filter(|v| **v).count());
+    let loaded = traqueur::track::load(std::path::Path::new(&path), 1).unwrap();
+    println!("{} [{}] {} ch, {} used", loaded.info.display_title(), loaded.info.format, loaded.info.channels,
+        loaded.info.used.iter().filter(|v| **v).count());
     engine.send(Command::SetSettings(RenderSettings::default()));
     engine.send(Command::Load { track: loaded.track, flush: true, play: true });
     let start = std::time::Instant::now();

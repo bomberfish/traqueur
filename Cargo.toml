@@ -3,15 +3,23 @@ name = "traqueur"
 version = "0.1.0"
 edition = "2024"
 description = "A tracker module player built with GPUI and libopenmpt"
-license = "MIT"
 build = "build.rs"
+
+[features]
+default = ["vendored-libopenmpt"]
+# Compile the bundled libopenmpt, patched to record each channel's signal
+# for the per-channel oscilloscopes.
+vendored-libopenmpt = ["dep:cc"]
+# Link the system's libopenmpt instead (build with `--no-default-features
+# --features system-libopenmpt`). The oscilloscope then shows the master bus
+# only, since stock libopenmpt cannot tell channels apart.
+system-libopenmpt = ["dep:pkg-config", "dep:vcpkg"]
 
 [dependencies]
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
 cpal = "0.18"
 anyhow = "1"
-rayon = "1"
 parking_lot = "0.12"
 rustfft = "6"
 serde = { version = "1", features = ["derive"] }
@@ -23,10 +31,11 @@ rtrb = "0.3"
 futures = "0.3"
 
 [build-dependencies]
-pkg-config = "0.3"
+cc = { version = "1", features = ["parallel"], optional = true }
+pkg-config = { version = "0.3", optional = true }
 
 [target.'cfg(windows)'.build-dependencies]
-vcpkg = "0.2"
+vcpkg = { version = "0.2", optional = true }
 
 [profile.dev]
 opt-level = 1

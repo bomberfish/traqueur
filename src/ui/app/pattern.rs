@@ -128,9 +128,10 @@ impl Traqueur {
                 });
                 let indices = columns.indices();
                 let text_width = ch * indices.len() as f32;
-                // Spare width loosens the columns a little, up to a point.
+                // Spare width is shared out so the columns span the view,
+                // short of spreading a couple of channels absurdly thin.
                 let cell_width = snap(
-                    (available / channels as f32).clamp(natural(columns), text_width + ch * 5.0),
+                    (available / channels as f32).clamp(natural(columns), text_width + ch * 18.0),
                     scale,
                 );
                 let total_width = cell_width * channels as f32;
@@ -159,12 +160,10 @@ impl Traqueur {
                 let body = Bounds::new(point(bounds.left(), body_top), size(bounds.size.width, body_height));
                 let first_channel = ((scroll / cell_width).floor() as usize).min(channels - 1);
                 let last_channel = (((scroll + available) / cell_width).ceil() as usize).min(channels);
-                let right_edge = (body_left + total_width - scroll).min(bounds.right());
 
-                // The playing row sits in a fixed band; rows glide through it.
-                // Half a row of lead keeps the playing row centred on the band
-                // for the whole of its duration.
-                let glide = row_height * (fraction - 0.5);
+                // The playing row sits in a fixed band; rows glide through it,
+                // each one landing squarely in the band as it triggers.
+                let glide = row_height * fraction;
                 let above = ((centre_top - body_top) / row_height).ceil() as i32 + 1;
                 let below = ((body.bottom() - centre_top) / row_height).ceil() as i32 + 1;
 
@@ -190,14 +189,11 @@ impl Traqueur {
                         if strength > 0.0 {
                             let alpha = strength * if found.current { 1.0 } else { 0.5 };
                             window.paint_quad(fill(
-                                Bounds::new(
-                                    point(bounds.left(), top),
-                                    size(right_edge - bounds.left(), row_height),
-                                ),
+                                Bounds::new(point(bounds.left(), top), size(bounds.size.width, row_height)),
                                 faded(t.bg_hover, alpha),
                             ));
                         }
-                        located.push((top, found));
+                        located.push((top, found, offset == 0));
                     }
 
                     window.paint_quad(fill(
@@ -205,12 +201,18 @@ impl Traqueur {
                         t.bg_sel,
                     ));
 
-                    for (top, found) in &located {
+                    for (top, found, playing) in &located {
                         let dim = if found.current { 1.0 } else { 0.38 };
                         let beat = if found.data.rows_per_beat > 0 { found.data.rows_per_beat } else { 4 };
                         let number =
                             if hex { format!("{:02X}", found.row) } else { format!("{:>3}", found.row) };
-                        let number_color = if found.row % beat == 0 { t.fg_dim } else { t.fg_faint };
+                        let number_color = if *playing {
+                            t.fg
+                        } else if found.row % beat == 0 {
+                            t.fg_dim
+                        } else {
+                            t.fg_faint
+                        };
                         let number_left = bounds.left() + gutter - ch * (number.len() as f32 + 1.0);
                         mono.paint(
                             window,
@@ -226,15 +228,15 @@ impl Traqueur {
                     // never runs them under the row numbers.
                     let cells = Bounds::new(point(body_left, body_top), size(available, body_height));
                     window.with_content_mask(Some(gpui::ContentMask { bounds: cells }), |window| {
-                        for (top, found) in &located {
+                        for (top, found, _) in &located {
                             let y = *top + baseline;
                             let dim = if found.current { 1.0 } else { 0.38 };
                             for channel in first_channel..last_channel.min(found.data.channels) {
                                 let cell = found.data.cell(found.row, channel);
                                 let muted = mutes.get(channel).copied().unwrap_or(false);
                                 let alpha = dim * if muted { 0.3 } else { 1.0 };
-                                let left = body_left + cell_width * channel as f32 - scroll
-                                    + (cell_width - text_width) / 2.0;
+                                // Flush with the channel number in the header.
+                                let left = body_left + cell_width * channel as f32 - scroll + ch * 0.75;
                                 for (slot, index) in indices.iter().enumerate() {
                                     debug_assert!(*index < CELL_WIDTH);
                                     let character = cell.text[*index];
@@ -386,7 +388,7 @@ impl Traqueur {
                                 entity.update(cx, |this, cx| this.toggle_mute(channel, solo, cx));
                             }
                         } else if event.button == MouseButton::Left && event.click_count == 2 {
-                            let glide = layout.row_height * (layout.fraction - 0.5);
+                            let glide = layout.row_height * layout.fraction;
                             let offset = ((position.y - layout.centre_top + glide) / layout.row_height)
                                 .floor() as i32;
                             if let Some(found) = locate(&track, order, row, offset) {

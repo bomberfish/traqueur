@@ -64,7 +64,7 @@ impl Traqueur {
                 .items_center()
                 .min_h(t.row)
                 .gap(t.ch)
-                .child(div().w(t.ch * 12.).flex_none().whitespace_nowrap().text_color(t.fg_dim).child(label))
+                .child(div().w(t.ch * 14.).flex_none().whitespace_nowrap().text_color(t.fg_dim).child(label))
         };
         let chips = || div().flex().flex_wrap().flex_1().gap(px(2.));
         let section = |title: &'static str, t: &Theme| {
@@ -124,7 +124,7 @@ impl Traqueur {
             .absolute()
             .top(px(TITLEBAR_HEIGHT + 2.))
             .right(t.pad)
-            .w(t.ch * 62.)
+            .w(t.ch * 64.)
             .flex()
             .flex_col()
             .gap(px(2.))
@@ -243,14 +243,6 @@ impl Traqueur {
                             cx,
                             |config| config.audio.amiga = !config.audio.amiga,
                         ))
-                        .child(toggle(
-                            "channel scopes",
-                            config.audio.channel_scopes,
-                            Some("load a copy of the module per channel to drive its oscilloscope. Applies from the next module"),
-                            t,
-                            cx,
-                            |config| config.audio.channel_scopes = !config.audio.channel_scopes,
-                        )),
                 ),
             )
             .child(section("session", t))

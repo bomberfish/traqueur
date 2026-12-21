@@ -10,6 +10,10 @@ use std::ptr;
 /// (`"C-5 01v64 A0F"`: note, instrument, volume column, effect column).
 pub const CELL_WIDTH: usize = 13;
 
+/// Whether this build of libopenmpt can record each channel's signal (the
+/// bundled, patched copy can; a system library cannot).
+pub const CHANNEL_TAPS: bool = cfg!(feature = "vendored-libopenmpt");
+
 /// An owned libopenmpt module.
 ///
 /// A module is not safe to use from several threads at once, but it can be
@@ -167,6 +171,47 @@ impl Module {
         }
     }
 
+    // --- channel taps ----------------------------------------------------
+
+    /// Starts recording what each pattern channel adds to the mix, with
+    /// room for `capacity` frames between clears. Returns the number of
+    /// channels recorded, 0 when this libopenmpt cannot do it.
+    pub fn tap_enable(&mut self, capacity: usize) -> usize {
+        #[cfg(feature = "vendored-libopenmpt")]
+        {
+            unsafe { ffi::openmpt_module_tap_enable(self.raw, capacity).max(0) as usize }
+        }
+        #[cfg(not(feature = "vendored-libopenmpt"))]
+        {
+            let _ = capacity;
+            0
+        }
+    }
+
+    /// Forgets the recorded frames; call before each render.
+    #[inline]
+    pub fn tap_clear(&mut self) {
+        #[cfg(feature = "vendored-libopenmpt")]
+        unsafe {
+            ffi::openmpt_module_tap_clear(self.raw)
+        }
+    }
+
+    /// Copies the mono signal `channel` contributed since the last clear.
+    /// Returns the number of frames copied.
+    #[inline]
+    pub fn tap_read(&mut self, channel: usize, out: &mut [f32]) -> usize {
+        #[cfg(feature = "vendored-libopenmpt")]
+        {
+            unsafe { ffi::openmpt_module_tap_read(self.raw, channel as i32, out.as_mut_ptr(), out.len()) }
+        }
+        #[cfg(not(feature = "vendored-libopenmpt"))]
+        {
+            let _ = (channel, out);
+            0
+        }
+    }
+
     // --- transport -------------------------------------------------------
 
     pub fn duration(&self) -> f64 {
@@ -269,13 +314,6 @@ impl Module {
     pub fn set_channel_mute(&mut self, channel: i32, mute: bool) {
         if let Some(f) = self.interactive.set_channel_mute_status {
             unsafe { f(self.ext, channel, mute as c_int) };
-        }
-    }
-
-    /// Sets a channel's volume, `0.0..=1.0`.
-    pub fn set_channel_volume(&mut self, channel: i32, volume: f64) {
-        if let Some(f) = self.interactive.set_channel_volume {
-            unsafe { f(self.ext, channel, volume) };
         }
     }
 

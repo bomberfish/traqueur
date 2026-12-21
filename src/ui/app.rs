@@ -452,6 +452,16 @@ impl Traqueur {
         })
         .detach();
 
+        // Closing the window quits; make sure nothing is left unsaved.
+        cx.on_app_quit(|this, _| {
+            if std::mem::take(&mut this.cfg_dirty) {
+                this.cfg.save();
+            }
+            this.save_session();
+            async {}
+        })
+        .detach();
+
         #[cfg(debug_assertions)]
         if std::env::var_os("TRAQUEUR_DEBUG").is_some() {
             let ticks: u64 = std::env::var("TRAQUEUR_DEBUG_AT")
@@ -673,14 +683,13 @@ impl Traqueur {
         self.generation += 1;
         let generation = self.generation;
         self.loading = true;
-        let scopes = self.cfg.config.audio.channel_scopes;
         self.playlist_scroll.scroll_to_item(index, ScrollStrategy::Center);
         self.save_session();
 
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { track::load(&path, generation, scopes) })
+                .spawn(async move { track::load(&path, generation) })
                 .await;
             this.update(cx, |this, cx| this.loaded(generation, index, result, flush, cx)).ok();
         })
@@ -732,8 +741,6 @@ impl Traqueur {
                 }
                 if !info.warnings.is_empty() {
                     self.info(info.warnings.lines().next().unwrap_or_default().to_string());
-                } else if let Some(note) = &info.scope_note {
-                    self.info(note.clone());
                 } else {
                     self.notice = None;
                 }
@@ -1477,7 +1484,6 @@ impl Render for Traqueur {
         }
         let mut centre = div().flex().flex_col().flex_1().min_w_0().h_full();
         if let Some(track) = self.track.clone() {
-            let voiced = track.voiced.iter().any(|voiced| *voiced);
             if ui.scopes {
                 let share = ui.scope_share.clamp(0.1, 0.8);
                 centre = centre
@@ -1487,7 +1493,7 @@ impl Render for Traqueur {
                             .flex_none()
                             .w_full()
                             .h(gpui::relative(share))
-                            .child(self.render_scopes(&track, voiced, playhead, &t, cx)),
+                            .child(self.render_scopes(&track, playhead, &t, cx)),
                     )
                     .child(self.resize_handle(Pane::Scopes, &t));
             }

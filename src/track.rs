@@ -6,15 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use rayon::prelude::*;
 
-use crate::audio::{Isolation, LoadedTrack, Voice};
-use crate::mpt::{CELL_WIDTH, Interpolation, Module};
-
-/// Upper bound on the memory spent on per-channel scope voices, estimated
-/// as file size times voice count.
-const VOICE_BUDGET_BYTES: u64 = 768 * 1024 * 1024;
-const MAX_VOICES: usize = 64;
+use crate::audio::LoadedTrack;
+use crate::mpt::{CELL_WIDTH, CHANNEL_TAPS, Interpolation, Module};
 
 /// One formatted pattern cell.
 #[derive(Clone, Copy)]
@@ -75,10 +69,10 @@ pub struct TrackInfo {
     pub subsongs: Vec<String>,
     /// Length of each subsong in seconds.
     pub subsong_durations: Vec<f64>,
-    /// Which channels have an oscilloscope voice.
-    pub voiced: Vec<bool>,
-    /// Why per-channel scopes are unavailable, if they are.
-    pub scope_note: Option<String>,
+    /// Which channels play any notes; the rest get no oscilloscope.
+    pub used: Vec<bool>,
+    /// Whether each channel's own signal is available to draw.
+    pub channel_scopes: bool,
     /// The raw file, kept for exporting and the waveform overview.
     pub data: Arc<Vec<u8>>,
     patterns: Mutex<PatternSource>,
@@ -222,9 +216,8 @@ pub struct Loaded {
     pub info: Arc<TrackInfo>,
 }
 
-/// Loads a module from disk. With `scopes`, also loads one isolated voice
-/// per used channel to drive the per-channel oscilloscopes.
-pub fn load(path: &Path, generation: u64, scopes: bool) -> Result<Loaded, String> {
+/// Loads a module from disk.
+pub fn load(path: &Path, generation: u64) -> Result<Loaded, String> {
     let data = std::fs::read(path).map_err(|error| format!("could not read file: {error}"))?;
     let data = Arc::new(data);
     let file_name = path
@@ -242,43 +235,7 @@ pub fn load(path: &Path, generation: u64, scopes: bool) -> Result<Loaded, String
     let pattern_rows: Vec<i32> =
         (0..main.num_patterns()).map(|pattern| main.pattern_num_rows(pattern)).collect();
     let format = main.metadata("type").to_ascii_uppercase();
-    let isolation = if format == "S3M" { Isolation::Volume } else { Isolation::Mute };
-
-    let mut voiced = vec![false; channels];
-    let mut scope_note = None;
-    let mut voices = Vec::new();
-    if scopes && channels > 0 {
-        let used = used_channels(&info_module, &orders, channels);
-        let wanted: Vec<usize> = (0..channels).filter(|channel| used[*channel]).collect();
-        let estimate = data.len() as u64 * wanted.len() as u64;
-        if wanted.len() > MAX_VOICES {
-            scope_note = Some(format!("{} channels is too many for per-channel scopes", wanted.len()));
-        } else if estimate > VOICE_BUDGET_BYTES {
-            scope_note = Some("module is too large for per-channel scopes".to_string());
-        } else {
-            let loaded: Vec<Option<Voice>> = wanted
-                .par_iter()
-                .map(|&channel| {
-                    let mut module = Module::load(&data, &[("load.skip_plugins", "0")]).ok()?;
-                    module.set_interpolation(Interpolation::Linear);
-                    if isolation == Isolation::Mute {
-                        // Never unmute: channels the file itself mutes must
-                        // stay muted or the voice would play different data.
-                        for other in 0..channels {
-                            if other != channel {
-                                module.set_channel_mute(other as i32, true);
-                            }
-                        }
-                    }
-                    Some(Voice::new(channel, module))
-                })
-                .collect();
-            for voice in loaded.into_iter().flatten() {
-                voiced[voice.channel] = true;
-                voices.push(voice);
-            }
-        }
-    }
+    let used = used_channels(&info_module, &orders, channels);
 
     // Measure each subsong on a throwaway instance so the selection of the
     // modules that play and answer queries is left alone.
@@ -317,14 +274,14 @@ pub fn load(path: &Path, generation: u64, scopes: bool) -> Result<Loaded, String
         channel_names: names(channels as i32, |index| main.channel_name(index)),
         subsongs: names(main.num_subsongs(), |index| main.subsong_name(index)),
         subsong_durations,
-        voiced,
-        scope_note,
+        channel_scopes: CHANNEL_TAPS && used.iter().any(|used| *used),
+        used,
         data,
         patterns: Mutex::new(PatternSource { module: info_module, cache: HashMap::new() }),
     };
 
     Ok(Loaded {
-        track: Box::new(LoadedTrack { generation, main, voices, isolation, channels }),
+        track: Box::new(LoadedTrack { generation, main, channels }),
         info: Arc::new(info),
     })
 }
