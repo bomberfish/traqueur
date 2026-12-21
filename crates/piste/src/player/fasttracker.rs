@@ -881,9 +881,11 @@ impl Player {
             self.voices[channel].restart_envelopes();
         }
         let Some(sample) = sample else {
-            // No sample to play: the note is silence.
+            // No sample to play: the note is silence, the one before it
+            // fading out over a few milliseconds as FastTracker's mixer
+            // fades any note it stops.
             if !glide {
-                self.voices[channel].active = false;
+                self.voices[channel].dying = true;
             }
             return;
         };
@@ -1257,8 +1259,9 @@ mod tests {
         let mut missing = player(song(cells));
         let (left, _) = peaks(&mut missing, 960 * 6);
         assert!(left > 0.05);
-        peaks(&mut missing, 960 * 6);
-        let (left, right) = peaks(&mut missing, 960 * 6 * 2);
+        // The old note fades out within the row.
+        peaks(&mut missing, 960 * 9);
+        let (left, right) = peaks(&mut missing, 960 * 3 * 2);
         assert!(left < 1e-4 && right < 1e-4, "{left} {right}");
         // So is one on a key its instrument leaves empty.
         let mut cells = vec![cell(61, 1), Cell::default(), cell(73, 1), Cell::default()];
@@ -1266,8 +1269,8 @@ mod tests {
         let mut module = song(cells);
         module.instruments[0].keymap[72].1 = 0;
         let mut empty = player(module);
-        peaks(&mut empty, 960 * 12);
-        let (left, right) = peaks(&mut empty, 960 * 6 * 2);
+        peaks(&mut empty, 960 * 15);
+        let (left, right) = peaks(&mut empty, 960 * 3 * 2);
         assert!(left < 1e-4 && right < 1e-4, "{left} {right}");
     }
 
