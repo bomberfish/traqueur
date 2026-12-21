@@ -241,6 +241,7 @@ impl Player {
         let format = module.format;
         let scream = matches!(format, Format::S3m | Format::It);
         let quirks = self.quirks;
+        let cell = if format == Format::It { self.impulse_cell(module, channel, cell) } else { cell };
         let state = &mut self.channels[channel];
         state.cell = cell;
         state.vibrato_delta = 0;
@@ -328,8 +329,15 @@ impl Player {
 
         // A delayed note waits, with the rest of its cell, for its tick.
         if let Fx::NoteDelay(ticks) = fx {
+            // Impulse Tracker has no delay of nothing: `SD0` is `SD1`. A
+            // delay the row is too short for never plays its note, but
+            // the instrument number is remembered.
+            let ticks = if format == Format::It { ticks.max(1) } else { ticks };
             if ticks > 0 {
                 state.delay = ticks as u32;
+                if format == Format::It && state.delay >= self.speed + self.fine_delay && cell.instrument != 0 {
+                    state.waiting_instrument = cell.instrument as usize;
+                }
                 return;
             }
         }
@@ -387,6 +395,8 @@ impl Player {
             Fx::SetPan(p) => {
                 state.pan = p as i32;
                 state.surround = false;
+                state.restore_pan = None;
+                state.panbrello_hold = 0;
             }
             Fx::Surround(on) => state.surround = on,
             Fx::LedFilter(on) => self.led_filter = on,
@@ -542,6 +552,7 @@ impl Player {
             Fx::Tremolo(_) if every_tick => self.tremolo(song, channel),
             Fx::Panbrello(_) if every_tick => self.panbrello(channel),
             Fx::MultiRetrigger(p) if scream => self.multi_retrigger(song, channel, p, 0),
+            Fx::Tremor(p) if format == Format::It => self.tremor_impulse(song, channel, p, true),
             Fx::Tremor(p) if scream => self.tremor(song, channel, p),
             _ => {}
         }
@@ -580,6 +591,7 @@ impl Player {
         let fast = !self.quirks.is_empty() && module.fast_volume_slides && format == Format::S3m;
         let modplug = self.modplug_periods(module);
         let tick = self.tick;
+        let glide = if format == Format::It { super::impulse::glide } else { tone_porta };
 
         let delay = self.channels[channel].delay;
         if delay != 0 {
@@ -623,7 +635,7 @@ impl Player {
                 let shared = format == Format::It && !module.compatible_gxx;
                 let memory = if shared { &mut state.mem_porta_up } else { &mut state.mem_tone_porta };
                 let amount = recall(memory, amount);
-                tone_porta(state, amount, modplug);
+                glide(state, amount, modplug);
             }
             _ => {}
         }
@@ -643,14 +655,14 @@ impl Player {
                     state.period = bend(state.period, -(p as i32 * 4), modplug);
                 }
             }
-            Fx::TonePorta(p) => tone_porta(state, p, modplug),
+            Fx::TonePorta(p) => glide(state, p, modplug),
             Fx::TonePortaVol(p) => {
                 let amount = if format == Format::It && !module.compatible_gxx {
                     state.mem_porta_up
                 } else {
                     state.mem_tone_porta
                 };
-                tone_porta(state, amount, modplug);
+                glide(state, amount, modplug);
                 state.volume = (state.volume + slide(p, false, scream, fast)).clamp(0, 64);
             }
             Fx::VolSlide(p) | Fx::VibratoVol(p) => {
@@ -704,6 +716,7 @@ impl Player {
                 }
             }
             Fx::MultiRetrigger(p) => self.multi_retrigger(song, channel, p, tick),
+            Fx::Tremor(p) if format == Format::It => self.tremor_impulse(song, channel, p, false),
             Fx::Tremor(p) => self.tremor(song, channel, p),
             Fx::KeyOff(at) => {
                 if tick == at as u32 {
@@ -796,7 +809,7 @@ fn bend(period: i32, amount: i32, modplug: bool) -> i32 {
 }
 
 /// Moves a channel's pitch towards the note it is gliding to.
-fn tone_porta(state: &mut super::Channel, amount: u8, modplug: bool) {
+pub(super) fn tone_porta(state: &mut super::Channel, amount: u8, modplug: bool) {
     let step = amount as i32 * 4;
     if state.period < state.target_period {
         state.period = bend(state.period, -step, modplug).min(state.target_period);

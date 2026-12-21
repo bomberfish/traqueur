@@ -35,6 +35,13 @@ pub enum Quirk {
     SharedEffectMemory,
     /// Impulse Tracker: pitch is a whole number of hertz.
     WholeHertz,
+    /// Impulse Tracker: in a song with instruments, a note whose
+    /// instrument has no sample for it takes the whole cell with it,
+    /// effects included.
+    EmptyKeySwallowsCell,
+    /// Impulse Tracker: a channel that has played nothing remembers C-0,
+    /// which an instrument number on its own will then play.
+    FirstNoteMemory,
     /// ModPlug Tracker: its own, louder mixing levels.
     ModPlugLevels,
     /// ModPlug Tracker: a pattern loop waits while another channel's loop
@@ -52,7 +59,7 @@ pub enum Quirk {
 }
 
 impl Quirk {
-    pub const ALL: [Quirk; 13] = [
+    pub const ALL: [Quirk; 15] = [
         Quirk::VblankTiming,
         Quirk::VblankSuspect,
         Quirk::TempoOnSecondTick,
@@ -62,6 +69,8 @@ impl Quirk {
         Quirk::LoopRestartsNextPattern,
         Quirk::SharedEffectMemory,
         Quirk::WholeHertz,
+        Quirk::EmptyKeySwallowsCell,
+        Quirk::FirstNoteMemory,
         Quirk::ModPlugLevels,
         Quirk::OneLoopAtATime,
         Quirk::ModPlugPeriods,
@@ -80,6 +89,8 @@ impl Quirk {
             Quirk::LoopRestartsNextPattern => "E60 carries over",
             Quirk::SharedEffectMemory => "shared effect memory",
             Quirk::WholeHertz => "whole-hertz pitch",
+            Quirk::EmptyKeySwallowsCell => "empty key swallows the cell",
+            Quirk::FirstNoteMemory => "first note is C-0",
             Quirk::ModPlugLevels => "modplug levels",
             Quirk::OneLoopAtATime => "one loop at a time",
             Quirk::ModPlugPeriods => "modplug periods",
@@ -110,7 +121,7 @@ impl Quirks {
             ],
             Format::S3m => &[Quirk::SharedEffectMemory],
             Format::Xm => &[Quirk::LoopAfterDelaySkipsRow, Quirk::LoopRestartsNextPattern],
-            Format::It => &[Quirk::WholeHertz],
+            Format::It => &[Quirk::WholeHertz, Quirk::EmptyKeySwallowsCell, Quirk::FirstNoteMemory],
         };
         let mut quirks = Quirks::none();
         for quirk in list {

@@ -1,0 +1,724 @@
+//! Impulse Tracker's way with the note and instrument columns.
+//!
+//! Impulse Tracker keeps, for each channel, the instrument and sample in
+//! use, the last note played and the last note asked for, and an
+//! instrument number may arrive before, with or after the note it is for.
+//! What a cell does depends on all of these, on whether the channel's note
+//! is still sounding, and on the song's "old effects" and "compatible Gxx"
+//! switches. The rules here are the tracker's own, as far as they are
+//! known; other formats take the simpler road in `Player::trigger`.
+
+use super::effects::Fx;
+use super::voice::EnvelopeCursor;
+use super::{Player, recall};
+use crate::mixer::{Cursor, FRAC_BITS, Filter, Gains};
+use crate::module::{
+    DuplicateAction, DuplicateCheck, Instrument, Module, NOTE_CUT, NOTE_MAX, NOTE_NONE, NOTE_OFF, NewNoteAction,
+    Sample, VolCmd,
+};
+use crate::quirks::Quirk;
+use crate::song::Song;
+
+fn is_note(note: u8) -> bool {
+    (1..=NOTE_MAX).contains(&note)
+}
+
+impl Player {
+    /// The channel's note is making sound: it has not been cut, has not
+    /// faded away and has not run off the end of its sample.
+    pub(super) fn sounding(&self, channel: usize) -> bool {
+        let voice = &self.voices[channel];
+        voice.active && !voice.dying
+    }
+
+    /// The instrument a number names, when the song has instruments.
+    fn instrument_named<'a>(&self, module: &'a Module, number: usize) -> Option<&'a Instrument> {
+        if module.use_instruments { module.instruments.get(number.wrapping_sub(1)) } else { None }
+    }
+
+    /// The one-based sample an instrument or sample number plays `note`
+    /// with, or 0 for none.
+    fn sample_number(&self, module: &Module, number: usize, note: u8) -> usize {
+        if module.use_instruments {
+            match module.instruments.get(number.wrapping_sub(1)) {
+                Some(instrument) if is_note(note) => instrument.keymap[note as usize - 1].1 as usize,
+                _ => 0,
+            }
+        } else if number <= module.samples.len() {
+            number
+        } else {
+            0
+        }
+    }
+
+    /// Looks a cell over before anything in it happens. In a song with
+    /// instruments, a note whose instrument has no sample for it takes the
+    /// whole cell with it, effects and all: Impulse Tracker gives up on the
+    /// cell as soon as it finds nothing to play.
+    pub(super) fn impulse_cell(&mut self, module: &Module, channel: usize, cell: crate::module::Cell) -> crate::module::Cell {
+        // A tremor mutes only on rows that have one.
+        self.channels[channel].tremor_muted = false;
+        if !self.quirks.has(Quirk::EmptyKeySwallowsCell) {
+            return cell;
+        }
+        let number = cell.instrument as usize;
+        let Some(instrument) = self.instrument_named(module, number) else { return cell };
+        let state = &mut self.channels[channel];
+        let note = if cell.note != NOTE_NONE { cell.note } else { state.asked_note };
+        if is_note(note) && instrument.keymap[note as usize - 1].1 == 0 {
+            state.asked_note = note;
+            state.last_note = note;
+            state.waiting_instrument = number;
+            return crate::module::Cell::default();
+        }
+        cell
+    }
+
+    /// Handles the note, instrument and volume columns of a channel's cell.
+    pub(super) fn trigger_impulse(&mut self, song: &Song, channel: usize) {
+        let module = &song.module;
+        let cell = self.channels[channel].cell;
+        let fx = self.channels[channel].fx;
+        let instruments = module.use_instruments;
+        let glide = matches!(fx, Fx::TonePorta(_) | Fx::TonePortaVol(_)) || cell.vol_cmd == VolCmd::TonePorta;
+        let mut note = cell.note;
+        let mut number = cell.instrument as usize;
+        // Whether a note was sounding as the row began: making way for a
+        // new note does not change the answer.
+        let playing = self.sounding(channel);
+
+        if number != 0 {
+            self.channels[channel].waiting_instrument = number;
+        }
+        // An instrument that does not exist plays nothing, and nor do the
+        // notes after it that name no other.
+        if instruments && (note == NOTE_NONE || is_note(note)) {
+            let named = if number != 0 { number } else { self.channels[channel].seen_instrument };
+            if named > module.instruments.len() {
+                note = NOTE_NONE;
+                number = 0;
+            }
+        }
+
+        let alone = note == NOTE_NONE && number != 0;
+        if alone {
+            // An instrument number on its own brings the default volume back.
+            let state = &mut self.channels[channel];
+            let sample = if instruments { state.sample_number } else { number };
+            if let Some(sample) = module.samples.get(sample.wrapping_sub(1)) {
+                state.volume = sample.volume as i32;
+            }
+        }
+        // Whether it also starts the envelopes over depends on the two
+        // switches: with "old effects" when there is no portamento, with
+        // "compatible Gxx" when there is.
+        if instruments && number != 0 && !is_note(note) {
+            if (glide && module.compatible_gxx) || (!glide && module.old_effects) {
+                let voice = &mut self.voices[channel];
+                voice.reset_envelopes();
+                voice.fade = 65536;
+            }
+        }
+        if alone {
+            // A different instrument, or the same one once its note has
+            // ended, plays the channel's last note again.
+            let ended = !playing;
+            let state = &self.channels[channel];
+            let differs = if instruments { state.instrument != number } else { state.sample_number != number };
+            if differs || ended {
+                note = state.pattern_note;
+            }
+        }
+
+        if note > NOTE_MAX {
+            // Note off, cut or fade: an instrument number beside it only
+            // recalls the default volume, unless "old effects" is on.
+            if number != 0 {
+                let last = self.channels[channel].last_note;
+                let sample = self.sample_number(module, number, last);
+                if let Some(sample) = module.samples.get(sample.wrapping_sub(1)) {
+                    self.channels[channel].volume = sample.volume as i32;
+                }
+            }
+            if !module.old_effects {
+                number = 0;
+            }
+        }
+
+        let asked_before = self.channels[channel].asked_note;
+        if is_note(note) {
+            let state = &mut self.channels[channel];
+            state.asked_note = note;
+            state.last_note = note;
+            if !glide {
+                self.make_way(song, channel, number, note);
+            }
+            // The last note's own panning gives way to the channel's.
+            let state = &mut self.channels[channel];
+            if let Some((pan, surround)) = state.restore_pan.take() {
+                state.pan = pan;
+                state.surround = surround;
+            }
+        }
+
+        if number != 0 {
+            let before = self.channels[channel].sample_number;
+            self.change_instrument(song, channel, number, glide, true, playing);
+            if is_note(note) {
+                let state = &mut self.channels[channel];
+                state.waiting_instrument = 0;
+                // A glide onto another sample starts that sample from its top.
+                if before != state.sample_number {
+                    self.voices[channel].cursor.position = 0;
+                }
+            }
+        }
+
+        if note != NOTE_NONE {
+            let waiting = self.channels[channel].waiting_instrument;
+            if number == 0 && waiting != 0 && is_note(note) {
+                // An instrument number that came earlier is taken up now,
+                // by the sample the note before this one would have played.
+                let state = &mut self.channels[channel];
+                if is_note(asked_before) {
+                    state.asked_note = asked_before;
+                }
+                let nothing_yet = state.sample_number == 0 && state.instrument == 0;
+                self.change_instrument(song, channel, waiting, glide, nothing_yet, playing);
+                let state = &mut self.channels[channel];
+                state.asked_note = note;
+                state.waiting_instrument = 0;
+            }
+            self.change_note(song, channel, note, glide, playing);
+        }
+
+        if let Fx::Offset(_) = fx {
+            self.offset_impulse(song, channel);
+        }
+
+        let state = &mut self.channels[channel];
+        match cell.vol_cmd {
+            VolCmd::Volume => state.volume = (cell.vol as i32).min(64),
+            VolCmd::Panning => {
+                state.pan = (cell.vol as i32 * 4).min(255);
+                state.surround = false;
+                state.restore_pan = None;
+                state.panbrello_hold = 0;
+                self.voices[channel].pan_offset = 0;
+            }
+            VolCmd::FineUp | VolCmd::FineDown => {
+                // The volume column's slides keep a memory of their own.
+                let amount = recall(&mut state.mem_volcol_slide, cell.vol) as i32;
+                let delta = if cell.vol_cmd == VolCmd::FineUp { amount } else { -amount };
+                state.volume = (state.volume + delta).clamp(0, 64);
+            }
+            VolCmd::VibratoSpeed => state.vibrato_speed = cell.vol,
+            _ => {}
+        }
+        if cell.instrument != 0 {
+            state.seen_instrument = cell.instrument as usize;
+        }
+    }
+
+    /// A new note is about to start: the notes the channel has sounding
+    /// or left ringing get their duplicate checks, and the one sounding
+    /// its new-note action.
+    fn make_way(&mut self, song: &Song, channel: usize, number: usize, note: u8) {
+        let module = &song.module;
+        if !module.use_instruments {
+            // Without instruments a new note simply cuts the old.
+            self.part_with(song, channel, NewNoteAction::Cut);
+            return;
+        }
+        let state = &self.channels[channel];
+        let number = if number > module.instruments.len() { 0 } else { number };
+        // With no instrument named, the one in use still counts.
+        let instrument = if number != 0 { number } else { state.instrument };
+        let mut sample = state.sample_number;
+        if let Some(definition) = module.instruments.get(instrument.wrapping_sub(1)) {
+            sample = definition.keymap[note as usize - 1].1 as usize;
+            if sample == 0 {
+                // Nothing will play, so nothing gives way.
+                return;
+            }
+        }
+
+        // Each earlier note is judged by its own instrument's check,
+        // against a new note of that same instrument. The channel's own
+        // note counts too, by the channel's memory of it, which a note-off
+        // or cut has cleared.
+        let (own_instrument, own_note, own_sample) = (state.instrument, state.pattern_note, state.sample_number);
+        let first = self.channels.len();
+        let mut silence_channel = false;
+        for index in 0..self.voices.len() {
+            let own = index == channel;
+            let voice = &mut self.voices[index];
+            if !own && (index < first || !voice.active || voice.channel != channel) {
+                continue;
+            }
+            let (theirs, their_note, their_sample) =
+                if own { (own_instrument, own_note, own_sample) } else { (voice.instrument, voice.pattern_note, voice.sample + 1) };
+            let Some(definition) = module.instruments.get(theirs.wrapping_sub(1)) else { continue };
+            let duplicate = instrument == theirs
+                && match definition.duplicate_check {
+                    DuplicateCheck::Off => false,
+                    DuplicateCheck::Note => their_note == note,
+                    DuplicateCheck::Sample => sample == their_sample,
+                    DuplicateCheck::Instrument => true,
+                };
+            if !duplicate {
+                continue;
+            }
+            match definition.duplicate_action {
+                DuplicateAction::Cut => {
+                    voice.release(song, module);
+                    voice.dying = true;
+                    silence_channel |= own;
+                }
+                DuplicateAction::Off => voice.release(song, module),
+                DuplicateAction::Fade => voice.fading = true,
+            }
+        }
+        if silence_channel {
+            // The cut reaches the channel's own volume, which the new note
+            // inherits unless its instrument number or volume column sets it.
+            self.channels[channel].volume = 0;
+        }
+
+        let action = self.voices[channel].new_note_action;
+        self.part_with(song, channel, action);
+    }
+
+    /// Moves the channel's sounding note into the background, to end as
+    /// `action` says. The channel keeps the note's envelope positions and
+    /// switches, for the next note to carry on from.
+    fn part_with(&mut self, song: &Song, channel: usize, action: NewNoteAction) {
+        if !self.voices[channel].active {
+            return;
+        }
+        let slot = self.background_slot();
+        let mut voice = self.voices[channel].clone();
+        self.voices[channel].active = false;
+        voice.foreground = false;
+        voice.pattern_note = self.channels[channel].pattern_note;
+        match action {
+            NewNoteAction::Cut => voice.dying = true,
+            NewNoteAction::Continue => {}
+            NewNoteAction::Off => voice.release(song, &song.module),
+            NewNoteAction::Fade => voice.fading = true,
+        }
+        if self.channels[channel].volume == 0 {
+            voice.dying = true;
+        }
+        self.voices[slot] = voice;
+    }
+
+    /// Takes an instrument number: the channel's instrument, sample,
+    /// default volume and envelopes change as Impulse Tracker has them
+    /// change, which may be under a note that carries on sounding.
+    fn change_instrument(
+        &mut self,
+        song: &Song,
+        channel: usize,
+        number: usize,
+        glide: bool,
+        update_volume: bool,
+        playing: bool,
+    ) {
+        let module = &song.module;
+        let cell = self.channels[channel].cell;
+        let note = self.channels[channel].asked_note;
+        if note == NOTE_NONE {
+            return;
+        }
+        let instruments = module.use_instruments;
+        let definition = self.instrument_named(module, number);
+        let mut sample;
+        if let (Some(definition), true) = (definition, is_note(note)) {
+            sample = definition.keymap[note as usize - 1].1 as usize;
+            if sample == 0 {
+                // No sample for this key: only the instrument is noted.
+                self.channels[channel].instrument = number;
+                return;
+            }
+        } else if instruments {
+            if note <= NOTE_MAX {
+                let state = &mut self.channels[channel];
+                state.instrument = 0;
+                state.waiting_instrument = 0;
+            }
+            return;
+        } else {
+            sample = if number <= module.samples.len() { number } else { 0 };
+        }
+
+        let state = &mut self.channels[channel];
+        let sample_before = state.sample_number;
+        let mut instrument_changed = instruments && state.instrument != number;
+        let sample_changed = sample_before != 0 && sample != sample_before;
+        if sample_changed && glide && module.compatible_gxx && playing {
+            // "Compatible Gxx": a glide never changes the sample.
+            sample = sample_before;
+        }
+        // An instrument number alone, for the instrument already playing
+        // but landing on another of its samples: the sample plays on, with
+        // the other's default volume.
+        let volume_only = instruments && !instrument_changed && sample_changed && playing && !is_note(cell.note);
+        if !playing {
+            instrument_changed = true;
+        }
+        state.instrument = if instruments { number } else { 0 };
+        if update_volume {
+            state.volume = module.samples.get(sample.wrapping_sub(1)).map_or(0, |sample| sample.volume as i32);
+        }
+        if volume_only {
+            return;
+        }
+        state.waiting_instrument = 0;
+
+        let voice = &mut self.voices[channel];
+        if let Some(definition) = definition {
+            if instrument_changed {
+                voice.new_note_action = definition.new_note_action;
+            }
+            // Envelopes start over when nothing is sounding, on a glide
+            // with "compatible Gxx", and with "old effects" on a released
+            // note; an envelope that carries keeps its place unless the
+            // instrument changed or the note had faded right out.
+            let released = voice.key_off || voice.fading;
+            let reset =
+                !voice.active || (glide && module.compatible_gxx) || (!glide && released && module.old_effects);
+            if reset {
+                let always = voice.fade == 0 || instrument_changed || !is_note(cell.note);
+                if always || !definition.volume_envelope.carry {
+                    voice.volume_envelope = EnvelopeCursor::default();
+                }
+                if always || !definition.panning_envelope.carry {
+                    voice.panning_envelope = EnvelopeCursor::default();
+                }
+                if always || !definition.pitch_envelope.carry {
+                    voice.pitch_envelope = EnvelopeCursor::default();
+                }
+            } else if !definition.volume_envelope.enabled {
+                voice.volume_envelope = EnvelopeCursor::default();
+            }
+        }
+        let Some(data) = module.samples.get(sample.wrapping_sub(1)) else {
+            state.sample_number = 0;
+            return;
+        };
+
+        let was_key_off = voice.key_off;
+        if glide && sample == sample_before {
+            // A glide within the same sample leaves the note as it is.
+            if instrument_changed && definition.is_some() {
+                voice.key_off = false;
+                voice.fading = false;
+            }
+            if voice.active {
+                return;
+            }
+            voice.key_off = false;
+            voice.fading = false;
+        } else {
+            voice.key_off = false;
+            voice.fading = false;
+            if let Some(definition) = definition {
+                voice.volume_envelope_on = definition.volume_envelope.enabled;
+                voice.panning_envelope_on = definition.panning_envelope.enabled;
+                voice.pitch_envelope_on = definition.pitch_envelope.enabled;
+                if let Some(cutoff) = definition.cutoff {
+                    state.cutoff = cutoff;
+                }
+                if let Some(resonance) = definition.resonance {
+                    state.resonance = resonance;
+                }
+            }
+        }
+        if cell.note == NOTE_OFF && module.old_effects && sample_changed {
+            // "Old effects": a note-off with another sample's number keeps
+            // the sample playing, with the other's volume and panning.
+            state.volume = data.volume as i32;
+            self.default_pan(channel, None, Some(data));
+            return;
+        }
+
+        // From here the channel plays the new sample, in place of the old
+        // one if a note is sounding.
+        state.sample_number = sample;
+        state.sample = sample - 1;
+        if state.c5_speed != data.c5_speed {
+            if voice.active && module.linear_slides && !self.quirks.has(Quirk::ModPlugPeriods) {
+                // The pitch in hertz stays where it was; only notes played
+                // from now on follow the new sample's tuning.
+                let ratio = data.c5_speed.max(1) as f64 / state.c5_speed.max(1) as f64;
+                state.period += (768.0 * ratio.log2()).round() as i32;
+            }
+            state.c5_speed = data.c5_speed;
+        }
+        state.has_target = false;
+        voice.vibrato_position = 0;
+        voice.vibrato_depth = 0;
+        if voice.active {
+            let prepared = &song.waves[sample - 1];
+            let hold = prepared.sustain.is_some() && (!glide || (definition.is_some() && !was_key_off));
+            let wave = if hold { prepared.sustain.as_ref().unwrap_or(&prepared.main) } else { &prepared.main };
+            if voice.sample != sample - 1 || voice.in_sustain != hold {
+                let frames = (voice.cursor.position >> FRAC_BITS) as u32;
+                let limit = if wave.loops() { wave.loop_end } else { wave.end };
+                if frames >= limit {
+                    voice.cursor.position = 0;
+                }
+            }
+            voice.sample = sample - 1;
+            voice.instrument = state.instrument;
+            voice.in_sustain = hold;
+            if wave.is_empty() {
+                voice.active = false;
+            }
+        }
+    }
+
+    /// Plays a note, or glides to it, or takes a note-off, cut or fade.
+    fn change_note(&mut self, song: &Song, channel: usize, note: u8, mut glide: bool, playing: bool) {
+        let module = &song.module;
+        let cell = self.channels[channel].cell;
+        let state = &self.channels[channel];
+        let definition = self.instrument_named(module, state.instrument);
+        let mut sample = state.sample_number;
+        let mut play = note;
+        if let (Some(definition), true) = (definition, is_note(note)) {
+            let (mapped, number) = definition.keymap[note as usize - 1];
+            if number == 0 {
+                // A key with no sample is ignored.
+                return;
+            }
+            sample = number as usize;
+            play = mapped;
+        }
+
+        if note > NOTE_MAX {
+            let voice = &mut self.voices[channel];
+            match note {
+                NOTE_OFF => {
+                    voice.release(song, module);
+                    // "Old effects": beside an instrument number the note
+                    // leaves its sustain loop but is not released.
+                    if !glide && module.old_effects && cell.instrument != 0 {
+                        voice.key_off = false;
+                        voice.fading = false;
+                    }
+                }
+                NOTE_CUT => voice.dying = true,
+                _ => {
+                    if module.use_instruments {
+                        voice.fading = true;
+                    }
+                }
+            }
+            // The channel forgets its note: an instrument number alone
+            // will not play it again.
+            let state = &mut self.channels[channel];
+            state.pattern_note = NOTE_NONE;
+            state.asked_note = NOTE_NONE;
+            return;
+        }
+
+        let data = module.samples.get(sample.wrapping_sub(1));
+        if glide && !playing {
+            // Nothing to glide from: the note simply plays.
+            glide = false;
+        }
+        let state = &mut self.channels[channel];
+        if let (false, Some(data)) = (glide, data) {
+            state.c5_speed = data.c5_speed;
+        }
+        state.pattern_note = note;
+        state.note = play;
+        state.waiting_instrument = 0;
+        state.panbrello_hold = 0;
+        let (c5_speed, finetune) = (state.c5_speed, state.finetune);
+        let fallback = Sample::default();
+        let period = self.note_period(module, play, data.unwrap_or(&fallback), c5_speed, finetune);
+        let period = period.map(|period| self.clamp_period(module, period));
+
+        // The instrument's and the sample's own panning hold for this note.
+        self.default_pan(channel, definition, data);
+        let state = &mut self.channels[channel];
+        if let Some(definition) = definition {
+            if definition.pitch_pan_separation != 0 {
+                // Pitch-pan separation spreads notes across the stereo field.
+                if state.restore_pan.is_none() {
+                    state.restore_pan = Some((state.pan, state.surround));
+                }
+                let distance = note as i32 - 1 - definition.pitch_pan_centre as i32;
+                state.pan = (state.pan + distance * definition.pitch_pan_separation as i32 / 2).clamp(0, 255);
+            }
+        }
+
+        let voice = &mut self.voices[channel];
+        if !glide {
+            voice.volume_swing = 0;
+            voice.pan_offset = 0;
+            if let Some(definition) = definition {
+                voice.new_note_action = definition.new_note_action;
+                if !definition.volume_envelope.carry {
+                    voice.volume_envelope = EnvelopeCursor::default();
+                }
+                if !definition.panning_envelope.carry {
+                    voice.panning_envelope = EnvelopeCursor::default();
+                }
+                if !definition.pitch_envelope.carry {
+                    voice.pitch_envelope = EnvelopeCursor::default();
+                }
+                // Random variation of volume and panning.
+                if definition.volume_swing != 0 || definition.pan_swing != 0 {
+                    let mut next = || {
+                        self.random ^= self.random << 13;
+                        self.random ^= self.random >> 17;
+                        self.random ^= self.random << 5;
+                        (self.random & 0xFF) as i32 - 128
+                    };
+                    voice.volume_swing = next() * definition.volume_swing as i32 / 128;
+                    voice.pan_offset = next() * definition.pan_swing as i32 / 128;
+                }
+            }
+        }
+        let (Some(_), Some(period)) = (data, period) else { return };
+
+        if glide {
+            state.target_period = period;
+            state.has_target = true;
+        } else {
+            state.period = period;
+            state.sample_number = sample;
+            state.sample = sample - 1;
+            if state.vibrato_wave < 4 {
+                state.vibrato_position = 0;
+            }
+            let prepared = &song.waves[sample - 1];
+            voice.active = !prepared.main.is_empty();
+            voice.foreground = true;
+            voice.dying = false;
+            voice.fresh = true;
+            voice.channel = channel;
+            voice.sample = sample - 1;
+            voice.instrument = state.instrument;
+            voice.pattern_note = note;
+            voice.in_sustain = prepared.sustain.is_some();
+            voice.cursor = Cursor::default();
+            voice.gains = Gains::default();
+            voice.filter = Filter::default();
+            voice.paula = Default::default();
+            voice.vibrato_position = 0;
+            voice.vibrato_depth = 0;
+            voice.audition_fade = 0;
+        }
+
+        // A note ends any fade; a glide does so only with "compatible Gxx"
+        // and an instrument number, and otherwise leaves a released note
+        // released.
+        let faded = voice.fading && voice.fade == 0;
+        if !glide || faded || (module.compatible_gxx && cell.instrument != 0) {
+            if faded {
+                voice.reset_envelopes();
+            }
+            if faded || !glide || !module.compatible_gxx || cell.instrument != 0 {
+                voice.fading = false;
+                voice.fade = 65536;
+            }
+        }
+        if !glide || (module.compatible_gxx && cell.instrument != 0) {
+            voice.key_off = false;
+        }
+    }
+
+    /// Gives the channel the default panning of an instrument and of a
+    /// sample, the sample's winning. It holds until the next note, when
+    /// the channel's own panning returns.
+    fn default_pan(&mut self, channel: usize, instrument: Option<&Instrument>, sample: Option<&Sample>) {
+        let pan = sample.and_then(|sample| sample.panning).or(instrument.and_then(|instrument| instrument.default_pan));
+        let Some(pan) = pan else { return };
+        let state = &mut self.channels[channel];
+        state.restore_pan = Some((state.pan, state.surround));
+        state.pan = pan as i32;
+        state.surround = false;
+    }
+
+    /// One tick of `Ixy`: `x` ticks on, `y` ticks off (one more of each
+    /// with "old effects"). The count carries on from row to row and from
+    /// note to note, and waits while no note is held.
+    pub(super) fn tremor_impulse(&mut self, song: &Song, channel: usize, parameter: u8, first_tick: bool) {
+        let (mut on, mut off) = (parameter >> 4, parameter & 15);
+        if !song.module.old_effects {
+            on = on.saturating_sub(1);
+            off = off.saturating_sub(1);
+        }
+        let held = self.voices[channel].active;
+        let state = &mut self.channels[channel];
+        // The top bit says a tremor is running, the next that it is in
+        // its sounding half; the rest counts the half down.
+        const RUNNING: u32 = 0x80;
+        const SOUNDING: u32 = 0x40;
+        if first_tick {
+            state.tremor_count |= RUNNING;
+        }
+        if state.tremor_count & RUNNING != 0 && held {
+            state.tremor_count = if state.tremor_count == RUNNING {
+                on as u32 | RUNNING | SOUNDING
+            } else if state.tremor_count == RUNNING | SOUNDING {
+                off as u32 | RUNNING
+            } else {
+                state.tremor_count - 1
+            };
+        }
+        state.tremor_muted = state.tremor_count & (RUNNING | SOUNDING) == RUNNING;
+    }
+
+    /// `Oxx` beside a note, or beside an instrument number alone, which
+    /// applies it to the note already sounding.
+    fn offset_impulse(&mut self, song: &Song, channel: usize) {
+        let module = &song.module;
+        let state = &self.channels[channel];
+        let cell = state.cell;
+        let note = if cell.instrument != 0 { state.asked_note } else { cell.note };
+        if !is_note(note) {
+            return;
+        }
+        if let Some(definition) = self.instrument_named(module, state.instrument) {
+            if definition.keymap[note as usize - 1].1 == 0 {
+                return;
+            }
+        }
+        let wanted = state.high_offset + ((state.mem_offset as u32) << 8);
+        let voice = &mut self.voices[channel];
+        if !voice.active {
+            return;
+        }
+        let Some(sample) = module.samples.get(voice.sample) else { return };
+        let frames = song.sample_frames(voice.sample);
+        let loop_ = if voice.in_sustain { sample.sustain } else { sample.loop_ };
+        let length = if loop_.is_active() { loop_.end.min(frames) } else { frames };
+        if wanted < length {
+            voice.cursor.position = (wanted as u64) << FRAC_BITS;
+        } else if module.old_effects {
+            // "Old effects": an offset past the end plays the very end.
+            voice.cursor.position = (length as u64) << FRAC_BITS;
+        } else {
+            voice.cursor.position = 0;
+        }
+    }
+}
+
+/// One tick of a tone portamento. Impulse Tracker forgets where it was
+/// heading once it has arrived, and an instrument change makes it forget
+/// too: a later portamento with no note then has nowhere to go.
+pub(super) fn glide(state: &mut super::Channel, amount: u8, modplug: bool) {
+    if !state.has_target {
+        return;
+    }
+    super::effects::tone_porta(state, amount, modplug);
+    if state.period == state.target_period {
+        state.has_target = false;
+    }
+}
