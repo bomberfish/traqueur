@@ -1630,8 +1630,10 @@ impl Player {
         } else {
             1.0
         };
-        let ramp_normal = if self.ramping { (self.rate / 700).max(1) } else { 0 };
-        let ramp_fresh = if self.ramping { (self.rate / 2500).max(1) } else { 0 };
+        // FastTracker ramps every change of volume over 5 ms.
+        let (normal, fresh) = if module.format == Format::Xm { (200, 200) } else { (700, 2500) };
+        let ramp_normal = if self.ramping { (self.rate / normal).max(1) } else { 0 };
+        let ramp_fresh = if self.ramping { (self.rate / fresh).max(1) } else { 0 };
 
         // Slides that carry on from row to row (synthetic formats).
         self.auto_slides();
