@@ -71,6 +71,8 @@ pub(super) enum Fx {
     EnvelopeSwitch(u8),
     /// IT `Zxx`.
     Filter(u8),
+    /// The Amiga's LED filter: `E00` on, `E01` off.
+    LedFilter(bool),
 }
 
 /// Scream Tracker and Impulse Tracker's `Sxy`.
@@ -128,6 +130,7 @@ pub(super) fn decode(format: Format, effect: u8, parameter: u8) -> Fx {
                 14 => {
                     let value = parameter & 15;
                     match parameter >> 4 {
+                        0 => Fx::LedFilter(value & 1 == 0),
                         1 => Fx::FinePortaUp(value),
                         2 => Fx::FinePortaDown(value),
                         3 => Fx::Glissando(value),
@@ -369,6 +372,7 @@ impl Player {
                 state.surround = false;
             }
             Fx::Surround(on) => state.surround = on,
+            Fx::LedFilter(on) => self.led_filter = on,
             Fx::GlobalVolume(p) => self.global_volume = p as i32,
             Fx::ChannelVolume(p) => {
                 if p <= 64 {

@@ -82,6 +82,8 @@ pub(super) struct Voice {
     pub cursor: Cursor,
     pub gains: Gains,
     pub filter: Filter,
+    /// The voice as an Amiga sound channel, when Paula is being imitated.
+    pub paula: crate::paula::Channel,
 
     pub period: i32,
     pub arpeggio: i32,

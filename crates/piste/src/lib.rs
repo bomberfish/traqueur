@@ -8,6 +8,7 @@
 pub mod load;
 pub mod mixer;
 pub mod module;
+mod paula;
 mod player;
 mod song;
 mod tables;
@@ -17,5 +18,6 @@ mod wave;
 pub use load::LoadError;
 pub use mixer::Interpolation;
 pub use module::{Format, Module};
+pub use paula::Amiga;
 pub use player::Player;
 pub use song::Song;

@@ -68,6 +68,36 @@ impl Interpolation {
     }
 }
 
+/// Which Amiga's sound chip and filters MOD files are played through.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Amiga {
+    Off,
+    A500,
+    #[default]
+    A1200,
+}
+
+impl Amiga {
+    pub const ALL: [Amiga; 3] = [Amiga::Off, Amiga::A500, Amiga::A1200];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Amiga::Off => "off",
+            Amiga::A500 => "a500",
+            Amiga::A1200 => "a1200",
+        }
+    }
+
+    fn to_piste(self) -> piste::Amiga {
+        match self {
+            Amiga::Off => piste::Amiga::Off,
+            Amiga::A500 => piste::Amiga::A500,
+            Amiga::A1200 => piste::Amiga::A1200,
+        }
+    }
+}
+
 /// Everything the engine needs to play one module.
 pub struct LoadedTrack {
     pub generation: u64,
@@ -85,6 +115,8 @@ pub struct RenderSettings {
     pub ramping: bool,
     /// Imitate the original trackers' oddities.
     pub quirks: bool,
+    /// The Amiga to play MOD files as.
+    pub amiga: Amiga,
     /// Loop the current song forever.
     pub repeat_track: bool,
     pub tempo: f64,
@@ -98,6 +130,7 @@ impl Default for RenderSettings {
             separation: 100,
             ramping: true,
             quirks: true,
+            amiga: Amiga::default(),
             repeat_track: false,
             tempo: 1.0,
             pitch: 1.0,
@@ -111,6 +144,7 @@ impl RenderSettings {
         player.set_stereo_separation(self.separation);
         player.set_ramping(self.ramping);
         player.set_quirks(self.quirks);
+        player.set_amiga(self.amiga.to_piste());
         player.set_repeat(self.repeat_track);
         player.set_tempo_factor(self.tempo);
         player.set_pitch_factor(self.pitch);

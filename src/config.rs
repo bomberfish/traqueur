@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::audio::{Interpolation, RenderSettings};
+use crate::audio::{Amiga, Interpolation, RenderSettings};
 
 /// Family name of the bundled font.
 pub const BUNDLED_FONT: &str = "Berkeley Mono";
@@ -125,11 +125,21 @@ pub struct AudioConfig {
     /// Imitate the oddities of the trackers each format came from. Off
     /// plays every format by the same idealised rules.
     pub quirks: bool,
+    /// Play MOD files through an emulation of the Amiga's sound chip:
+    /// `a500` (with its fixed low-pass), `a1200` (brighter) or `off`.
+    pub amiga: Amiga,
 }
 
 impl Default for AudioConfig {
     fn default() -> Self {
-        AudioConfig { volume: 1.0, interpolation: Interpolation::default(), separation: 100, ramping: true, quirks: true }
+        AudioConfig {
+            volume: 1.0,
+            interpolation: Interpolation::default(),
+            separation: 100,
+            ramping: true,
+            quirks: true,
+            amiga: Amiga::default(),
+        }
     }
 }
 
@@ -166,6 +176,7 @@ impl Config {
             separation: self.audio.separation.min(200),
             ramping: self.audio.ramping,
             quirks: self.audio.quirks,
+            amiga: self.audio.amiga,
             repeat_track: self.playback.repeat == Repeat::One,
             tempo,
             pitch,

@@ -4,7 +4,7 @@ use gpui::{Div, MouseButton};
 
 use super::*;
 use crate::config::Config;
-use crate::audio::Interpolation;
+use crate::audio::{Amiga, Interpolation};
 use crate::ui::tip::tip;
 
 impl Traqueur {
@@ -115,6 +115,26 @@ impl Traqueur {
             );
         }
 
+        let mut amiga = chips();
+        for model in Amiga::ALL {
+            amiga = amiga.child(
+                self.chip(model.label(), config.audio.amiga == model, t)
+                    .id(model.label())
+                    .tooltip(tip(
+                        "amiga",
+                        None,
+                        Some("play MOD files through the Amiga's sound chip, which held each sample instead of smoothing between them: a500 adds that machine's fixed low-pass, a1200 is brighter, off uses the interpolation above"),
+                    ))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.cfg.config.audio.amiga = model;
+                            this.config_changed(cx);
+                        }),
+                    ),
+            );
+        }
+
         div()
             .absolute()
             .top(px(TITLEBAR_HEIGHT + 2.))
@@ -212,6 +232,7 @@ impl Traqueur {
             )
             .child(section("sound", t))
             .child(line("interpolation", t).child(interpolation))
+            .child(line("amiga", t).child(amiga))
             .child(line("stereo", t).child(stepper(
                 "separation",
                 format!("{}%", config.audio.separation),

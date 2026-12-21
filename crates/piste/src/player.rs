@@ -19,6 +19,7 @@ use crate::module::{
     Cell, DuplicateAction, DuplicateCheck, Format, Module, NOTE_CUT, NOTE_FADE, NOTE_OFF, NewNoteAction,
     ORDER_END, ORDER_SKIP, Sample, VolCmd,
 };
+use crate::paula::Amiga;
 use crate::song::Song;
 use crate::tables::{
     OCTAVE_PERIODS, PAL_CLOCK, PERIOD_CLOCK, PROTRACKER_NOTES, PROTRACKER_PERIODS, fasttracker_period,
@@ -130,6 +131,10 @@ pub struct Player {
     pitch_factor: f64,
     repeat: bool,
     quirks: bool,
+    amiga: Amiga,
+    amiga_output: crate::paula::Output,
+    /// The Amiga's LED filter, which `E0x` switches.
+    led_filter: bool,
     muted: Vec<bool>,
 
     order: usize,
@@ -181,6 +186,9 @@ impl Player {
             pitch_factor: 1.0,
             repeat: false,
             quirks: true,
+            amiga: Amiga::default(),
+            amiga_output: Default::default(),
+            led_filter: false,
             muted: vec![false; channels],
             order: 0,
             row: 0,
@@ -257,6 +265,13 @@ impl Player {
     /// format the same idealised behaviour.
     pub fn set_quirks(&mut self, quirks: bool) {
         self.quirks = quirks;
+    }
+
+    /// Which Amiga's sound chip and filters to imitate for MOD files, if
+    /// any. With one chosen, MODs ignore the interpolation setting: Paula
+    /// did not interpolate.
+    pub fn set_amiga(&mut self, amiga: Amiga) {
+        self.amiga = amiga;
     }
 
     pub fn set_muted(&mut self, channel: usize, muted: bool) {
@@ -348,6 +363,7 @@ impl Player {
         self.tempo = module.initial_tempo;
         self.global_volume = module.global_volume as i32;
         self.pending_tempo = None;
+        self.led_filter = false;
         self.tick = 0;
         self.pattern_delay = 0;
         self.fine_delay = 0;
@@ -428,6 +444,15 @@ impl Player {
             }
             let count = (self.frames_left as usize).min(frames - produced).min(CHUNK);
             self.mix(&song, &mut left[produced..produced + count], &mut right[produced..produced + count], taps.as_deref_mut(), produced, frames);
+            if self.amiga != Amiga::Off && song.module.format == Format::Mod {
+                self.amiga_output.process(
+                    self.amiga,
+                    self.led_filter,
+                    self.rate,
+                    &mut left[produced..produced + count],
+                    &mut right[produced..produced + count],
+                );
+            }
             produced += count;
             self.frames_left -= count as u32;
         }
@@ -445,6 +470,7 @@ impl Player {
     ) {
         let count = left.len();
         let channels = song.module.channels;
+        let paula = self.amiga != Amiga::Off && song.module.format == Format::Mod;
         let scratch = &mut self.scratch[..count];
         for voice in self.voices.iter_mut().filter(|voice| voice.active) {
             let Some(prepared) = song.waves.get(voice.sample) else {
@@ -469,7 +495,11 @@ impl Player {
                 }
                 _ => None,
             };
-            let produced = if wave.is_stereo() {
+            let produced = if paula && !wave.is_stereo() {
+                let produced = voice.paula.render(wave, &mut voice.cursor, scratch);
+                mixer::accumulate(scratch, &mut voice.gains, left, right, tap);
+                produced
+            } else if wave.is_stereo() {
                 let other = &mut self.scratch_right[..count];
                 let produced = mixer::resample_stereo(wave, &mut voice.cursor, self.interpolation, scratch, other);
                 if voice.filter.enabled {
@@ -1319,6 +1349,9 @@ mod tests {
         let mut cells = vec![note(61)];
         cells.resize(64, Cell::default());
         let mut player = Player::new(Song::new(module(Format::Mod, cells)), 48_000);
+        // Count cycles on the interpolated wave; Paula's staircase rings
+        // around zero.
+        player.set_amiga(Amiga::Off);
         let (left, produced) = render(&mut player, 48_000);
         assert_eq!(produced, 48_000);
         // C-5 on a PAL Amiga is 8287 Hz; over a 64-frame cycle, 129.5 Hz.
@@ -1337,12 +1370,39 @@ mod tests {
                     let mut module = module(format, cells);
                     module.linear_slides = linear;
                     let mut player = Player::new(Song::new(module), 48_000);
+                    player.set_amiga(Amiga::Off);
                     crossings(&render(&mut player, 48_000).0) as f64
                 };
                 let ratio = pitch(73) / pitch(61);
                 assert!((ratio - 2.0).abs() < 0.03, "{format:?} linear={linear}: {ratio}");
             }
         }
+    }
+
+    #[test]
+    fn paula_plays_the_same_note_as_a_staircase() {
+        let mut cells = vec![note(61)];
+        cells.resize(64, Cell::default());
+        let song = Song::new(module(Format::Mod, cells));
+        let render_with = |amiga: Amiga| {
+            let mut player = Player::new(song.clone(), 48_000);
+            player.set_amiga(amiga);
+            player.set_interpolation(Interpolation::Linear);
+            render(&mut player, 48_000).0
+        };
+        let (smooth, stepped) = (render_with(Amiga::Off), render_with(Amiga::A1200));
+        // Same level, and the same wave once Paula's eight-frame lag is
+        // allowed for...
+        let energy = |samples: &[f32]| samples.iter().map(|s| (s * s) as f64).sum::<f64>();
+        let ratio = energy(&stepped) / energy(&smooth);
+        assert!((0.9..1.15).contains(&ratio), "{ratio}");
+        let dot: f64 = smooth[..40_000].iter().zip(&stepped[8..40_008]).map(|(a, b)| (a * b) as f64).sum();
+        let correlation = dot / (energy(&smooth[..40_000]) * energy(&stepped[8..40_008])).sqrt();
+        assert!(correlation > 0.97, "{correlation}");
+        // ...but with the staircase's edges: far more change from one
+        // frame to the next.
+        let roughness = |samples: &[f32]| samples.windows(2).map(|pair| (pair[1] - pair[0]).abs() as f64).sum::<f64>();
+        assert!(roughness(&stepped) > roughness(&smooth) * 1.3);
     }
 
     #[test]
