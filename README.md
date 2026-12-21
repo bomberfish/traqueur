@@ -130,6 +130,7 @@ channel_colours = true   # each channel its own colour
 meter_colours = true     # spectrum and level meters green, yellow, red
 hex_rows = false
 fps_meter = false
+wide_gamut = true         # the default theme in Display P3 where the display has it
 
 [audio]
 volume = 1.0
@@ -194,6 +195,21 @@ display is attached frames are paced by `CVDisplayLink` instead; that is
 the one change in the vendored copy of GPUI's macOS backend
 (`vendor/gpui_platform_macos`, wired in through `[patch.crates-io]`).
 `TRAQUEUR_DISPLAY_LINK=ca` or `=cv` forces either.
+
+To check what a machine can do, apart from traqueur: `swift
+tools/refresh/ticks.swift` counts display-link ticks on the fastest
+screen (the reason for the change above shows as CADisplayLink at half
+the rate of CVDisplayLink), and `tools/refresh/presents.swift` counts
+the frames a bare window gets onto that screen, which is the ceiling
+for any app at that moment: when the window server is busy with other
+animating windows it can be well under the screen's rate. Compare with
+traqueur's own count from `TRAQUEUR_FPS_LOG=1` in a release build.
+
+On macOS the window is drawn in Display P3. Themes are written in sRGB
+and translated so they look as intended; the default theme's colours are
+P3 values in their own right, so on a wide-gamut display they are more
+vivid than sRGB can show (`ui.wide_gamut = false` keeps them within
+sRGB).
 
 `cargo run --release --example probe -- song.mod` measures how fast
 `piste` renders a file.

@@ -44,6 +44,10 @@ pub fn run(app: Application, cfg: ConfigFile, paths: Vec<PathBuf>) {
         let bounds = Bounds::centered(display, size(px(1280.), px(800.)), cx);
         let options = WindowOptions {
             display_id: display,
+            // Colours are given in Display P3 where that can be said (see
+            // `theme::SURFACE_IS_P3`): a wider gamut on displays that have
+            // one, and the same picture as before on those that do not.
+            use_display_p3: crate::theme::SURFACE_IS_P3,
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             // The top bar doubles as the title bar: one less row of chrome.
             titlebar: Some(TitlebarOptions {

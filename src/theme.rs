@@ -104,12 +104,14 @@ macro_rules! palette {
 pub const BUILTIN: &[(&str, Palette)] = &[
     (
         // traqueur's own: white on black, and colours to match: neon, every
-        // one of them at full saturation.
+        // one of them at full saturation. These are Display P3 values where
+        // the window is drawn in P3 (see `Theme::build`), so on a wide-gamut
+        // display they sit outside what sRGB can show.
         "traqueur",
         palette!(bg: 0x000000, bg_alt: 0x080808, bg_hover: 0x1c1c1c, bg_sel: 0x303030, border: 0x2a2a2a,
                  fg: 0xffffff, fg_dim: 0xb0b0b0, fg_faint: 0x646464, accent: 0xffffff,
-                 red: 0xff0055, green: 0x39ff14, yellow: 0xffff00, blue: 0x00a2ff, purple: 0xd400ff,
-                 aqua: 0x00fff0, orange: 0xff6a00),
+                 red: 0xff1464, green: 0x3dff1f, yellow: 0xffff00, blue: 0x14b4ff, purple: 0xe033ff,
+                 aqua: 0x00fff0, orange: 0xff7a00),
     ),
     (
         "kanagawa",
@@ -268,6 +270,30 @@ pub fn resolve_palette(cfg: &Config) -> (Palette, Vec<String>) {
     (palette, problems)
 }
 
+/// Whether windows are drawn in Display P3 rather than sRGB: where the
+/// platform lets the app say so.
+pub const SURFACE_IS_P3: bool = cfg!(target_os = "macos");
+
+/// The Display P3 colour that looks the same as an sRGB one.
+fn srgb_to_p3(color: u32) -> gpui::Rgba {
+    // Both spaces share sRGB's transfer curve; they differ in primaries.
+    let decode = |byte: u32| {
+        let value = (byte & 0xFF) as f32 / 255.0;
+        if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
+    };
+    let encode = |value: f32| {
+        let value = value.clamp(0.0, 1.0);
+        if value <= 0.003_130_8 { value * 12.92 } else { 1.055 * value.powf(1.0 / 2.4) - 0.055 }
+    };
+    let (r, g, b) = (decode(color >> 16), decode(color >> 8), decode(color));
+    gpui::Rgba {
+        r: encode(0.822_462 * r + 0.177_538 * g),
+        g: encode(0.033_194 * r + 0.966_806 * g),
+        b: encode(0.017_083 * r + 0.072_397 * g + 0.910_520 * b),
+        a: 1.0,
+    }
+}
+
 /// The resolved look, installed as a GPUI global.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Theme {
@@ -302,7 +328,13 @@ impl Global for Theme {}
 
 impl Theme {
     pub fn build(cfg: &Config, palette: Palette, font: SharedString) -> Theme {
-        let c = |v: u32| Hsla::from(rgb(v));
+        // Where the window is drawn in Display P3 (macOS), a colour's
+        // numbers mean P3. Themes are written in sRGB, so their colours are
+        // translated to look as they were meant to; the default theme's are
+        // left as they are, which puts them in the wider gamut.
+        let native = cfg.ui.wide_gamut && cfg.ui.theme == DEFAULT_THEME;
+        let translate = SURFACE_IS_P3 && !native;
+        let c = |v: u32| if translate { Hsla::from(srgb_to_p3(v)) } else { Hsla::from(rgb(v)) };
         let size = cfg.ui.font_size.clamp(7.0, 40.0);
         let row = (size * cfg.ui.line_height.clamp(1.0, 2.5)).round();
         Theme {
@@ -354,6 +386,19 @@ impl Theme {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn greys_survive_the_move_to_p3_and_hues_pull_in() {
+        for grey in [0x000000u32, 0x808080, 0xffffff] {
+            let p3 = srgb_to_p3(grey);
+            let level = (grey & 0xFF) as f32 / 255.0;
+            assert!((p3.r - level).abs() < 0.002 && (p3.g - level).abs() < 0.002 && (p3.b - level).abs() < 0.002);
+        }
+        // sRGB's pure red is well inside P3: less than full red, with a
+        // little green and blue.
+        let red = srgb_to_p3(0xff0000);
+        assert!(red.r > 0.9 && red.r < 0.95 && red.g > 0.15 && red.g < 0.25 && red.b > 0.1 && red.b < 0.2, "{red:?}");
+    }
+
     use super::*;
 
     #[test]

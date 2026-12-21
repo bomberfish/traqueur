@@ -86,6 +86,9 @@ pub struct UiConfig {
     pub columns: String,
     /// Show frames/s in the status bar.
     pub fps_meter: bool,
+    /// Draw the default theme's colours in the display's wider gamut
+    /// (Display P3) where there is one, rather than within sRGB.
+    pub wide_gamut: bool,
 }
 
 impl Default for UiConfig {
@@ -111,6 +114,7 @@ impl Default for UiConfig {
             hex_rows: false,
             columns: "auto".into(),
             fps_meter: false,
+            wide_gamut: true,
         }
     }
 }
