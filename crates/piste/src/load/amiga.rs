@@ -487,6 +487,12 @@ fn load_signed(data: &[u8]) -> Result<Module> {
     seek_lenient(&mut reader, signature.pattern_offset + file_patterns * read_channels * ROWS * 4);
     for (header, shape) in headers.iter().zip(shapes.iter_mut()) {
         let mut sample_data = Vec::new();
+        // A one-word placeholder plays as nothing but still takes its
+        // word in the file.
+        if shape.length == 0 && header.length == 1 {
+            let next = reader.pos() + 2;
+            seek_lenient(&mut reader, next);
+        }
         if shape.length != 0 {
             let length = shape.length as usize;
             let mut peek = reader;
@@ -1128,6 +1134,23 @@ mod tests {
             let finetune = if nibble >= 8 { nibble as f64 - 16.0 } else { nibble as f64 };
             assert_eq!(*hz, (8363.0 * 2f64.powf(finetune / 96.0)).round() as u32);
         }
+    }
+
+    #[test]
+    fn a_one_word_sample_still_takes_its_word() {
+        // Sample 1 is the one-word placeholder; sample 2 follows it.
+        let mut file = build(
+            31,
+            b"M.K.",
+            (header("", 1, 0, 64, 0, 1), vec![9, 9, 1, 2, 3, 4]),
+            (1, 127, &[0]),
+            4,
+            &[&[]],
+        );
+        file[20 + 30 + 22..20 + 30 + 24].copy_from_slice(&2u16.to_be_bytes());
+        let module = load(&file).unwrap();
+        assert!(module.samples[0].data.is_empty());
+        assert_eq!(module.samples[1].data, [0x100, 0x200, 0x300, 0x400]);
     }
 
     #[test]
