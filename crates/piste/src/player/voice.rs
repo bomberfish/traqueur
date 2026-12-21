@@ -4,7 +4,6 @@
 use crate::mixer::{Cursor, Filter, Gains};
 use crate::module::{Envelope, Format, Module, NewNoteAction, Sample};
 use crate::song::Song;
-use crate::tables::sine;
 
 /// A position in an envelope.
 #[derive(Clone, Copy, Debug, Default)]
@@ -206,6 +205,8 @@ pub(super) struct Voice {
 
     pub vibrato_position: u8,
     pub vibrato_depth: u32,
+    /// Whether a FastTracker automatic vibrato has swept in all the way.
+    pub vibrato_swept: bool,
 
     /// Where the voice is in its instrument's scripts, if it has any.
     pub synth: super::synth::SynthVoice,
@@ -266,16 +267,29 @@ impl Voice {
             Format::Xm => {
                 // The depth sweeps in over `sweep` ticks, for as long as the
                 // key is held.
-                if vibrato.sweep == 0 {
+                // (Let go of halfway, FastTracker 2 takes the size of a
+                // step for the depth.)
+                let depth = if vibrato.sweep == 0 {
                     self.vibrato_depth = full;
+                    full
+                } else if self.vibrato_swept {
+                    self.vibrato_depth
                 } else if !self.key_off {
-                    self.vibrato_depth = (self.vibrato_depth + full / vibrato.sweep as u32).min(full);
-                }
+                    let mut depth = self.vibrato_depth + full / vibrato.sweep as u32;
+                    if depth >> 8 > vibrato.depth as u32 {
+                        depth = full;
+                        self.vibrato_swept = true;
+                    }
+                    self.vibrato_depth = depth;
+                    depth
+                } else {
+                    full / vibrato.sweep as u32
+                };
                 self.vibrato_position = self.vibrato_position.wrapping_add(vibrato.rate);
                 let position = self.vibrato_position as i32;
                 // FastTracker's tables: the sine starts downwards.
                 let value = match vibrato.waveform & 3 {
-                    0 => -sine(self.vibrato_position) / 2,
+                    0 => -(64.0 * (self.vibrato_position as f64 * std::f64::consts::TAU / 256.0).sin()).round() as i32,
                     1 => {
                         if position > 127 {
                             64
@@ -286,8 +300,8 @@ impl Voice {
                     2 => (((position >> 1) + 64) & 127) - 64,
                     _ => ((64 - (position >> 1)) & 127) - 64,
                 };
-                // A whole period, cut towards zero.
-                ((value * self.vibrato_depth as i32) / 256 / 64) as f64
+                // A whole period, rounded down.
+                ((value * 4 * depth as i32) >> 16) as f64
             }
             Format::It => {
                 if vibrato.rate == 0 {

@@ -432,6 +432,7 @@ impl Voice {
 
     fn restart_auto_vibrato(&mut self) {
         self.vibrato_depth = 0;
+        self.vibrato_swept = false;
         self.vibrato_position = 0;
     }
 
@@ -1762,13 +1763,13 @@ mod tests {
     #[test]
     fn auto_vibrato_moves_whole_periods() {
         // A shallow automatic vibrato bends by less than a period, which
-        // FastTracker's sums cut towards zero: the pitch never moves.
+        // FastTracker's sums round down: the pitch dips by one for nearly
+        // half the cycle and rises by one only at the very top.
         let mut module = song(vec![cell(61, 1)]);
         module.samples[0].vibrato = crate::module::AutoVibrato { waveform: 0, sweep: 0, depth: 1, rate: 16 };
         let mut voice = Voice::default();
-        for _ in 0..64 {
-            assert_eq!(voice.auto_vibrato(Format::Xm, &module.samples[0]), 0.0);
-        }
+        let bends: Vec<f64> = (0..16).map(|_| voice.auto_vibrato(Format::Xm, &module.samples[0])).collect();
+        assert_eq!(bends, [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
         module.samples[0].vibrato.depth = 15;
         let bends: Vec<f64> = (0..16).map(|_| voice.auto_vibrato(Format::Xm, &module.samples[0])).collect();
         assert!(bends.iter().all(|bend| bend.fract() == 0.0) && bends.iter().any(|&bend| bend != 0.0), "{bends:?}");

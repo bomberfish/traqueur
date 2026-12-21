@@ -2227,6 +2227,10 @@ impl Player {
             if vibrato != 0.0 {
                 // (FastTracker's is a plain addition to the period.)
                 period = if module.format == Format::Xm { period + vibrato } else { self.transpose(module, period, -vibrato / 64.0) };
+                // (And past its longest period FastTracker 2 stops the note.)
+                if module.format == Format::Xm && module.type_name == "xm" && !module.tracker.starts_with("ModPlug Tracker") && (period as i64 as u16) >= 32000 {
+                    period = 0.0;
+                }
             }
             let period = if linear || self.hertz(module) { period } else { period.max(1.0) };
             // Scream Tracker limits only the pitch heard, not the channel's.
