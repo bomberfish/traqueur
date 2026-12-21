@@ -13,7 +13,7 @@ render. "Closer" means a score at least 0.02 higher.
 |---|---|---|---|---|---|
 | MOD | pt2-clone (ProTracker 2.3D), A1200 Paula emulation | 31 | 30 | 1 | 0 |
 | XM | ft2play (FastTracker 2.09) | 64 | 32 | 32 | 0 |
-| IT | it2play (Impulse Tracker 2.15, SB16 or SB16 MMX driver) | 116 | 44 | 72 | 0 |
+| IT | it2play (Impulse Tracker 2.15, SB16 or SB16 MMX driver) | 116 | 46 | 70 | 0 |
 | S3M | st3play (Scream Tracker 3.21) | 22 | 1 | 21 | 0 |
 
 The same comparison on the XM, S3M and IT files outside the core corpus,
@@ -71,8 +71,9 @@ On the 32 of those other files that render, piste scores 0.871 on spectra
 and 0.832 on correlation, against libopenmpt's 0.840 and 0.746.
 
 Both players are rendered with the same settings: linear interpolation
-with volume ramping for XM, nearest-neighbour for S3M, and linear without
-ramping for IT.
+with volume ramping for XM, nearest-neighbour for S3M, and linear for IT,
+without ramping against the SB16 driver and with it against SB16 MMX,
+which ramps.
 
 Row orders match FastTracker 2, Scream Tracker 3 and Impulse Tracker
 on every file not made with ModPlug Tracker.
