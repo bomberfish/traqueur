@@ -1,0 +1,69 @@
+# How faithful piste is
+
+piste is checked against the players that defined each format, where they
+can be run, and against libopenmpt everywhere else.
+
+## Against the original players
+
+Each file is rendered by piste, by libopenmpt and by a port or clone of
+the tracker it was written for. Each player is then scored against that
+render. "Closer" means a score at least 0.02 higher.
+
+| Format | Reference | Files | piste closer | Tied | libopenmpt closer |
+|---|---|---|---|---|---|
+| MOD | pt2-clone (ProTracker 2.3D), A1200 Paula emulation | 31 | 30 | 1 | 0 |
+| XM | ft2play (FastTracker 2.09) | 64 | 16 | 47 | 1 |
+| IT | it2play (Impulse Tracker 2.15, SB16 driver) | 117 | 16 | 97 | 4 |
+| S3M | st3play (Scream Tracker 3.21) | 22 | 4 | 16 | 2 |
+
+How each format is scored:
+
+- **MOD** is scored on waveform correlation, so it must match sample for
+  sample.
+  - 28 of the 31 files score 0.95 or more with piste, against 2 with
+    libopenmpt. libopenmpt keeps a PC clock, not the Amiga's, and drifts
+    out of step within seconds.
+  - 17 more files were left out: test files the clone cannot read,
+    His Master's NoiseTracker files (it reads their finetune its own way),
+    and ModPlug's packed samples, which ProTracker cannot decode.
+- **XM, IT and S3M** are scored on sixth-octave spectra, because those
+  players mix at their sound cards' own rates.
+
+The files where libopenmpt comes out ahead:
+
+- **XM:** one file, made with ModPlug Tracker.
+- **IT:** two files where Impulse Tracker's own output differs from both
+  players only in level and fine mixing detail. One file is silent in
+  both players, so its score compares noise. The fourth is a stereo test.
+- **S3M:** two files where both players score poorly against Scream
+  Tracker's Sound Blaster emulation.
+
+Row orders match FastTracker 2, Scream Tracker 3 and Impulse Tracker
+on every file not made with ModPlug Tracker.
+
+## Against libopenmpt
+
+Where no original player can be run, libopenmpt is the reference. Each
+file is scored on waveform correlation; the table counts files at 0.95 or
+more.
+
+| Set | 0.95 or more |
+|---|---|
+| Core corpus, all formats | 197 / 246 |
+| DigiBooster Pro | 81 / 88 (every real song) |
+| Digitrakker | 17 / 35 (every real song) |
+| OctaMED | 66 / 101 |
+
+What the core corpus misses are:
+
+- **25 MODs.** piste keeps ProTracker's own timing (see above), so these
+  slowly drift out of step with libopenmpt.
+- **XM, IT and S3M files** where piste follows the original players.
+
+Most remaining misses in the other sets are libxmp's deliberately broken
+loader tests.
+
+## Speed
+
+On an Apple-silicon Mac, a release build renders typical MOD, XM and S3M
+songs at about 1,000 times real time, with or without Amiga emulation.
