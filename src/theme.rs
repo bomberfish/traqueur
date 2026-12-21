@@ -103,13 +103,13 @@ macro_rules! palette {
 /// Built-in schemes. The first is the default.
 pub const BUILTIN: &[(&str, Palette)] = &[
     (
-        // traqueur's own: white on black, and colours to match: as saturated
-        // as stays readable on black, none of them pastel.
+        // traqueur's own: white on black, and colours to match: neon, every
+        // one of them at full saturation.
         "traqueur",
         palette!(bg: 0x000000, bg_alt: 0x080808, bg_hover: 0x1c1c1c, bg_sel: 0x303030, border: 0x2a2a2a,
                  fg: 0xffffff, fg_dim: 0xb0b0b0, fg_faint: 0x646464, accent: 0xffffff,
-                 red: 0xff2d55, green: 0x30f060, yellow: 0xffe01a, blue: 0x2e9bff, purple: 0xbf5cff,
-                 aqua: 0x00eedd, orange: 0xff8a00),
+                 red: 0xff0055, green: 0x39ff14, yellow: 0xffff00, blue: 0x00a2ff, purple: 0xd400ff,
+                 aqua: 0x00fff0, orange: 0xff6a00),
     ),
     (
         "kanagawa",

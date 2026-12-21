@@ -126,7 +126,8 @@ padding = 4
 radius = 0
 square_corners = true
 smooth_scroll = true
-channel_colours = true
+channel_colours = true   # each channel its own colour
+meter_colours = true     # spectrum and level meters green, yellow, red
 hex_rows = false
 fps_meter = false
 

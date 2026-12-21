@@ -76,6 +76,9 @@ pub struct UiConfig {
     pub smooth_scroll: bool,
     /// Give each channel its own colour instead of the accent.
     pub channel_colours: bool,
+    /// Colour the spectrum and level meters by loudness (green, yellow,
+    /// red) instead of the accent.
+    pub meter_colours: bool,
     /// Row numbers in hexadecimal.
     pub hex_rows: bool,
     /// How much of each pattern cell to show: `auto` (as much as fits),
@@ -104,6 +107,7 @@ impl Default for UiConfig {
             master: true,
             smooth_scroll: true,
             channel_colours: true,
+            meter_colours: true,
             hex_rows: false,
             columns: "auto".into(),
             fps_meter: false,

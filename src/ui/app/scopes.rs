@@ -83,9 +83,10 @@ fn paint_trace(
         }
     };
     if glow {
-        stroke(window, 3.0, faded(color, 0.14));
+        // A soft halo under the line, as a lit tube has.
+        stroke(window, 4.0, faded(color, 0.22));
     }
-    stroke(window, 1.0, color);
+    stroke(window, 1.25, color);
 }
 
 /// Picks a column count for `count` cells in a `width` x `height` area so
@@ -247,7 +248,7 @@ impl Traqueur {
                     } else if muted {
                         paint_trace(window, inner, view, phase, gain, faded(t.fg_faint, 0.8), false);
                     } else {
-                        let alpha = 0.55 + 0.45 * level.sqrt().min(1.0);
+                        let alpha = 0.8 + 0.2 * level.sqrt().min(1.0);
                         paint_trace(window, inner, view, phase, gain, faded(color, alpha), glow);
                     }
 
@@ -312,6 +313,7 @@ impl Traqueur {
         let shared = self.shared.clone();
         let visuals = self.visuals.clone();
         let playing = self.is_playing();
+        let coloured = self.cfg.config.ui.meter_colours;
         let height = t.row * 9.5;
 
         canvas(
@@ -361,11 +363,25 @@ impl Traqueur {
                     let level = visuals.spectrum.bands[band];
                     let peak = visuals.spectrum.peaks[band];
                     let bar_height = snap(spectrum.size.height * level, scale);
-                    if bar_height > px(0.) {
+                    if bar_height > px(0.) && !coloured {
                         window.paint_quad(fill(
                             Bounds::new(point(x, spectrum.bottom() - bar_height), size(bar, bar_height)),
                             t.accent,
                         ));
+                    } else if bar_height > px(0.) {
+                        // Like a row of lamps: green, yellow near the top,
+                        // red at it.
+                        let mut from = px(0.);
+                        for (until, color) in [(0.6, t.green), (0.85, t.yellow), (1.0, t.red)] {
+                            let to = snap(spectrum.size.height * until, scale).min(bar_height);
+                            if to > from {
+                                window.paint_quad(fill(
+                                    Bounds::new(point(x, spectrum.bottom() - to), size(bar, to - from)),
+                                    color,
+                                ));
+                            }
+                            from = to.max(from);
+                        }
                     }
                     let cap = snap(spectrum.size.height * peak, scale).max(px(1.));
                     window.paint_quad(fill(
@@ -396,14 +412,35 @@ impl Traqueur {
                         faded(t.border, 0.6),
                     ));
                     let width = snap(inner.size.width * position(*level), scale);
-                    let color = if *level >= 1.0 { t.red } else { t.accent };
-                    window.paint_quad(fill(Bounds::new(point(inner.left(), top), size(width, px(4.))), color));
+                    // Green to -12 dB, yellow to -3 dB, red above.
+                    let zones = [(0.75, t.green), (0.9375, t.yellow), (1.0, t.red)];
+                    if coloured {
+                        let mut from = px(0.);
+                        for (until, color) in zones {
+                            let to = snap(inner.size.width * until, scale).min(width);
+                            if to > from {
+                                window.paint_quad(fill(
+                                    Bounds::new(point(inner.left() + from, top), size(to - from, px(4.))),
+                                    color,
+                                ));
+                            }
+                            from = to.max(from);
+                        }
+                    } else {
+                        let color = if *level >= 1.0 { t.red } else { t.accent };
+                        window.paint_quad(fill(Bounds::new(point(inner.left(), top), size(width, px(4.))), color));
+                    }
                     if *hold > 0.004 {
-                        let x = snap(inner.left() + (inner.size.width - px(2.)) * position(*hold), scale);
-                        window.paint_quad(fill(
-                            Bounds::new(point(x, top), size(px(2.), px(4.))),
-                            if *hold >= 1.0 { t.red } else { t.fg_dim },
-                        ));
+                        let at = position(*hold);
+                        let x = snap(inner.left() + (inner.size.width - px(2.)) * at, scale);
+                        let color = if coloured {
+                            zones.iter().find(|(until, _)| at <= *until).map_or(t.red, |(_, color)| *color)
+                        } else if *hold >= 1.0 {
+                            t.red
+                        } else {
+                            t.fg_dim
+                        };
+                        window.paint_quad(fill(Bounds::new(point(x, top), size(px(2.), px(4.))), color));
                     }
                 }
 

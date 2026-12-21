@@ -227,6 +227,14 @@ impl Traqueur {
                             t,
                             cx,
                             |config| config.ui.channel_colours = !config.ui.channel_colours,
+                        ))
+                        .child(toggle(
+                            "meter colours",
+                            config.ui.meter_colours,
+                            Some("colour the spectrum and level meters by loudness: green, then yellow, then red"),
+                            t,
+                            cx,
+                            |config| config.ui.meter_colours = !config.ui.meter_colours,
                         )),
                 ),
             )
