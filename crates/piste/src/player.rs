@@ -1521,7 +1521,10 @@ impl Player {
         let voice = &mut self.voices[channel];
         if voice.active && !voice.dying {
             voice.swap = (voice.sample != sample).then_some(sample);
-        } else if !has_note && song.waves.get(sample).is_some_and(|wave| wave.main.loops()) {
+        } else if song.waves.get(sample).is_some_and(|wave| wave.main.loops()) {
+            // A stopped note still loops its silent word, so the swap
+            // comes at once, at the pitch it was left at (and a glide's
+            // note glides on from there).
             self.channels[channel].sample = sample;
             self.restart_stopped(song, channel);
         }
@@ -1653,6 +1656,13 @@ impl Player {
                 voice.fade = 65536;
             }
         }
+
+        // (A ProTracker swap may have brought a stopped note back.)
+        let sounding = if self.quirks.has(Quirk::SampleSwap) {
+            self.voices[channel].active && !self.voices[channel].dying
+        } else {
+            sounding
+        };
 
         // ProTracker moves the start along on a row with no note to start
         // (or a glide's), as on any other.
@@ -2201,6 +2211,34 @@ mod tests {
                 assert!((ratio - 2.0).abs() < 0.03, "{format:?} linear={linear}: {ratio}");
             }
         }
+    }
+
+    #[test]
+    fn protracker_glides_swap_onto_a_stopped_note() {
+        // A short unlooped C-6 runs out; C-5 with a looped sample and 301
+        // brings the new sample in at once, gliding down from C-6.
+        let mut cells = vec![note(73), Cell::default(), Cell { instrument: 2, effect: 3, param: 0x01, ..note(61) }];
+        cells.resize(8, Cell::default());
+        let mut module = module(Format::Mod, cells);
+        module.samples[0].data = vec![10_000; 32];
+        module.samples[0].loop_ = Loop::default();
+        module.samples.push(Sample {
+            data: vec![10_000; 32],
+            loop_: Loop { kind: LoopKind::Forward, start: 0, end: 32 },
+            c5_speed: 8363,
+            volume: 64,
+            global_volume: 64,
+            ..Sample::default()
+        });
+        let mut player = Player::new(Song::new(module), 48_000);
+        let (mut left, mut right) = (vec![0.0; 960 * 11], vec![0.0; 960 * 11]);
+        player.render(&mut left, &mut right, None);
+        assert!(!player.voices[0].active);
+        let high = player.channels[0].period;
+        run(&mut player, 4);
+        assert!(player.voices[0].active);
+        assert_eq!(player.voices[0].sample, 1);
+        assert_eq!(player.channels[0].period, high + 2 * 4);
     }
 
     #[test]
