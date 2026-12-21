@@ -1232,11 +1232,7 @@ impl Player {
     fn update_voices(&mut self, song: &Song) {
         let module = &song.module;
         let linear = self.linear(module);
-        let master = match module.format {
-            // MOD files carry no mixing level: fewer channels play louder.
-            Format::Mod => (256 / module.channels.max(1)).clamp(32, 128) as f32 / 128.0,
-            _ => module.mix_volume as f32 / 128.0,
-        } * if self.quirks.has(Quirk::ModPlugLevels) {
+        let master = module.mix_volume as f32 / 128.0 * if self.quirks.has(Quirk::ModPlugLevels) {
             // ModPlug turned the level down as channels were added.
             const PRE_AMP: [u8; 16] =
                 [0x60, 0x60, 0x60, 0x70, 0x80, 0x88, 0x90, 0x98, 0xA0, 0xA4, 0xA8, 0xAC, 0xB0, 0xB4, 0xB8, 0xBC];

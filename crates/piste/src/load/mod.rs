@@ -1,8 +1,17 @@
 //! Loading modules from bytes.
 
 pub mod amiga;
+mod chunk;
+pub mod dsym;
+mod fxconv;
+pub mod ims;
+mod inflate;
 pub mod it;
+pub mod j2b;
+pub mod mdl;
+pub mod psm;
 pub mod reader;
+pub mod rtm;
 pub mod s3m;
 pub mod xm;
 
@@ -27,7 +36,19 @@ fn settle_quirks(module: &mut Module) {
 /// Parses a module, trying each format in turn. Formats with a signature
 /// are tried first; MOD, which may have none, is last.
 pub fn load(data: &[u8]) -> Result<Module> {
-    let loaders: [fn(&[u8]) -> Result<Module>; 4] = [it::load, xm::load, s3m::load, amiga::load];
+    let loaders: &[fn(&[u8]) -> Result<Module>] = &[
+        it::load,
+        xm::load,
+        s3m::load,
+        mdl::load,
+        psm::load,
+        rtm::load,
+        j2b::load,
+        dsym::load,
+        // No signature from here on: recognised by their headers making sense.
+        ims::load,
+        amiga::load,
+    ];
     for loader in loaders {
         match loader(data) {
             Err(LoadError::NotThisFormat) => continue,

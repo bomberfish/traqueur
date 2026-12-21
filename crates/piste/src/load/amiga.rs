@@ -534,6 +534,8 @@ fn load_signed(data: &[u8]) -> Result<Module> {
     module.initial_speed = 6;
     module.initial_tempo = 125;
     module.global_volume = 128;
+    // MOD files carry no mixing level: fewer channels play louder.
+    module.mix_volume = (256 / module.channels.max(1)).clamp(32, 128) as u8;
     module.amiga_limits = channels == 4
         && matches!(&magic, b"M.K." | b"M!K!" | b"M&K!" | b"N.T." | b"FLT4")
         && only_amiga_notes
@@ -893,6 +895,8 @@ fn load_soundtracker(data: &[u8]) -> Result<Module> {
     module.initial_speed = 6;
     module.initial_tempo = initial_tempo;
     module.global_volume = 128;
+    // MOD files carry no mixing level: fewer channels play louder.
+    module.mix_volume = (256 / module.channels.max(1)).clamp(32, 128) as u8;
     module.amiga_limits = true;
     module.amiga = true;
     module.warnings = warnings;
