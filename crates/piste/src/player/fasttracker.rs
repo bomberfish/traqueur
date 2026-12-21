@@ -290,16 +290,20 @@ impl Player {
             match cell.vol_cmd {
                 VolCmd::TonePorta => {
                     let mut amount = cell.vol as u16 * 16;
-                    // FastTracker: beside a `3xx` the volume column's glide
-                    // counts double and the `3xx` not at all.
-                    if matches!(fx, Fx::TonePorta(_)) && quirks.has(Quirk::DoubledVolumeGlide) {
-                        amount *= 2;
+                    // FastTracker: beside a `3xx` the glide runs twice a
+                    // tick at the volume column's speed, which is the one
+                    // remembered; the `3xx`'s own speed counts not at all.
+                    let doubled = matches!(fx, Fx::TonePorta(_)) && quirks.has(Quirk::DoubledVolumeGlide);
+                    if doubled {
                         fx = Fx::None;
                     }
                     if delay != 0 {
                         amount = 0;
                     }
                     self.fasttracker_glide(channel, amount, first);
+                    if doubled {
+                        self.fasttracker_glide(channel, 0, first);
+                    }
                 }
                 // These remember nothing: without a parameter they do nothing.
                 VolCmd::SlideUp if cell.vol != 0 => {
