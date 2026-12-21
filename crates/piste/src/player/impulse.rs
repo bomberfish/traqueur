@@ -170,9 +170,29 @@ impl Player {
             }
         }
 
+        // A sample number alone under a glide, on a note that was let go
+        // and so forgotten: Impulse Tracker still hands the sounding note
+        // the new sample, from its top.
+        let forgotten = alone
+            && glide
+            && !instruments
+            && playing
+            && self.channels[channel].asked_note == NOTE_NONE
+            && self.channels[channel].sample_number != number
+            && is_note(self.channels[channel].last_note)
+            && !self.quirks.has(Quirk::ModPlugOscillators);
+        if forgotten {
+            self.channels[channel].asked_note = self.channels[channel].last_note;
+        }
         if number != 0 {
             let before = self.channels[channel].sample_number;
             self.change_instrument(song, channel, number, glide, true, playing);
+            if forgotten {
+                self.channels[channel].asked_note = NOTE_NONE;
+                if before != self.channels[channel].sample_number {
+                    self.voices[channel].cursor.position = 0;
+                }
+            }
             if is_note(note) {
                 let state = &mut self.channels[channel];
                 state.waiting_instrument = 0;
@@ -1100,14 +1120,19 @@ impl Player {
         let frames = song.sample_frames(voice.sample);
         let loop_ = if voice.in_sustain { sample.sustain } else { sample.loop_ };
         let length = if loop_.is_active() { loop_.end.min(frames) } else { frames };
+        let modplug = self.quirks.has(Quirk::ModPlugOscillators);
         if wanted < length {
             voice.cursor.position = (wanted as u64) << FRAC_BITS;
         } else if module.old_effects {
-            // "Old effects": an offset past the end plays the very end.
-            voice.cursor.position = (length as u64) << FRAC_BITS;
-        } else {
+            // "Old effects": an offset past the end plays the very end
+            // (Impulse Tracker's last frame, ModPlug's end itself).
+            let end = if modplug { length } else { length.saturating_sub(1) };
+            voice.cursor.position = (end as u64) << FRAC_BITS;
+        } else if modplug {
             voice.cursor.position = 0;
         }
+        // Otherwise Impulse Tracker ignores an offset past the end: a new
+        // note plays from its start, a gliding one carries on where it is.
     }
 }
 
