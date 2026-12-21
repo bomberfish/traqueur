@@ -2468,6 +2468,25 @@ mod tests {
     }
 
     #[test]
+    fn a_pattern_loop_may_wait_for_another_channel_s() {
+        // Two channels loop rows 0 and 1 once each (E60, E61): together,
+        // or one after the other.
+        let length = |waits: bool| {
+            let mut module = module(Format::Mod, vec![Cell::default()]);
+            module.channels = 2;
+            module.channel_settings = vec![Default::default(); 2];
+            let (start, again) = (effect(14, 0x60), effect(14, 0x61));
+            let cells = vec![start, start, again, again, Cell::default(), Cell::default()];
+            module.patterns = vec![Pattern { rows: 3, cells }];
+            module.one_loop_at_a_time = waits;
+            let song = Song::new(module);
+            (song.duration() / 0.12).round() as usize
+        };
+        assert_eq!(length(false), 5);
+        assert_eq!(length(true), 7);
+    }
+
+    #[test]
     fn impulse_tracker_vibrato_moves_before_it_sounds() {
         // H4F: a sixteen-tick cycle, fifteen sixteenths of a semitone
         // deep, already under way on the row's first tick.

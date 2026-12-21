@@ -47,6 +47,8 @@ pub fn load(data: &[u8]) -> Result<Module> {
     let rules = Rules::new(Format::It);
     let mut module = Module::new(rules.family);
     module.type_name = "669".to_string();
+    // A pattern loop waits for any other channel's to finish.
+    module.one_loop_at_a_time = true;
     module.format_name = "Composer 669".to_string();
     module.tracker = if extended { "UNIS 669" } else { "Composer 669" }.to_string();
     // The message's first line serves as the title.
@@ -217,6 +219,7 @@ mod tests {
         // 160 Hz a tick: 32 units of 5 Hz.
         assert_eq!((cells[1].effect, cells[1].param), (6, 8));
         assert_eq!(module.slide_hertz, Some((5, 1)));
+        assert!(module.one_loop_at_a_time);
         assert_eq!(module.vibrato, crate::module::Vibrato::Alternating { hertz: 167 });
         assert!(module.fast_portamentos);
         assert_eq!((cells[2].effect, cells[2].param), (16, 0xF4));

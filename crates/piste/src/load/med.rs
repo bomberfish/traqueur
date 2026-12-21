@@ -1862,6 +1862,9 @@ pub fn load(data: &[u8]) -> Result<Module> {
     // could be one, else FastTracker's.
     let uses_instruments = instruments.needed && !instruments.mappings.is_empty();
     let extended = uses_instruments || songs.blocks.iter().flatten().any(|block| block.rows != 64);
+    // Played by ProTracker's rules, but not its loops: a pattern loop
+    // waits for any other channel's to finish.
+    module.one_loop_at_a_time = !extended;
     // Notes above the model's highest: where there are any, every note of
     // the file is written an octave lower, and the key maps make up for it.
     // (Should the lowest octave be in use as well, the high notes alone

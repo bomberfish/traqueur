@@ -55,6 +55,8 @@ pub fn load(data: &[u8]) -> Result<Module> {
     let rules = Rules { pan7: true, ..Rules::new(Format::S3m) };
     let mut module = Module::new(rules.family);
     module.type_name = "dsm".to_string();
+    // A pattern loop waits for any other channel's to finish.
+    module.one_loop_at_a_time = true;
     module.format_name = "DSIK Format".to_string();
     module.title = decode_text(title);
     module.channels = channels;

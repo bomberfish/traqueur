@@ -118,6 +118,8 @@ pub fn load(data: &[u8]) -> Result<Module> {
 
     let mut module = Module::new(Format::Mod);
     module.type_name = "digi".to_string();
+    // A pattern loop waits for any other channel's to finish.
+    module.one_loop_at_a_time = true;
     // An arpeggio plays its notes outright, starting on the second.
     module.arpeggio = crate::module::Arpeggio::HeldFromSecond;
     module.format_name = "DigiBooster".to_string();
@@ -191,6 +193,7 @@ mod tests {
             let module = load(&tiny(packed)).unwrap();
             assert_eq!((module.format, module.type_name.as_str()), (Format::Mod, "digi"));
             assert_eq!(module.arpeggio, crate::module::Arpeggio::HeldFromSecond);
+            assert!(module.one_loop_at_a_time);
             assert_eq!((module.tracker.as_str(), module.title.as_str()), ("Digi Booster 1.6", "a tune"));
             assert_eq!((module.channels, module.orders.as_slice()), (2, &[0u16, 0][..]));
             assert_eq!(module.channel_settings[0].pan, 128);

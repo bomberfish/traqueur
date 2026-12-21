@@ -253,6 +253,8 @@ pub fn load(data: &[u8]) -> Result<Module> {
     }
     // An arpeggio plays its notes outright, in an order of its own.
     module.arpeggio = crate::module::Arpeggio::HeldSoundFx;
+    // A pattern loop waits for any other channel's to finish.
+    module.one_loop_at_a_time = true;
     module.channels = 4;
     module.channel_settings = amiga_panning(4);
     module.restart = if restart < order_count { restart } else { 0 };

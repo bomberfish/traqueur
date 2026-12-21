@@ -66,6 +66,8 @@ pub fn load(data: &[u8]) -> Result<Module> {
     let rules = Rules::new(Format::It);
     let mut module = Module::new(rules.family);
     module.type_name = "far".to_string();
+    // A pattern loop waits for any other channel's to finish.
+    module.one_loop_at_a_time = true;
     module.format_name = "Farandole Composer".to_string();
     module.title = decode_text(title);
     module.channels = CHANNELS;
@@ -265,6 +267,7 @@ mod tests {
         assert_eq!((module.channels, module.initial_speed, module.initial_tempo), (16, 4, 80));
         assert_eq!(module.glide_carry, crate::module::GlideCarry::UntilNote);
         assert_eq!(module.slide_hertz, Some((36318, 1024)));
+        assert!(module.one_loop_at_a_time);
         assert_eq!(module.vibrato, crate::module::Vibrato::Plain { shift: 6, rests: false });
         assert_eq!(module.orders, vec![1, ORDER_SKIP, 1]);
         assert_eq!(module.channel_settings[3].pan, 0x38);

@@ -564,7 +564,7 @@ impl Player {
                 // Scream Tracker keeps one loop for the whole song, not one
                 // a channel.
                 let modplug_loops = self.quirks.has(Quirk::ModPlugLoops);
-                let waits = self.quirks.has(Quirk::OneLoopAtATime)
+                let waits = (self.quirks.has(Quirk::OneLoopAtATime) || module.one_loop_at_a_time)
                     && self.channels.iter().enumerate().any(|(other, state)| other != channel && state.loop_count != 0);
                 let state = if format == Format::S3m { &mut self.channels[0] } else { &mut self.channels[channel] };
                 let mut jump = false;

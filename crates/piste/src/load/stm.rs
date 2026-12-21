@@ -158,6 +158,8 @@ pub fn load(data: &[u8]) -> Result<Module> {
     }
     let mut module = new_module(title, tempo, (minor > 10).then_some(global_volume));
     module.type_name = "stm".to_string();
+    // A pattern loop waits for any other channel's to finish.
+    module.one_loop_at_a_time = true;
     // An arpeggio plays its notes outright, and the last one stays.
     module.arpeggio = crate::module::Arpeggio::Held;
     module.format_name = "Scream Tracker 2".to_string();
@@ -310,6 +312,8 @@ pub fn load_stx(data: &[u8]) -> Result<Module> {
 
     let mut module = new_module(title, tempo, Some(global_volume));
     module.type_name = "stx".to_string();
+    // A pattern loop waits for any other channel's to finish.
+    module.one_loop_at_a_time = true;
     // An arpeggio plays its notes outright, and the last one stays.
     module.arpeggio = crate::module::Arpeggio::Held;
     module.format_name = "Scream Tracker Music Interface Kit".to_string();
@@ -482,6 +486,7 @@ mod tests {
     fn loads_an_stm() {
         let module = load(&stm()).unwrap();
         assert_eq!(module.type_name, "stm");
+        assert!(module.one_loop_at_a_time);
         assert_eq!(module.arpeggio, crate::module::Arpeggio::Held);
         assert_eq!(module.tracker, "Scream Tracker 2.2 - 2.3 or compatible");
         assert_eq!(module.title, "demo");

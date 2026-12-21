@@ -549,6 +549,12 @@ pub struct Module {
     /// of a portamento's parameter step), numerator over denominator,
     /// whatever the pitch (Composer 669, Farandole Composer).
     pub slide_hertz: Option<(u32, u32)>,
+    /// A pattern loop does not start while another channel's is under
+    /// way (formats libopenmpt plays by ProTracker's or Scream Tracker's
+    /// rules without those trackers' own loops: DigiBooster, SoundFX,
+    /// ASYLUM and DSMI AMF, Composer 669, Farandole, Scream Tracker 2,
+    /// DSIK, MultiTracker, and OctaMED songs that ProTracker could hold).
+    pub one_loop_at_a_time: bool,
     /// The lowest and highest period a channel may reach, in the player's
     /// units (four to an Amiga period), for formats with limits of their
     /// own. Applied whatever `amiga_limits` says.
@@ -621,6 +627,7 @@ impl Module {
             arpeggio: Arpeggio::Family,
             vibrato: Vibrato::Family,
             slide_hertz: None,
+            one_loop_at_a_time: false,
             period_limits: None,
             st2_tempo: false,
             amiga_limits: false,

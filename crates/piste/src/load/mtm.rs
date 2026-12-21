@@ -42,6 +42,8 @@ pub fn load(data: &[u8]) -> Result<Module> {
     let rules = Rules::new(Format::S3m);
     let mut module = Module::new(rules.family);
     module.type_name = "mtm".to_string();
+    // A pattern loop waits for any other channel's to finish.
+    module.one_loop_at_a_time = true;
     module.format_name = "MultiTracker".to_string();
     module.tracker = format!("MultiTracker {}.{}", version >> 4, version & 0x0F);
     module.title = decode_text(title);
