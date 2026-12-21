@@ -42,9 +42,8 @@
 //! Sustain and loop points that are switched off or lie outside the points
 //! present are dropped, which is what FT2's replayer amounts to.
 //!
-//! Not supported: versions before 1.04 (different layout), ModPlug's 4-bit
-//! ADPCM samples and OggMod (`.oxm`) Vorbis samples; the last two load as
-//! empty samples with a warning.
+//! Not supported: versions before 1.04 (different layout) and OggMod
+//! (`.oxm`) Vorbis samples, which load as empty samples with a warning.
 
 use crate::load::reader::{LoadError, Pcm, Reader, Result, decode_text};
 use crate::module::{
@@ -538,8 +537,7 @@ fn convert_sample(
     let frames = (header.length >> shift) as usize;
 
     let (data, right) = if header.is_adpcm() {
-        warnings.push(format!("Sample {number} is ADPCM-packed, which is not supported; it is silent."));
-        (Vec::new(), Vec::new())
+        decode_pcm(&unpack_adpcm(stored, frames), frames, false, false, pad_budget)
     } else if is_ogg(stored) {
         warnings.push(format!("Sample {number} is Ogg Vorbis-packed, which is not supported; it is silent."));
         (Vec::new(), Vec::new())
@@ -583,6 +581,14 @@ fn convert_sample(
 /// OggMod stores a length and then an Ogg stream where the PCM would be.
 fn is_ogg(stored: &[u8]) -> bool {
     stored.get(4..10).is_some_and(|page| page[..5] == *b"OggS\0" && page[5] & !0x07 == 0)
+}
+
+/// ModPlug's 4-bit ADPCM: a table of sixteen deltas, then two of them to a
+/// byte, low nibble first. Unpacked to the 8-bit deltas XM stores; as many
+/// as there are, up to `frames`.
+fn unpack_adpcm(stored: &[u8], frames: usize) -> Vec<u8> {
+    let Some((table, packed)) = stored.split_at_checked(16) else { return Vec::new() };
+    packed.iter().flat_map(|&byte| [table[(byte & 15) as usize], table[(byte >> 4) as usize]]).take(frames).collect()
 }
 
 /// Decodes delta-coded PCM of `frames` frames, of which `stored` may hold
@@ -848,7 +854,11 @@ mod tests {
         // Stereo: left 10, 10; right 20, 18. Both loop bits mean ping-pong.
         let stereo =
             TestSample::new("stereo", SAMPLE_STEREO | SAMPLE_LOOP | SAMPLE_PING_PONG, &[10, 0, 20, 0xFE]).looped(0, 4);
-        let mut adpcm = TestSample::new("adpcm", 0, &[0; 18]);
+        // ADPCM: deltas 0, 1, -2, 3 by the table, then the nibbles 1, 1, 2, 3.
+        let mut table = [0u8; 18];
+        table[..4].copy_from_slice(&[0, 1, 0xFE, 3]);
+        table[16..].copy_from_slice(&[0x11, 0x32]);
+        let mut adpcm = TestSample::new("adpcm", 0, &table);
         adpcm.length = Some(4);
         adpcm.reserved = SAMPLE_ADPCM;
         let mut loud = TestSample::new("after", SAMPLE_LOOP, &[5, 1, 1]).looped(1, 100);
@@ -920,7 +930,7 @@ mod tests {
         assert!(!module.orders.contains(&ORDER_END));
         assert_eq!(module.restart, 1);
         assert_eq!(module.channel_settings, vec![ChannelSetting::default(); 2]);
-        assert_eq!(module.warnings.len(), 2, "{:?}", module.warnings); // the order and the ADPCM sample
+        assert_eq!(module.warnings.len(), 1, "{:?}", module.warnings); // the order
     }
 
     #[test]
@@ -1044,8 +1054,8 @@ mod tests {
         assert_eq!(stereo.vibrato, eight.vibrato); // the test instruments all share one
 
         let adpcm = &module.samples[3];
-        assert!(adpcm.data.is_empty() && !adpcm.loop_.is_active());
-        assert!(module.warnings.iter().any(|warning| warning.contains("ADPCM")));
+        assert_eq!(adpcm.data, vec![1 << 8, 2 << 8, 0, 3 << 8]);
+        assert!(!adpcm.loop_.is_active());
 
         // Found after the packed sample's 18 bytes; the loop is cut to
         // the data and the volume to 64.
