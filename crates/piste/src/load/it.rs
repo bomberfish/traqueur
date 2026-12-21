@@ -649,13 +649,21 @@ fn schism_quirks(day: i64, linear_slides: bool, quirks: &mut Quirks) {
     // Days since 2009-10-31 of the releases that changed each thing.
     const HERTZ_LINEAR: i64 = 1916; // 2015-01-29
     const HERTZ_AMIGA: i64 = 4201; // 2021-05-02
+    const NOTE_PANNING: i64 = 4201; // 2021-05-02
     const FIRST_NOTE_MEMORY: i64 = 4877; // 2023-03-09
+    const GLIDE_NEEDS_NOTE: i64 = 5101; // 2023-10-19
     const EMPTY_KEY_SWALLOWS_CELL: i64 = 5307; // 2024-05-12
     if day < HERTZ_LINEAR || (day < HERTZ_AMIGA && !linear_slides) {
         quirks.set(Quirk::ModPlugPeriods);
     }
+    if day < NOTE_PANNING {
+        quirks.unset(Quirk::NotePanning);
+    }
     if day < FIRST_NOTE_MEMORY {
         quirks.unset(Quirk::FirstNoteMemory);
+    }
+    if day < GLIDE_NEEDS_NOTE {
+        quirks.unset(Quirk::GlideNeedsNote);
     }
     if day < EMPTY_KEY_SWALLOWS_CELL {
         quirks.unset(Quirk::EmptyKeySwallowsCell);
@@ -2134,6 +2142,7 @@ mod tests {
         assert_eq!(schism_tracker_version(0x1050 + 1916, 0), "Schism Tracker 2015-01-29");
         assert_eq!(schism_tracker_version(0x1FFF, 4201), "Schism Tracker 2021-05-02");
         assert_eq!(schism_tracker_version(0x1FFF, 4877), "Schism Tracker 2023-03-09");
+        assert_eq!(schism_tracker_version(0x1FFF, 5101), "Schism Tracker 2023-10-19");
         assert_eq!(schism_tracker_version(0x1FFF, 5307), "Schism Tracker 2024-05-12");
         // Early Schism Tracker still had ModPlug's periods and none of
         // Impulse Tracker's oddities; today's has it the other way round.

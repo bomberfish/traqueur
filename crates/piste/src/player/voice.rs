@@ -156,6 +156,14 @@ pub(super) struct Voice {
 }
 
 impl Voice {
+    /// Silences the note for good: Impulse Tracker's cut is a fade that
+    /// is over at once.
+    pub fn cut(&mut self) {
+        self.dying = true;
+        self.fading = true;
+        self.fade = 0;
+    }
+
     /// Starts all three envelopes over.
     pub fn reset_envelopes(&mut self) {
         self.volume_envelope = EnvelopeCursor::default();

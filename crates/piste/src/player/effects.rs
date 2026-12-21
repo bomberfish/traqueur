@@ -803,6 +803,9 @@ impl Player {
     }
 
     fn multi_retrigger(&mut self, song: &Song, channel: usize, parameter: u8, tick: u32) {
+        if song.module.format == Format::It {
+            return self.retrigger_impulse(song, channel, parameter);
+        }
         let interval = (parameter & 15) as u32;
         let scream = matches!(song.module.format, Format::S3m | Format::It);
         let state = &mut self.channels[channel];

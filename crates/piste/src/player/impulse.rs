@@ -377,6 +377,12 @@ impl Player {
         }
         state.waiting_instrument = 0;
 
+        if !self.quirks.has(Quirk::NotePanning) {
+            // Elsewhere the instrument number brings its panning, to stay.
+            self.default_pan(channel, definition, module.samples.get(sample.wrapping_sub(1)));
+            self.channels[channel].restore_pan = None;
+        }
+        let state = &mut self.channels[channel];
         let voice = &mut self.voices[channel];
         if let Some(definition) = definition {
             if instrument_changed {
@@ -510,7 +516,7 @@ impl Player {
                         voice.fading = false;
                     }
                 }
-                NOTE_CUT => voice.dying = true,
+                NOTE_CUT => voice.cut(),
                 _ => {
                     if module.use_instruments {
                         voice.fading = true;
@@ -526,7 +532,7 @@ impl Player {
         }
 
         let data = module.samples.get(sample.wrapping_sub(1));
-        if glide && !playing {
+        if glide && !playing && self.quirks.has(Quirk::GlideNeedsNote) {
             // Nothing to glide from: the note simply plays.
             glide = false;
         }
@@ -544,7 +550,9 @@ impl Player {
         let period = period.map(|period| self.clamp_period(module, period));
 
         // The instrument's and the sample's own panning hold for this note.
-        self.default_pan(channel, definition, data);
+        if self.quirks.has(Quirk::NotePanning) {
+            self.default_pan(channel, definition, data);
+        }
         let state = &mut self.channels[channel];
         if let Some(definition) = definition {
             if definition.pitch_pan_separation != 0 {
@@ -592,6 +600,11 @@ impl Player {
             state.has_target = true;
         } else {
             state.period = period;
+        }
+        // The sample starts from its top, unless this is a glide and
+        // there is a note to glide from.
+        if !glide || !voice.active {
+            let was_active = voice.active;
             state.sample_number = sample;
             state.sample = sample - 1;
             if state.vibrato_wave < 4 {
@@ -608,12 +621,17 @@ impl Player {
             voice.pattern_note = note;
             voice.in_sustain = prepared.sustain.is_some();
             voice.cursor = Cursor::default();
-            voice.gains = Gains::default();
-            voice.filter = Filter::default();
             voice.paula = Default::default();
-            voice.vibrato_position = 0;
-            voice.vibrato_depth = 0;
             voice.audition_fade = 0;
+            if !glide || !was_active {
+                voice.gains = Gains::default();
+            }
+            if !glide {
+                // A note proper starts with its filter at rest.
+                voice.filter = Filter::default();
+                voice.vibrato_position = 0;
+                voice.vibrato_depth = 0;
+            }
         }
 
         // A note ends any fade; a glide does so only with "compatible Gxx"
@@ -674,6 +692,64 @@ impl Player {
             };
         }
         state.tremor_muted = state.tremor_count & (RUNNING | SOUNDING) == RUNNING;
+    }
+
+    /// One tick of `Qxy`: every `y` ticks the sample starts over, with
+    /// the volume changed as `x` says. The count runs from row to row; a
+    /// note on the row starts it afresh, and a sample that has run out is
+    /// not brought back. The note restarts the way a glide would leave
+    /// it: envelopes and fade carry on where they were.
+    pub(super) fn retrigger_impulse(&mut self, song: &Song, channel: usize, parameter: u8) {
+        // With nothing to remember, the interval is one tick.
+        let parameter = if parameter == 0 { 1 } else { parameter };
+        let interval = (parameter & 15) as u32;
+        let first_tick = self.tick == 0 && self.pass == 0;
+        let state = &mut self.channels[channel];
+        let mut due = false;
+        if first_tick && state.cell.note != NOTE_NONE {
+            state.retrigger_count = interval;
+        } else {
+            state.retrigger_count = state.retrigger_count.saturating_sub(1);
+            if state.retrigger_count == 0 {
+                state.retrigger_count = interval;
+                due = true;
+            }
+        }
+        if !due || !self.voices[channel].active {
+            return;
+        }
+        // Impulse Tracker's volumes run four times finer than ours, and
+        // its "two thirds" is ten sixteenths.
+        let fine = state.volume * 4;
+        let fine = match parameter >> 4 {
+            1 => fine - 4,
+            2 => fine - 8,
+            3 => fine - 16,
+            4 => fine - 32,
+            5 => fine - 64,
+            6 => fine * 10 / 16,
+            7 => fine / 2,
+            9 => fine + 4,
+            10 => fine + 8,
+            11 => fine + 16,
+            12 => fine + 32,
+            13 => fine + 64,
+            14 => fine * 3 / 2,
+            15 => fine * 2,
+            _ => fine,
+        };
+        let volume = fine.clamp(0, 256) / 4;
+        let note = state.asked_note;
+        if is_note(note) {
+            // The restarted note carries on at the level it had, with no
+            // ramp up from silence.
+            let gains = self.voices[channel].gains;
+            self.part_with(song, channel, NewNoteAction::Cut);
+            self.change_note(song, channel, note, true, true);
+            self.voices[channel].gains = gains;
+        }
+        self.channels[channel].volume = volume;
+        self.voices[channel].cursor.position = 0;
     }
 
     /// One tick of vibrato. The oscillator moves on before it is read, on

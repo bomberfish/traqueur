@@ -42,6 +42,15 @@ pub enum Quirk {
     /// Impulse Tracker: a channel that has played nothing remembers C-0,
     /// which an instrument number on its own will then play.
     FirstNoteMemory,
+    /// Impulse Tracker: a note with a tone portamento, when nothing is
+    /// sounding to glide from, simply plays. Without this it starts at the
+    /// pitch the channel was left at and glides from there, and with no
+    /// instrument number beside it stays a released note.
+    GlideNeedsNote,
+    /// Impulse Tracker: an instrument's or sample's own panning holds for
+    /// the one note, and the channel's panning returns with the next.
+    /// Without this it is taken with the instrument number and stays.
+    NotePanning,
     /// ModPlug Tracker: its own, louder mixing levels.
     ModPlugLevels,
     /// ModPlug Tracker: a pattern loop waits while another channel's loop
@@ -59,7 +68,7 @@ pub enum Quirk {
 }
 
 impl Quirk {
-    pub const ALL: [Quirk; 15] = [
+    pub const ALL: [Quirk; 17] = [
         Quirk::VblankTiming,
         Quirk::VblankSuspect,
         Quirk::TempoOnSecondTick,
@@ -71,6 +80,8 @@ impl Quirk {
         Quirk::WholeHertz,
         Quirk::EmptyKeySwallowsCell,
         Quirk::FirstNoteMemory,
+        Quirk::GlideNeedsNote,
+        Quirk::NotePanning,
         Quirk::ModPlugLevels,
         Quirk::OneLoopAtATime,
         Quirk::ModPlugPeriods,
@@ -91,6 +102,8 @@ impl Quirk {
             Quirk::WholeHertz => "whole-hertz pitch",
             Quirk::EmptyKeySwallowsCell => "empty key swallows the cell",
             Quirk::FirstNoteMemory => "first note is C-0",
+            Quirk::GlideNeedsNote => "a glide needs a note",
+            Quirk::NotePanning => "panning per note",
             Quirk::ModPlugLevels => "modplug levels",
             Quirk::OneLoopAtATime => "one loop at a time",
             Quirk::ModPlugPeriods => "modplug periods",
@@ -121,7 +134,13 @@ impl Quirks {
             ],
             Format::S3m => &[Quirk::SharedEffectMemory],
             Format::Xm => &[Quirk::LoopAfterDelaySkipsRow, Quirk::LoopRestartsNextPattern],
-            Format::It => &[Quirk::WholeHertz, Quirk::EmptyKeySwallowsCell, Quirk::FirstNoteMemory],
+            Format::It => &[
+                Quirk::WholeHertz,
+                Quirk::EmptyKeySwallowsCell,
+                Quirk::FirstNoteMemory,
+                Quirk::GlideNeedsNote,
+                Quirk::NotePanning,
+            ],
         };
         let mut quirks = Quirks::none();
         for quirk in list {

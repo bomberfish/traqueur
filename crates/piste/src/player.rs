@@ -1374,6 +1374,7 @@ impl Player {
                         voice.fading = true;
                         if value <= 0.0 {
                             voice.dying = true;
+                            voice.fade = 0;
                         }
                     }
                 }
