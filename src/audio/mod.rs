@@ -30,6 +30,8 @@ use parking_lot::Mutex;
 
 use piste::Player;
 
+use crate::automix::{Deck, Decks, Plan};
+
 /// Frames rendered per block. Small enough that row changes are reported
 /// with ~5 ms precision.
 pub const BLOCK: usize = 256;
@@ -114,6 +116,12 @@ pub struct LoadedTrack {
     pub channels: usize,
 }
 
+impl Deck for LoadedTrack {
+    fn player(&mut self) -> &mut Player {
+        &mut self.player
+    }
+}
+
 /// Rendering options that apply to whichever module is loaded.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RenderSettings {
@@ -192,6 +200,11 @@ pub enum Command {
     SeekOrderRow(i32, i32),
     SetMutes(Vec<bool>),
     SetSettings(RenderSettings),
+    /// Automix: mix into this song when the song with generation `follows`
+    /// nears its end, as planned. Ignored if that song is not playing.
+    Queue { follows: u64, track: Box<LoadedTrack>, plan: Plan },
+    /// Automix: forget the queued song.
+    Dequeue,
     /// Audition an instrument (one-based) at the given note.
     PlayNote { instrument: usize, note: u8 },
     Quit,
@@ -201,6 +214,9 @@ pub enum Command {
 pub enum Event {
     /// The song with this generation rendered its last frame.
     Finished(u64),
+    /// Automix: the queued song with this generation took over, at the
+    /// midpoint of the crossfade into it.
+    Advanced(u64),
     DeviceReady { name: String, rate: u32, channels: u16 },
     DeviceError(String),
 }
@@ -403,7 +419,8 @@ struct Renderer {
     output: Option<output::Output>,
     next_device_attempt: Instant,
     device_error_reported: bool,
-    track: Option<Box<LoadedTrack>>,
+    /// The song playing, any song queued to mix into, and the mix.
+    decks: Decks<Box<LoadedTrack>>,
     settings: RenderSettings,
     mutes: Vec<bool>,
     /// Absolute frames pushed into the ring so far.
@@ -425,7 +442,7 @@ impl Renderer {
             output: None,
             next_device_attempt: Instant::now(),
             device_error_reported: false,
-            track: None,
+            decks: Decks::default(),
             settings: RenderSettings::default(),
             mutes: Vec::new(),
             written: 0,
@@ -524,7 +541,7 @@ impl Renderer {
 
     fn wants_block(&self) -> bool {
         let Some(output) = &self.output else { return false };
-        if self.track.is_none() || self.shared.ended.load(Ordering::Relaxed) {
+        if self.decks.current().is_none() || self.shared.ended.load(Ordering::Relaxed) {
             return false;
         }
         if output.producer.slots() < BLOCK * 2 {
@@ -544,13 +561,17 @@ impl Renderer {
     }
 
     fn apply_settings(&mut self) {
-        if let Some(track) = self.track.as_mut() {
-            self.settings.apply(&mut track.player);
+        let settings = self.settings;
+        self.decks.for_each(|player| settings.apply(player));
+        self.decks.set_user(settings.tempo, settings.pitch);
+        if settings.repeat_track {
+            // A song that never ends is never mixed out of.
+            self.decks.dequeue();
         }
     }
 
     fn apply_mutes(&mut self) {
-        let Some(track) = self.track.as_mut() else { return };
+        let Some(track) = self.decks.current_mut() else { return };
         for channel in 0..track.channels {
             track.player.set_muted(channel, self.mutes.get(channel).copied().unwrap_or(false));
         }
@@ -562,7 +583,7 @@ impl Renderer {
                 self.taps.clear();
                 self.taps.resize(track.channels * BLOCK, 0.0);
                 self.shared.scopes.lock().reset(track.generation, track.channels);
-                self.track = Some(track);
+                self.decks.set_current(Some(track));
                 self.mutes.clear();
                 self.apply_settings();
                 self.shared.ended.store(false, Ordering::Release);
@@ -574,7 +595,7 @@ impl Renderer {
                 }
             }
             Command::Unload => {
-                self.track = None;
+                self.decks.set_current(None);
                 self.shared.playing.store(false, Ordering::Release);
                 self.shared.ended.store(false, Ordering::Release);
                 self.flush();
@@ -588,6 +609,7 @@ impl Renderer {
             }
             Command::Pause => self.shared.playing.store(false, Ordering::Release),
             Command::Stop => {
+                self.decks.cancel();
                 self.shared.playing.store(false, Ordering::Release);
                 self.seek(|player| player.seek(0, 0));
             }
@@ -603,8 +625,17 @@ impl Renderer {
                 self.settings = settings;
                 self.apply_settings();
             }
+            Command::Queue { follows, mut track, plan } => {
+                let playing = self.decks.current().is_some_and(|current| current.generation == follows);
+                if playing && !self.settings.repeat_track {
+                    self.settings.apply(&mut track.player);
+                    track.player.set_rate(self.shared.rate());
+                    self.decks.queue(track, plan);
+                }
+            }
+            Command::Dequeue => self.decks.dequeue(),
             Command::PlayNote { instrument, note } => {
-                if let Some(track) = self.track.as_mut() {
+                if let Some(track) = self.decks.current_mut() {
                     track.player.play_note(instrument, note);
                 }
             }
@@ -613,8 +644,10 @@ impl Renderer {
     }
 
     /// Repositions the player and drops what was buffered from before.
+    /// A transition under way is called off: the song on show plays on.
     fn seek(&mut self, reposition: impl Fn(&mut Player)) {
-        let Some(track) = self.track.as_mut() else { return };
+        self.decks.cancel();
+        let Some(track) = self.decks.current_mut() else { return };
         reposition(&mut track.player);
         // Seeking starts the player afresh; put the mutes back.
         self.apply_mutes();
@@ -623,15 +656,17 @@ impl Renderer {
     }
 
     fn render_block(&mut self) {
-        let (Some(track), Some(output)) = (self.track.as_mut(), self.output.as_mut()) else {
-            return;
-        };
+        let Some(output) = self.output.as_mut() else { return };
         let rate = output.rate;
         let started = Instant::now();
+        let factor = self.settings.tempo * self.decks.tempo_factor();
+        let Some(track) = self.decks.current_mut() else { return };
         let player = &mut track.player;
         player.set_rate(rate);
 
-        let mut snapshot = Snapshot {
+        // (The levels are the last block's: this one may end with another
+        // song on show.)
+        let snapshot = Snapshot {
             generation: track.generation,
             frame: self.written,
             order: player.order() as i32,
@@ -639,20 +674,21 @@ impl Renderer {
             row: player.row() as i32,
             speed: player.speed() as i32,
             tempo: player.tempo() as f64,
-            bpm: player.tempo() as f64 * self.settings.tempo,
+            bpm: player.tempo() as f64 * factor,
             seconds: player.position_seconds(),
-            playing_channels: 0,
-            vu: Vec::new(),
+            playing_channels: player.active_voices() as i32,
+            vu: (0..track.channels).map(|channel| player.channel_level(channel)).collect(),
         };
 
-        let frames = player.render(&mut self.left, &mut self.right, Some(&mut self.taps));
+        let rendered = self.decks.render(self.written, rate, &mut self.left, &mut self.right, Some(&mut self.taps));
+        let frames = rendered.frames;
         if frames == 0 {
             self.shared.ended.store(true, Ordering::Release);
-            let _ = self.events.unbounded_send(Event::Finished(track.generation));
+            if let Some(track) = self.decks.current() {
+                let _ = self.events.unbounded_send(Event::Finished(track.generation));
+            }
             return;
         }
-        snapshot.playing_channels = player.active_voices() as i32;
-        snapshot.vu = (0..track.channels).map(|channel| player.channel_level(channel)).collect();
 
         if let Ok(mut chunk) = output.producer.write_chunk(frames * 2) {
             let (first, second) = chunk.as_mut_slices();
@@ -684,6 +720,18 @@ impl Renderer {
         }
 
         self.written += frames as u64;
+
+        if rendered.handed_over {
+            // The incoming song is on show from here: its scopes, its mutes.
+            if let Some(track) = self.decks.current() {
+                let (generation, channels) = (track.generation, track.channels);
+                self.taps.clear();
+                self.taps.resize(channels * BLOCK, 0.0);
+                self.shared.scopes.lock().reset(generation, channels);
+                self.mutes.clear();
+                let _ = self.events.unbounded_send(Event::Advanced(generation));
+            }
+        }
 
         let ratio = started.elapsed().as_secs_f32() / (frames as f32 / rate as f32);
         self.load += (ratio - self.load) * 0.02;

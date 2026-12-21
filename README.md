@@ -144,6 +144,8 @@ amiga = "a1200"          # a500, a1200, off
 repeat = "off"           # off, all, one
 shuffle = false
 restore_session = true
+automix = false          # mix each song into the next, in tempo and key
+automix_bars = 8         # how long the mix lasts, in bars
 
 [colors]                 # override single colours of the current theme
 accent = "#ff8800"
