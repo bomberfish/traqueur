@@ -58,6 +58,58 @@ pub(super) fn logo_cells(n: usize, time: f32) -> Vec<(usize, usize, bool)> {
 }
 
 impl Traqueur {
+    /// The modules opened lately, a click away; nothing when there are
+    /// none.
+    fn recent_section(&self, t: &Theme, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        if self.recent.is_empty() {
+            return Vec::new();
+        }
+        let mut rows: Vec<gpui::AnyElement> = Vec::new();
+        rows.push(
+            div()
+                .flex()
+                .items_center()
+                .gap(t.ch)
+                .pt(t.pad * 3.)
+                .pb(t.pad)
+                .text_color(t.fg_faint)
+                .child("recent")
+                .child(div().flex_1().h(px(1.)).bg(t.border))
+                .into_any_element(),
+        );
+        for (index, path) in self.recent.iter().enumerate() {
+            let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            let folder = path
+                .parent()
+                .and_then(|parent| parent.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let hover = t.bg_hover;
+            let target = path.clone();
+            rows.push(
+                div()
+                    .id(("welcome-recent", index))
+                    .flex()
+                    .items_center()
+                    .gap(t.ch)
+                    .h(t.row * 1.2)
+                    .px(t.pad)
+                    .rounded(t.radius)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .child(div().flex_none().w(t.ch * 2.).flex().items_center().child(icon(Icon::Note, t.fg_dim, t.font_size)))
+                    .child(div().flex_1().min_w_0().overflow_hidden().text_color(t.fg).child(name))
+                    .child(div().flex_none().text_color(t.fg_faint).child(folder))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| this.add_paths(vec![target.clone()], true, cx)),
+                    )
+                    .into_any_element(),
+            );
+        }
+        rows
+    }
+
     pub(super) fn render_welcome(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
         const N: usize = 56;
         let cells = logo_cells(N, self.started.elapsed().as_secs_f32());
@@ -154,6 +206,7 @@ impl Traqueur {
                     .child(div().flex_none().w(t.ch * 2.).flex().items_center().child(icon(Icon::Down, t.fg_faint, t.font_size)))
                     .child(div().text_color(t.fg_dim).child("or drop modules and folders anywhere")),
             )
+            .children(self.recent_section(t, cx))
             .child(section("configure", t))
             .child(
                 item("welcome-keys", Icon::Help, "keys".into(), "?", t).on_mouse_down(

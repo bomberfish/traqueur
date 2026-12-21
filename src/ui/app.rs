@@ -282,6 +282,8 @@ pub struct Traqueur {
     started: Instant,
 
     playlist: Vec<Entry>,
+    /// Modules opened lately, the latest first, for the welcome screen.
+    recent: Vec<PathBuf>,
     current: Option<usize>,
     /// Indices played so far, for "previous" while shuffling.
     history: Vec<usize>,
@@ -412,6 +414,7 @@ impl Traqueur {
             applied_square: None,
             started: now,
             playlist: Vec::new(),
+            recent: crate::config::Session::load().recent.into_iter().filter(|path| path.is_file()).collect(),
             current: None,
             history: Vec::new(),
             playlist_scroll: UniformListScrollHandle::new(),
@@ -568,6 +571,7 @@ impl Traqueur {
         Session {
             playlist: self.playlist.iter().map(|entry| entry.path.clone()).collect(),
             current: self.current,
+            recent: self.recent.clone(),
         }
         .save();
     }
@@ -767,6 +771,14 @@ impl Traqueur {
         match result {
             Ok(track::Loaded { track, info }) => {
                 self.failures = 0;
+                // Remembered among the recently opened, and kept at once.
+                if let Some(entry) = self.playlist.get(index) {
+                    let path = entry.path.clone();
+                    self.recent.retain(|recent| *recent != path);
+                    self.recent.insert(0, path);
+                    self.recent.truncate(crate::config::RECENT);
+                    self.save_session();
+                }
                 self.engine.send(Command::Load { track, flush, play: true });
                 if let Some(entry) = self.playlist.get_mut(index) {
                     entry.failed = false;

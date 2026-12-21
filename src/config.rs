@@ -325,7 +325,12 @@ impl ConfigFile {
 pub struct Session {
     pub playlist: Vec<PathBuf>,
     pub current: Option<usize>,
+    /// Modules opened lately, the latest first.
+    pub recent: Vec<PathBuf>,
 }
+
+/// How many recently opened modules are remembered.
+pub const RECENT: usize = 8;
 
 impl Session {
     fn path() -> PathBuf {
