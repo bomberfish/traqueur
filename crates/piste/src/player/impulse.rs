@@ -1040,16 +1040,17 @@ impl Player {
             state.panbrello_position = state.panbrello_position.wrapping_add(state.panbrello_speed);
             return;
         }
-        let wave = impulse_waveform(state.panbrello_wave, state.panbrello_position, &mut self.impulse_seed);
+        // Moved on, then read. The random wave counts down its speed in
+        // ticks between draws.
         if state.panbrello_wave & 3 == 3 {
-            if state.panbrello_position == 0 || state.panbrello_position >= state.panbrello_speed {
-                state.panbrello_position = 0;
-                state.panbrello_hold = wave;
+            state.panbrello_position = state.panbrello_position.wrapping_sub(1);
+            if state.panbrello_position as i8 <= 0 {
+                state.panbrello_position = state.panbrello_speed;
+                state.panbrello_hold = impulse_waveform(3, 0, &mut self.impulse_seed);
             }
-            state.panbrello_position = state.panbrello_position.wrapping_add(1);
         } else {
             state.panbrello_position = state.panbrello_position.wrapping_add(state.panbrello_speed);
-            state.panbrello_hold = wave;
+            state.panbrello_hold = impulse_waveform(state.panbrello_wave, state.panbrello_position, &mut self.impulse_seed);
         }
     }
 
@@ -1057,7 +1058,12 @@ impl Player {
     /// value until a note or a panning command.
     pub(super) fn panbrello_offset(&mut self, channel: usize) {
         let state = &mut self.channels[channel];
-        state.panbrello_delta = (state.panbrello_hold * state.panbrello_depth as i32 + 2) / 8;
+        state.panbrello_delta = if self.quirks.has(Quirk::ModPlugOscillators) {
+            (state.panbrello_hold * state.panbrello_depth as i32 + 2) / 8
+        } else {
+            // In Impulse Tracker's sixty-fourths, rounded half up.
+            ((state.panbrello_hold * state.panbrello_depth as i32 * 8 + 128) >> 8) * 4
+        };
     }
 
     /// `Oxx` beside a note, or beside an instrument number alone, which
