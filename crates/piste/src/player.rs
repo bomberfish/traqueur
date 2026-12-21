@@ -1342,7 +1342,7 @@ impl Player {
             Pitch::TunedPeriods => return c5_speed as f64 * 1712.0 / period,
             Pitch::OctavePeriods => return c5_speed as f64 * 856.0 / period,
         }
-        if let Some(frequency) = fasttracker::frequency(module, period, self.quirks) {
+        if let Some(frequency) = fasttracker::frequency(module, period, self.quirks, self.rate) {
             return frequency;
         }
         match module.format {

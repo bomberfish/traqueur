@@ -69,6 +69,8 @@ pub(super) struct State {
     /// which an instrument number on its own brings back in FastTracker 2
     /// (none yet: silence, centred).
     old: Option<(i32, i32)>,
+    /// Whether the pitch slides wrap round as FastTracker 2's do.
+    pub(super) wraps: bool,
 }
 
 fn is_note(note: u8) -> bool {
@@ -174,12 +176,29 @@ fn note_of(linear: bool, period: i32, finetune: i32) -> i32 {
 /// hertz, which is halved for each octave down; Amiga periods divide a
 /// clock, the remainder dropped. Only FastTracker's own files (and MO3's
 /// copies of them) count this way.
-pub(super) fn frequency(module: &Module, period: f64, quirks: Quirks) -> Option<f64> {
+pub(super) fn frequency(module: &Module, period: f64, quirks: Quirks, rate: u32) -> Option<f64> {
     if module.format != Format::Xm || !matches!(module.type_name.as_str(), "xm" | "mo3") {
         return None;
     }
     // FastTracker's periods are whole and sixteen bits wide.
     let period = (period.max(0.0) as u32) & 0xFFFF;
+    if module.linear_slides && quirks.has(Quirk::FrequencyWraps) && !module.tracker.starts_with("ModPlug Tracker") {
+        // FastTracker 2 itself counts down from the top of its range in
+        // sixteen bits, so a period past the bottom wraps right round and
+        // shifts the pitch away to next to nothing.
+        if period == 0 {
+            return Some(0.0);
+        }
+        // It steps through a sample by a whole number of 65536ths at its
+        // mixing rate, which counts for a lot this far down.
+        let inverse = 9216u16.wrapping_sub(period as u16) as u32;
+        let shift = 14u32.wrapping_sub(inverse / 768) & 31;
+        let rate = rate.max(1) as f64;
+        let log = (16_777_216.0 * ((inverse % 768) as f64 / 768.0).exp2()).round() as i64;
+        let factor = (256.0 * 65536.0 / rate * 8363.0).round() as i64;
+        let delta = ((log * factor) >> 24) >> shift;
+        return Some(delta as f64 * rate / 65536.0);
+    }
     let sixteenths = if module.linear_slides {
         let octave = if quirks.has(Quirk::FrequencyWraps) {
             // Past the lowest octave the shift wraps round, and the pitch
@@ -614,6 +633,7 @@ impl Player {
         }
 
         let state = &mut self.channels[channel];
+        state.ft.wraps = !module.tracker.starts_with("ModPlug Tracker") && module.type_name == "xm";
         match fx {
             Fx::SetVolume(p) if first => {
                 state.volume = (p as i32).min(64);
@@ -1504,6 +1524,20 @@ fn slide_pitch(state: &mut super::Channel, amount: i32) {
     if state.period == 0 || amount == 0 {
         return;
     }
+    if state.ft.wraps {
+        // FastTracker 2 keeps the period in sixteen bits and tests the
+        // limits as if it were signed, so a long enough slide down runs
+        // past the bottom and on round, and one up from there stops dead.
+        let period = (state.period as u16).wrapping_sub(amount as u16);
+        state.period = if amount > 0 && (period as i16) < 1 {
+            1
+        } else if amount < 0 && period as i16 > LONGEST_PERIOD as i16 {
+            LONGEST_PERIOD
+        } else {
+            period as i32
+        };
+        return;
+    }
     state.period -= amount;
     if amount < 0 {
         state.period = state.period.min(LONGEST_PERIOD);
@@ -1687,29 +1721,42 @@ mod tests {
         assert!(periods[12..=18].iter().all(|&period| period == periods[11]), "{periods:?}");
     }
 
+    fn frequency_at(module: &Module, period: f64, quirks: Quirks) -> Option<f64> {
+        frequency(module, period, quirks, 48_000)
+    }
+
     #[test]
     fn pitch_by_fasttrackers_tables() {
         let mut module = song(vec![Cell::default()]);
         let xm = Quirks::of(Format::Xm);
+        // FastTracker 2 steps through C-4 by a whole number of 65536ths at
+        // its mixing rate...
+        let step = |hertz: f64| hertz * 65536.0 / 48_000.0;
+        assert_eq!(step(frequency_at(&module, 4608.0, xm).unwrap()), 11_418.0);
+        // ...and a period past the bottom of its range wraps round.
+        assert_eq!(step(frequency_at(&module, 9216.0, xm).unwrap()), 178.0);
+        assert_eq!(frequency_at(&module, 9708.0, xm), Some(0.0));
+        // ModPlug Tracker's own XMs count as libopenmpt does.
+        module.tracker = "ModPlug Tracker".into();
         // C-4 is 8363 Hz; a period up is a 768th of an octave down, from
         // a table of whole numbers, in sixteenths of a hertz.
-        assert_eq!(frequency(&module, 4608.0, xm), Some(8363.0));
-        assert_eq!(frequency(&module, 4609.0, xm), Some(((534_749u64 << 6) >> 8) as f64 / 16.0));
+        assert_eq!(frequency_at(&module, 4608.0, xm), Some(8363.0));
+        assert_eq!(frequency_at(&module, 4609.0, xm), Some(((534_749u64 << 6) >> 8) as f64 / 16.0));
         // Parts of a period do not count.
-        assert_eq!(frequency(&module, 4608.9, xm), frequency(&module, 4608.0, xm));
+        assert_eq!(frequency_at(&module, 4608.9, xm), frequency_at(&module, 4608.0, xm));
         // Below the lowest octave FastTracker's octave shift wraps round;
         // without the quirk the pitch goes on down, and then stops.
-        assert_eq!(frequency(&module, 9983.0, xm), frequency(&module, 9983.0, Quirks::none()));
-        assert_ne!(frequency(&module, 10_000.0, xm), frequency(&module, 10_000.0, Quirks::none()));
-        assert!(frequency(&module, 10_000.0, Quirks::none()).unwrap() < 100.0);
-        assert_eq!(frequency(&module, 29.0 * 768.0 + 1.0, Quirks::none()), Some(0.0));
+        assert_eq!(frequency_at(&module, 9983.0, xm), frequency_at(&module, 9983.0, Quirks::none()));
+        assert_ne!(frequency_at(&module, 10_000.0, xm), frequency_at(&module, 10_000.0, Quirks::none()));
+        assert!(frequency_at(&module, 10_000.0, Quirks::none()).unwrap() < 100.0);
+        assert_eq!(frequency_at(&module, 29.0 * 768.0 + 1.0, Quirks::none()), Some(0.0));
         // Amiga periods divide the clock, the remainder dropped.
         module.linear_slides = false;
-        assert_eq!(frequency(&module, 1712.0, xm), Some(8363.0));
-        assert_eq!(frequency(&module, 1000.0, xm), Some(((8363 * 1712 * 16) / 1000) as f64 / 16.0));
+        assert_eq!(frequency_at(&module, 1712.0, xm), Some(8363.0));
+        assert_eq!(frequency_at(&module, 1000.0, xm), Some(((8363 * 1712 * 16) / 1000) as f64 / 16.0));
         // Other formats keep their own reckoning.
         module.type_name = "dbm".into();
-        assert_eq!(frequency(&module, 1712.0, xm), None);
+        assert_eq!(frequency_at(&module, 1712.0, xm), None);
     }
 
     #[test]
