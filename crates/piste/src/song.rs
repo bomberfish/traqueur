@@ -6,7 +6,7 @@ use crate::load::LoadError;
 use crate::module::{Envelope, Format, Instrument, Loop, Module, ORDER_SKIP};
 use crate::player::Player;
 use crate::quirks::Quirk;
-use crate::wave::{Prepared, Turn};
+use crate::wave::{GUARD_BEFORE, Prepared, Turn};
 
 /// The longest pattern played; longer ones are cut. (OctaMED's reach 3200
 /// rows, and no format here goes beyond this.)
@@ -102,6 +102,18 @@ impl Song {
     /// Frames in a sample as it was loaded.
     pub fn sample_frames(&self, sample: usize) -> u32 {
         self.waves.get(sample).map_or(0, |wave| wave.frames)
+    }
+
+    /// A sample's frames as they play, its sustain loop held if it has one:
+    /// those before its loop, then the loop once (a ping-pong loop unrolled,
+    /// there and back), with where the loop begins in them, if it has one.
+    /// The left channel of a stereo sample. For working out what a sample
+    /// sounds like; `None` for a sample the song lacks.
+    pub fn sample_wave(&self, sample: usize) -> Option<(&[i16], Option<usize>)> {
+        let prepared = self.waves.get(sample)?;
+        let wave = prepared.sustain.as_ref().unwrap_or(&prepared.main);
+        let frames = wave.data.get(GUARD_BEFORE..GUARD_BEFORE + wave.end as usize)?;
+        Some((frames, (wave.loop_end > wave.loop_start).then_some(wave.loop_start as usize)))
     }
 
     /// How long the song plays before it ends or returns to a row it has
@@ -229,5 +241,26 @@ mod tests {
         assert_eq!((player.order(), player.pattern()), (1, 0));
         // Two rows of six ticks at 125 beats per minute.
         assert!((song.duration() - 0.24).abs() < 0.001, "{}", song.duration());
+    }
+
+    #[test]
+    fn a_samples_wave_is_its_frames_up_to_the_end_of_its_loop() {
+        use crate::module::{LoopKind, Sample};
+        let mut module = Module::new(Format::It);
+        module.channels = 1;
+        let data: Vec<i16> = (0..10).collect();
+        let sample = |loop_| Sample { data: data.clone(), loop_, ..Sample::default() };
+        module.samples = vec![
+            sample(Loop::default()),
+            sample(Loop { kind: LoopKind::Forward, start: 2, end: 6 }),
+            sample(Loop { kind: LoopKind::PingPong, start: 6, end: 9 }),
+        ];
+        let song = Song::new(module);
+        assert_eq!(song.sample_wave(0), Some((&data[..], None)));
+        assert_eq!(song.sample_wave(1), Some((&data[..6], Some(2))));
+        // There and back: 6 7 8, the end held, then 8 7 back towards 6.
+        let (frames, start) = song.sample_wave(2).unwrap();
+        assert_eq!((frames, start), (&[0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 7][..], Some(6)));
+        assert_eq!(song.sample_wave(3), None);
     }
 }
