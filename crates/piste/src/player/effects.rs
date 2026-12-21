@@ -1226,7 +1226,7 @@ impl Player {
         if self.quirks.has(Quirk::ProTrackerOscillators) && !fine && module.oscillator == Oscillator::Family {
             let state = &mut self.channels[channel];
             let position = state.vibrato_position;
-            let size = protracker_wave(state.vibrato_wave, position, position) * state.vibrato_depth as i32 >> 7;
+            let size = (protracker_wave(state.vibrato_wave, position, position) * state.vibrato_depth as i32) >> 7;
             state.vibrato_delta = if position < 128 { size } else { -size } * 4;
             state.vibrato_position = position.wrapping_add(state.vibrato_speed.wrapping_mul(4));
             return;
@@ -1256,7 +1256,7 @@ impl Player {
         if self.quirks.has(Quirk::ProTrackerOscillators) && module.oscillator == Oscillator::Family {
             let state = &mut self.channels[channel];
             let position = state.tremolo_position;
-            let size = protracker_wave(state.tremolo_wave, position, state.vibrato_position) * state.tremolo_depth as i32 >> 6;
+            let size = (protracker_wave(state.tremolo_wave, position, state.vibrato_position) * state.tremolo_depth as i32) >> 6;
             state.tremolo_delta = if position < 128 { size } else { -size };
             state.tremolo_position = position.wrapping_add(state.tremolo_speed.wrapping_mul(4));
             return;
