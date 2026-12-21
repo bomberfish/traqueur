@@ -26,7 +26,7 @@ use crate::paula::Amiga;
 use crate::quirks::{Quirk, Quirks};
 use crate::song::{Song, TEMPO_UNIT};
 use crate::tables::{
-    OCTAVE_PERIODS, PAL_CLOCK, PERIOD_CLOCK, PROTRACKER_NOTES, PROTRACKER_PERIODS, fasttracker_period,
+    OCTAVE_PERIODS, PAL_CLOCK, PERIOD_CLOCK, PROTRACKER_FINETUNED, PROTRACKER_NOTES, PROTRACKER_PERIODS, fasttracker_period,
     hertz_note,
 };
 
@@ -289,6 +289,8 @@ fn protracker_arpeggio(period: i32, semitones: i32, finetune: i8, wraparound: bo
 fn protracker_period(key: i32, finetune: i8) -> i32 {
     if finetune == 0 && (36..108).contains(&key) {
         PROTRACKER_NOTES[(key - 36) as usize] as i32 * 4
+    } else if (48..84).contains(&key) {
+        PROTRACKER_FINETUNED[(finetune & 15) as usize][(key - 48) as usize] as i32 * 4
     } else {
         let base = PROTRACKER_PERIODS[(finetune & 15) as usize][(key % 12) as usize] as u64;
         (((base << 5) >> (key / 12)) as i32).max(1)
@@ -2162,6 +2164,16 @@ mod tests {
         render(&mut player, 48_000 / 2);
         assert_eq!(player.row(), 4);
         assert!((player.position_seconds() - 0.5).abs() < 0.021);
+    }
+
+    #[test]
+    fn protracker_periods_come_from_its_own_table() {
+        // C-1 and C-3 at finetune +1: 850 and 213, where halving twice
+        // would give 212.5.
+        assert_eq!(protracker_period(48, 1), 850 * 4);
+        assert_eq!(protracker_period(72, 1), 213 * 4);
+        // Finetune 0 keeps the six-octave table.
+        assert_eq!(protracker_period(48, 0), 856 * 4);
     }
 
     #[test]
