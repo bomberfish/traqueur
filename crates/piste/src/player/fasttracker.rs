@@ -47,6 +47,12 @@ pub(super) struct State {
     tremor_row: bool,
     /// This row's arpeggio, 0 for none.
     arpeggio: u8,
+    /// FastTracker: the vibrato's last bend, which the pitch keeps after
+    /// the vibrato stops moving it, and the period it bent. It goes when a
+    /// row without `4xy` or `6xy` follows one with them, after an
+    /// arpeggio, or when the period is set anew.
+    held_vibrato: i32,
+    held_base: i32,
     /// Tremor: the ticks left in its phase, 0x80 once it has run, 0x40
     /// while it sounds, 0x20 when an instrument number has stopped it.
     tremor: u8,
@@ -249,7 +255,12 @@ impl Player {
         let delays = self.quirks.has(Quirk::DelayedNoteRetriggers);
         let state = &mut self.channels[channel];
         state.cell = cell;
-        state.fx = decode(Format::Xm, cell.effect, cell.param);
+        let next = decode(Format::Xm, cell.effect, cell.param);
+        let vibrating = |fx: Fx| matches!(fx, Fx::Vibrato(_) | Fx::VibratoVol(_));
+        if (vibrating(state.fx) && !vibrating(next)) || matches!(state.fx, Fx::Arpeggio(_)) {
+            state.ft.held_vibrato = 0;
+        }
+        state.fx = next;
         state.delay = match state.fx {
             Fx::NoteDelay(ticks) => ticks as u32,
             _ => 0,
@@ -343,6 +354,13 @@ impl Player {
                         state.vibrato_depth = cell.vol;
                     }
                     state.ft.vibrato = true;
+                    // Beside a vibrato in the effect column, FastTracker
+                    // moves this one on first, at the speed it had before
+                    // the effect sets its own.
+                    let doubled = matches!(state.fx, Fx::Vibrato(_) | Fx::VibratoVol(_));
+                    if doubled && !first && !module.tracker.starts_with("ModPlug Tracker") {
+                        state.vibrato_position = state.vibrato_position.wrapping_add(state.vibrato_speed);
+                    }
                 }
                 VolCmd::PanSlideLeft if !first => {
                     // FastTracker: a slide left by nothing goes hard left.
@@ -406,11 +424,15 @@ impl Player {
                 self.fasttracker_glide(channel, 0, first);
             }
             Fx::Vibrato(p) => {
-                if p >> 4 != 0 {
-                    state.vibrato_speed = p >> 4;
-                }
-                if p & 15 != 0 {
-                    state.vibrato_depth = p & 15;
+                // (FastTracker takes the parameter up only on the ticks the
+                // vibrato moves, after the first.)
+                if !first || module.tracker.starts_with("ModPlug Tracker") {
+                    if p >> 4 != 0 {
+                        state.vibrato_speed = p >> 4;
+                    }
+                    if p & 15 != 0 {
+                        state.vibrato_depth = p & 15;
+                    }
                 }
                 state.ft.vibrato = true;
             }
@@ -621,18 +643,47 @@ impl Player {
                 }
             }
         }
-        if state.ft.vibrato {
+        let fasttracker = !module.tracker.starts_with("ModPlug Tracker");
+        if fasttracker && !(state.ft.vibrato && !first) {
+            // No vibrato moves the pitch this tick (FastTracker's never does
+            // on a row's first): it keeps the last one's bend, unless an
+            // arpeggio or a new period has taken its place.
+            if state.ft.arpeggio != 0 && !first {
+                state.ft.held_vibrato = 0;
+            } else if state.period == state.ft.held_base {
+                period += state.ft.held_vibrato;
+            }
+        } else if state.ft.vibrato {
             // A vibrato in both columns moves on twice a tick.
             let doubled = cell.vol_cmd == VolCmd::VibratoDepth && matches!(state.fx, Fx::Vibrato(_) | Fx::VibratoVol(_));
-            if doubled && !first {
+            if doubled && !first && !fasttracker {
                 state.vibrato_position = state.vibrato_position.wrapping_add(state.vibrato_speed);
             }
-            let mut wave = modplug_waveform(state.vibrato_wave, state.vibrato_position & 63, &mut self.random);
-            // FastTracker's ramp runs the other way up.
-            if state.vibrato_wave & 3 == 1 {
-                wave = -wave;
-            }
-            let delta = wave * state.vibrato_depth as i32 / 16;
+            let delta = if fasttracker {
+                // FastTracker's table, its size worked out before its sign.
+                const TABLE: [u8; 32] =
+                    [0, 24, 49, 74, 97, 120, 141, 161, 180, 197, 212, 224, 235, 244, 250, 253, 255, 253, 250, 244, 235, 224, 212, 197, 180, 161, 141, 120, 97, 74, 49, 24];
+                let position = state.vibrato_position & 63;
+                let falling = position >= 32;
+                let size = match state.vibrato_wave & 3 {
+                    0 => TABLE[(position & 31) as usize],
+                    1 if falling => !((position & 31) << 3),
+                    1 => (position & 31) << 3,
+                    _ => 255,
+                };
+                let size = ((size as u32 * state.vibrato_depth as u32) >> 5) as u8 as i32;
+                let delta = if falling { -size } else { size };
+                state.ft.held_vibrato = delta;
+                state.ft.held_base = state.period;
+                delta
+            } else {
+                let mut wave = modplug_waveform(state.vibrato_wave, state.vibrato_position & 63, &mut self.random);
+                // FastTracker's ramp runs the other way up.
+                if state.vibrato_wave & 3 == 1 {
+                    wave = -wave;
+                }
+                wave * state.vibrato_depth as i32 / 16
+            };
             if delta != 0 {
                 period += delta;
                 if delta > 0 {
@@ -919,6 +970,7 @@ impl Player {
         };
         if !glide || state.period == 0 {
             state.period = period;
+            state.ft.held_vibrato = 0;
         }
         if glide {
             // Only a glide's note is somewhere to glide to: a plain note
@@ -1238,6 +1290,28 @@ mod tests {
         module.quirks.unset(Quirk::ArpeggioCountsDown);
         let mut other = player(module);
         assert_eq!(periods(&mut other, 6), vec![base, x, y, base, x, y]);
+    }
+
+    #[test]
+    fn a_vibrato_leaves_its_bend_until_fasttracker_clears_it() {
+        let depth = |cell: Cell| Cell { vol_cmd: VolCmd::VibratoDepth, vol: 15, ..cell };
+        let cells = vec![
+            Cell { effect: 4, param: 0x8F, ..cell(61, 1) },
+            depth(Cell::default()),
+            Cell::default(),
+            Cell { effect: 4, param: 0, ..Cell::default() },
+        ];
+        let base = period_of(true, 61 - 13, 0);
+        let mut ft2 = player(song(cells));
+        let periods = periods(&mut ft2, 24);
+        // No vibrato moves the pitch on a row's first tick.
+        assert_eq!(periods[0], base);
+        // After an effect-column vibrato the next row starts from the note...
+        assert_eq!(periods[6], base);
+        assert_ne!(periods[11], base);
+        // ...but after a volume-column one the bend stays, through an empty
+        // row and the first tick of the next vibrato.
+        assert!(periods[12..=18].iter().all(|&period| period == periods[11]), "{periods:?}");
     }
 
     #[test]
