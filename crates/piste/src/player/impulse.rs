@@ -898,10 +898,10 @@ impl Player {
                 target
             }
         };
-        let state = &mut self.channels[channel];
         let mut at = 0;
-        while at + 3 < count {
-            if bytes[at] == 0xF0 && bytes[at + 1] == 0xF0 {
+        while at < count {
+            if at + 3 < count && bytes[at] == 0xF0 && bytes[at + 1] == 0xF0 {
+                let state = &mut self.channels[channel];
                 let (what, value) = (bytes[at + 2], bytes[at + 3]);
                 if value < 0x80 {
                     match what {
@@ -912,6 +912,14 @@ impl Player {
                 }
                 at += 4;
             } else {
+                // Start, stop and reset (FA, FC, FF) open every channel's
+                // filter wide, to Impulse Tracker's drivers.
+                if matches!(bytes[at], 0xFA | 0xFC | 0xFF) {
+                    for state in &mut self.channels {
+                        state.cutoff = 127;
+                        state.resonance = 0;
+                    }
+                }
                 at += 1;
             }
         }

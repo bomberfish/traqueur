@@ -3807,6 +3807,25 @@ mod tests {
     }
 
     #[test]
+    fn a_midi_reset_in_a_macro_opens_every_channels_filter() {
+        // Z20 on two channels, then ZFF, whose macro is a lone FF.
+        let mut macros = crate::module::Macros::default();
+        macros.fixed[0x7F] = "FF".to_string();
+        let mut module = module(Format::It, vec![]);
+        module.channels = 2;
+        module.channel_settings = vec![Default::default(); 2];
+        let cells = vec![effect(26, 0x20), effect(26, 0x20), effect(26, 0xFF), Cell::default()];
+        module.patterns[0] = Pattern { rows: 2, cells };
+        module.macros = Some(macros);
+        let mut player = Player::new(Song::new(module), 48_000);
+        run(&mut player, 1);
+        assert_eq!((player.channels[0].cutoff, player.channels[1].cutoff), (0x20, 0x20));
+        run(&mut player, 6);
+        assert_eq!((player.channels[0].cutoff, player.channels[1].cutoff), (127, 127));
+        assert_eq!((player.channels[0].resonance, player.channels[1].resonance), (0, 0));
+    }
+
+    #[test]
     fn odd_modules_do_not_panic() {
         // Notes with no instrument, instruments that do not exist, wild
         // effects: all of it must render something or nothing, quietly.
