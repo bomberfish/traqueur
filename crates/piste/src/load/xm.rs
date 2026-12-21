@@ -981,14 +981,13 @@ impl Origin {
         // (Its compatible mode came in with 1.17.02.46.)
         let compatible =
             stored(0) && (version >= mpt_version(1, 0x17, 2, 0x46) || version == mpt_version(1, 0x17, 0, 0));
-        let mut follows = stored(bit);
-        if let (true, Some(since)) = (compatible && version < mpt_version(1, 0x26, 0, 0), learned.0) {
-            follows = version >= since;
+        // A file saved to be played as FastTracker plays it gets all of
+        // FastTracker's ways, the ones OpenMPT had yet to learn included:
+        // that is what its author asked for.
+        if compatible {
+            return true;
         }
-        if learned.1.is_some_and(|since| version < since) {
-            follows = false;
-        }
-        follows
+        stored(bit) && !learned.1.is_some_and(|since| version < since)
     }
 
     /// Sets the module's levels, quirks and the name of its tracker.
@@ -1832,17 +1831,14 @@ mod tests {
     }
 
     #[test]
-    fn openmpt_files_play_as_their_version_did() {
-        // OpenMPT 1.20 had FastTracker's arpeggio and retriggering, but not
-        // yet its coarse finetune, its wrapping pitch, or what it learned
-        // after 1.26.
+    fn openmpt_files_saved_for_fasttracker_play_as_fasttracker_does() {
+        // OpenMPT 1.20 had yet to learn FastTracker's coarse finetune or
+        // wrapping pitch, but a file it saved in its compatible mode was
+        // meant to play as FastTracker plays it, and does.
         let module = load(&signed(b"plain title         ", b"OpenMPT 1.20.00.39  ", 0, 0, &[])).unwrap();
-        for quirk in [Quirk::ArpeggioCountsDown, Quirk::DelayedNoteRetriggers, Quirk::LoopRestartsNextPattern] {
+        let learned_late = [Quirk::FinetuneEighths, Quirk::FrequencyWraps, Quirk::PanEnvelopeSticks, Quirk::GlideArrivesFromBelow];
+        for quirk in [Quirk::ArpeggioCountsDown, Quirk::DelayedNoteRetriggers, Quirk::LoopRestartsNextPattern].into_iter().chain(learned_late) {
             assert!(module.quirks.has(quirk), "{quirk:?}");
-        }
-        let unlearned = [Quirk::FinetuneEighths, Quirk::FrequencyWraps, Quirk::PanEnvelopeSticks, Quirk::GlideArrivesFromBelow];
-        for quirk in unlearned {
-            assert!(!module.quirks.has(quirk), "{quirk:?}");
         }
         // Later versions store the list, a bit for each: here only the
         // compatible mode and FastTracker's finetune (bit 76).
@@ -1850,6 +1846,16 @@ mod tests {
         let mut bits = [0u8; 17];
         bits[0] = 1;
         bits[76 / 8] |= 1 << (76 % 8);
+        for (code, value) in [(b"VWSL", &0x0131_0600u32.to_le_bytes()[..]), (b".FSM", &bits[..])] {
+            tail.extend(code);
+            tail.extend((value.len() as u16).to_le_bytes());
+            tail.extend(value);
+        }
+        let module = load(&signed(b"plain title         ", b"OpenMPT 1.31.06.00  ", 0, 0, &tail)).unwrap();
+        assert!(module.quirks.has(Quirk::FinetuneEighths) && module.quirks.has(Quirk::PanEnvelopeSticks));
+        // Without the compatible mode, only the ways the list names.
+        bits[0] = 0;
+        let mut tail = b"STPM".to_vec();
         for (code, value) in [(b"VWSL", &0x0131_0600u32.to_le_bytes()[..]), (b".FSM", &bits[..])] {
             tail.extend(code);
             tail.extend((value.len() as u16).to_le_bytes());

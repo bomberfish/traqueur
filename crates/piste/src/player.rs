@@ -306,7 +306,7 @@ fn swap_in(song: &Song, voice: &mut Voice, past: u64) {
 
 /// Scream Tracker's arpeggio: the period of the note so many above the
 /// channel's last, from its table at the sample's speed.
-pub(super) fn st3_arpeggio(state: &Channel) -> Option<i32> {
+fn st3_arpeggio(state: &Channel) -> Option<i32> {
     let key = state.note as i32 - 1 + state.arpeggio_semitones;
     if state.note == 0 || !(0..120).contains(&key) {
         return None;
