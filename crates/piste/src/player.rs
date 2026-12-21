@@ -137,6 +137,9 @@ struct Channel {
     /// Scream Tracker: the channel's own period while an arpeggio plays
     /// over it, put back by a row with no effect.
     st3_original: Option<i32>,
+    /// ...which a vibrato or a tone portamento takes up from its second
+    /// tick, the first still playing the arpeggio's.
+    st3_restore_due: bool,
 
     /// The tick a delayed note waits for; 0 when the row has none.
     delay: u32,
@@ -3148,6 +3151,11 @@ mod tests {
         // A row with no effect puts the channel's own period back.
         let back = periods(Cell::default());
         assert!(back[6..].iter().all(|&period| period == base));
+        // A tone portamento plays the arpeggio's on its first tick, and goes
+        // on from the channel's own.
+        let glide = periods(effect(7, 0x04));
+        assert_eq!(glide[6], octave);
+        assert!(glide[7..].iter().all(|&period| period == base));
     }
 
     #[test]

@@ -342,14 +342,19 @@ impl Player {
         // a tone portamento, which work from that period) puts it back; a
         // slide carries on from what the arpeggio left.
         if let Some(original) = state.st3_original {
+            let note = (1..=120).contains(&cell.note);
+            state.st3_restore_due = false;
             match cell.effect {
-                0 | 4 | 7 | 8 | 11 | 12 | 21 => {
+                0 | 4 => {
                     state.period = original;
                     state.st3_original = None;
                 }
-                // (A new note sets the period afresh.)
+                // (A tone portamento's note leaves the period alone; any
+                // other sets it afresh.)
+                7 | 12 => state.st3_restore_due = true,
+                8 | 11 | 21 if !note => state.st3_restore_due = true,
+                _ if note => state.st3_original = None,
                 5 | 6 => state.st3_original = None,
-                _ if (1..=120).contains(&cell.note) => state.st3_original = None,
                 _ => {}
             }
         }
@@ -958,6 +963,12 @@ impl Player {
 
     /// What a channel's cell does on every tick after the first.
     pub(super) fn channel_tick(&mut self, song: &Song, channel: usize) {
+        let state = &mut self.channels[channel];
+        if std::mem::take(&mut state.st3_restore_due) {
+            if let Some(original) = state.st3_original.take() {
+                state.period = original;
+            }
+        }
         if self.quirks.has(Quirk::UnplayedDelaySetsPeriod) {
             self.protracker_latent_period(channel, false);
         }
