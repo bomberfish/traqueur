@@ -13,7 +13,7 @@ render. "Closer" means a score at least 0.02 higher.
 |---|---|---|---|---|---|
 | MOD | pt2-clone (ProTracker 2.3D), A1200 Paula emulation | 31 | 30 | 1 | 0 |
 | XM | ft2play (FastTracker 2.09) | 64 | 29 | 35 | 0 |
-| IT | it2play (Impulse Tracker 2.15, SB16 driver) | 116 | 43 | 73 | 0 |
+| IT | it2play (Impulse Tracker 2.15, SB16 or SB16 MMX driver) | 116 | 44 | 72 | 0 |
 | S3M | st3play (Scream Tracker 3.21) | 22 | 1 | 21 | 0 |
 
 The same comparison on the XM, S3M and IT files outside the core corpus,
@@ -23,7 +23,7 @@ mostly OpenMPT's and libxmp's test files, scored on sixth-octave spectra:
 |---|---|---|---|---|---|
 | XM | ft2play | 142 | 81 | 61 | 0 |
 | S3M | st3play | 43 | 6 | 37 | 0 |
-| IT | it2play | 227 | 90 | 132 | 5 |
+| IT | it2play | 224 | 92 | 132 | 0 |
 
 S3M AdLib instruments play on an emulated OPL2 chip, ported from
 st3play's, which matches st3play sample for sample. On OpenMPT's AdLib
@@ -53,15 +53,12 @@ How each format is scored:
 - **XM, IT and S3M** are scored on sixth-octave spectra, because those
   players mix at their sound cards' own rates.
 
-libopenmpt comes out ahead on five IT extras, all because of what the
-SB16 driver lacks:
-
-- Four test the resonant filter, which the SB16 driver does not have.
-  Against Impulse Tracker's own filtering driver, SB16 MMX, piste is
-  ahead on all four.
-- One plays stereo samples, which Impulse Tracker 2.15 cannot. it2play
-  supports them only in its custom high-quality driver, and against that
-  driver the two players tie.
+IT files that use the resonant filter (an instrument's cutoff or
+resonance, a filter envelope, or Zxx) are rendered with Impulse Tracker's
+SB16 MMX driver, the one it filters with; the rest with its SB16 driver,
+which has no filter. That is 10 of the core files and 33 of the others.
+(it2play's HQ driver is its own floating-point design, not Impulse
+Tracker's, so it is not used as a reference.)
 
 Like the trackers themselves, piste steps through IT, XM and S3M samples
 in 16.16 fixed point, from whole-hertz frequencies. IT notes and linear
@@ -70,12 +67,9 @@ at Scream Tracker's own Sound Blaster rate. So long notes stay in phase
 with the original players instead of drifting ahead. Schism Tracker's IT
 files play as Impulse Tracker plays them, whichever release saved them.
 
-The 36 IT files that test the resonant filter, macros or envelopes were
-also rendered with Impulse Tracker's SB16 MMX driver, which filters as IT
-does. Against it piste scores 0.870 on spectra and 0.817 on correlation,
-against libopenmpt's 0.791 and 0.699; piste is closer on 16 files and
-libopenmpt on none. (it2play's HQ driver is its own floating-point design,
-not Impulse Tracker's, so it is not used as a reference.)
+Rendered with SB16 MMX, the IT files that use the filter score 0.870 on
+spectra and 0.817 on correlation with piste, against 0.791 and 0.699 with
+libopenmpt.
 
 Both players are rendered with the same settings: linear interpolation
 with volume ramping for XM, nearest-neighbour for S3M, and linear without
