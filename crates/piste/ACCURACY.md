@@ -59,6 +59,7 @@ more.
 | DigiBooster Pro | 81 / 88 (every real song) |
 | Digitrakker | 17 / 35 (every real song) |
 | OctaMED | 66 / 101 |
+| DigiBooster 1 | 58 / 73 |
 
 What the core corpus misses are:
 
@@ -81,6 +82,24 @@ spectra:
 - **Neither:** the other eight songs score alike (within 0.02) for both
   players.
 - **Agrees with libopenmpt:** none.
+
+### Other formats, with libxmp deciding
+
+The same check was run on every file in 21 other formats where piste and
+libopenmpt differ (below 0.95):
+
+- **Agrees with piste:** 3 files.
+- **Neither:** 48 files.
+- **Agrees with libopenmpt:** 4 files.
+  - Three are ProTracker 3.6 and 4.0 MODs saved with a `.ptm` ending.
+    piste keeps the Amiga's timing for them, as it does for every
+    four-channel Amiga MOD.
+  - The fourth, a Scream Tracker 2 song, plays poorly against libxmp in
+    both players.
+
+One DigiBooster 1 song, where libxmp and libopenmpt agreed against
+piste, led to a fix: DigiBooster's own vibrato wave. That fix lifted
+eight DigiBooster 1 files.
 
 ## Speed
 
