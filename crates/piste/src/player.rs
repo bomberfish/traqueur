@@ -804,14 +804,19 @@ impl Player {
         frames as u32
     }
 
-    /// ProTracker's tick in frames, fractions and all: its CIA timer counts
+    /// An Amiga MOD's tick in frames, fractions and all: ProTracker's CIA timer counts
     /// 709379 Hz down from 1773447 / tempo (truncated) and fires on the
     /// count after zero; with VBlank timing it is the PAL screen's 49.92 Hz.
     fn amiga_tick(&self) -> Option<f64> {
         let module = &self.song.module;
-        // (ProTracker's own files: the ones its tempo habits apply to.)
-        let protracker = module.format == Format::Mod && module.pitch == Pitch::Family;
-        if !protracker || self.tempo_fraction != 0 || !(self.quirks.has(Quirk::TempoOnSecondTick) || self.quirks.has(Quirk::VblankTiming)) {
+        // Amiga MODs: ProTracker's own, or any four-channel one, as an
+        // Amiga played them all. (Not other formats under MOD rules, nor
+        // the PC's many-channel MODs.)
+        let amiga = module.format == Format::Mod
+            && module.pitch == Pitch::Family
+            && module.type_name == "mod"
+            && (module.channels == 4 || self.quirks.has(Quirk::TempoOnSecondTick));
+        if !amiga || self.tempo_fraction != 0 {
             return None;
         }
         const CIA_CLOCK: f64 = 28_375_160.0 / 40.0;
