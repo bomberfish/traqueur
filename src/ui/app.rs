@@ -3,6 +3,7 @@
 //! The regions of the window are split out into `app/*.rs` as further
 //! `impl Traqueur` blocks.
 
+mod automix;
 mod chrome;
 mod detail;
 mod pattern;
@@ -298,6 +299,8 @@ pub struct Traqueur {
     overview: Option<Arc<Vec<[f32; 2]>>>,
     /// Generation of the newest load request.
     generation: u64,
+    /// The next song got ready to mix into.
+    automix: automix::Automix,
     loading: bool,
     failures: usize,
     mutes: Vec<bool>,
@@ -449,6 +452,7 @@ impl Traqueur {
             track: None,
             overview: None,
             generation: 0,
+            automix: Default::default(),
             loading: false,
             failures: 0,
             mutes: Vec::new(),
@@ -592,6 +596,7 @@ impl Traqueur {
     pub(crate) fn config_changed(&mut self, cx: &mut Context<Self>) {
         self.apply_config(cx);
         self.cfg_dirty = true;
+        self.refresh_automix(cx);
     }
 
     fn save_session(&self) {
@@ -668,6 +673,7 @@ impl Traqueur {
                     }
                 }
                 this.save_session();
+                this.refresh_automix(cx);
                 cx.notify();
             })
             .ok();
@@ -709,10 +715,12 @@ impl Traqueur {
             _ => {}
         }
         self.save_session();
+        self.refresh_automix(cx);
         cx.notify();
     }
 
     fn unload(&mut self, cx: &mut Context<Self>) {
+        self.reset_automix();
         self.generation += 1;
         self.loading = false;
         self.track = None;
@@ -770,6 +778,7 @@ impl Traqueur {
     pub(crate) fn play_index(&mut self, index: usize, flush: bool, cx: &mut Context<Self>) {
         let Some(entry) = self.playlist.get(index) else { return };
         let path = entry.path.clone();
+        self.reset_automix();
         self.current = Some(index);
         self.history.push(index);
         if self.history.len() > 512 {
@@ -809,53 +818,8 @@ impl Traqueur {
             Ok(track::Loaded { track, info }) => {
                 self.failures = 0;
                 self.engine.send(Command::Load { track, flush, play: true });
-                if let Some(entry) = self.playlist.get_mut(index) {
-                    entry.failed = false;
-                    entry.probe = Some(Probe {
-                        title: info.title.clone(),
-                        format: info.format.clone(),
-                        duration: info.duration,
-                        channels: info.channels,
-                    });
-                }
-                self.mutes = vec![false; info.channels];
-                self.overview = None;
-                self.seek_preview = None;
-                self.snap = Snapshot { generation, ..Snapshot::default() };
-                self.row_start = 0;
-                self.row_frames = 0;
-                self.next_row = None;
-                {
-                    let mut visuals = self.visuals.borrow_mut();
-                    visuals.scope_peak = vec![0.0; info.channels];
-                    visuals.scope_memory = vec![Vec::new(); info.channels];
-                    visuals.vu = vec![0.0; info.channels];
-                    visuals.flash = vec![0.0; info.instruments.len().max(info.samples.len())];
-                    visuals.pattern_scroll = 0.0;
-                }
-                if !info.warnings.is_empty() {
-                    self.info(info.warnings.lines().next().unwrap_or_default().to_string());
-                } else {
-                    self.notice = None;
-                }
-
-                let song = info.song.clone();
-                cx.spawn(async move |this, cx| {
-                    let overview = cx
-                        .background_executor()
-                        .spawn(async move { track::overview(&song, 1200) })
-                        .await;
-                    this.update(cx, |this, cx| {
-                        if this.generation == generation {
-                            this.overview = overview.map(Arc::new);
-                            cx.notify();
-                        }
-                    })
-                    .ok();
-                })
-                .detach();
-
-                self.track = Some(info);
+                self.adopt(generation, Some(index), info, cx);
+                self.refresh_automix(cx);
             }
             Err(error) => {
                 let name = self.playlist.get(index).map(|entry| entry.name.clone()).unwrap_or_default();
@@ -875,6 +839,58 @@ impl Traqueur {
         self.wake(cx);
     }
 
+    /// Shows a song the engine is now playing (from playlist entry `index`,
+    /// where it is one): its details, fresh meters and scopes, its overview.
+    fn adopt(&mut self, generation: u64, index: Option<usize>, info: Arc<TrackInfo>, cx: &mut Context<Self>) {
+        if let Some(entry) = index.and_then(|index| self.playlist.get_mut(index)) {
+            entry.failed = false;
+            entry.probe = Some(Probe {
+                title: info.title.clone(),
+                format: info.format.clone(),
+                duration: info.duration,
+                channels: info.channels,
+            });
+        }
+        self.mutes = vec![false; info.channels];
+        self.overview = None;
+        self.seek_preview = None;
+        self.snap = Snapshot { generation, ..Snapshot::default() };
+        self.row_start = 0;
+        self.row_frames = 0;
+        self.next_row = None;
+        {
+            let mut visuals = self.visuals.borrow_mut();
+            visuals.scope_peak = vec![0.0; info.channels];
+            visuals.scope_memory = vec![Vec::new(); info.channels];
+            visuals.vu = vec![0.0; info.channels];
+            visuals.flash = vec![0.0; info.instruments.len().max(info.samples.len())];
+            visuals.pattern_scroll = 0.0;
+        }
+        if !info.warnings.is_empty() {
+            self.info(info.warnings.lines().next().unwrap_or_default().to_string());
+        } else {
+            self.notice = None;
+        }
+
+        let song = info.song.clone();
+        cx.spawn(async move |this, cx| {
+            let overview = cx
+                .background_executor()
+                .spawn(async move { track::overview(&song, 1200) })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.track.as_ref().is_some_and(|track| track.generation == generation) {
+                    this.overview = overview.map(Arc::new);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+
+        self.track = Some(info);
+    }
+
     fn engine_event(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
             Event::Finished(generation) => {
@@ -885,6 +901,7 @@ impl Traqueur {
                     }
                 }
             }
+            Event::Advanced(generation) => self.automix_advanced(generation, cx),
             Event::DeviceReady { name, rate, channels } => {
                 self.device = format!("{name} {:.1}k {channels}ch", rate as f32 / 1000.0).into();
                 if self.notice.as_ref().is_some_and(|notice| notice.level == NoticeLevel::Error) {

@@ -3,7 +3,7 @@
 use gpui::{Div, MouseButton};
 
 use super::*;
-use crate::config::{Config, ExportFormat};
+use crate::config::{AUTOMIX_BARS, Config, ExportFormat};
 use crate::audio::{Amiga, Interpolation};
 use crate::ui::tip::tip;
 
@@ -364,6 +364,29 @@ impl Traqueur {
                             |config| config.audio.quirks = !config.audio.quirks,
                         )),
                 ),
+            )
+            .child(
+                line("automix", t)
+                    .child(toggle(
+                        "mix songs",
+                        config.playback.automix,
+                        Some("as a song ends, mix it into the next in the playlist on a bar line, matching their tempo and, where they clash, their key (not while shuffling)"),
+                        t,
+                        cx,
+                        |config| config.playback.automix = !config.playback.automix,
+                    ))
+                    .child(stepper(
+                        "bars",
+                        config.playback.automix_bars.to_string(),
+                        t,
+                        cx,
+                        |config, delta| {
+                            let bars = &mut config.playback.automix_bars;
+                            let (shortest, longest) = (*AUTOMIX_BARS.start(), *AUTOMIX_BARS.end());
+                            // In steps of two bars, as phrases go.
+                            *bars = ((*bars as i32 + delta as i32 * 2).clamp(shortest as i32, longest as i32)) as u32;
+                        },
+                    )),
             )
             .child(section("session", t))
             .child(

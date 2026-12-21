@@ -151,7 +151,7 @@ impl Default for AudioConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlaybackConfig {
     /// `off`, `all` or `one`.
@@ -159,6 +159,26 @@ pub struct PlaybackConfig {
     pub shuffle: bool,
     /// Restore the playlist from the last session.
     pub restore_session: bool,
+    /// Mix each song into the next in the playlist as it ends, matching
+    /// their tempo and key, rather than playing one after the other.
+    pub automix: bool,
+    /// How long an automix transition lasts, in bars.
+    pub automix_bars: u32,
+}
+
+/// The shortest and longest automix transitions, in bars.
+pub const AUTOMIX_BARS: std::ops::RangeInclusive<u32> = 2..=32;
+
+impl Default for PlaybackConfig {
+    fn default() -> Self {
+        PlaybackConfig {
+            repeat: Repeat::default(),
+            shuffle: false,
+            restore_session: false,
+            automix: false,
+            automix_bars: 8,
+        }
+    }
 }
 
 /// The kinds of file an export can make.
@@ -517,6 +537,16 @@ mod tests {
         assert_eq!(config.ui.theme, "nord");
         assert_eq!(config.audio.separation, 40);
         assert_eq!(config.ui.font_size, UiConfig::default().font_size);
+    }
+
+    #[test]
+    fn automix_is_off_and_eight_bars_by_default() {
+        let config: Config = toml::from_str("[playback]\nshuffle = true").unwrap();
+        assert!(!config.playback.automix);
+        assert_eq!(config.playback.automix_bars, 8);
+        let config: Config = toml::from_str("[playback]\nautomix = true\nautomix_bars = 4").unwrap();
+        assert!(config.playback.automix);
+        assert_eq!(config.playback.automix_bars, 4);
     }
 
     #[test]

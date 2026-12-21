@@ -26,6 +26,12 @@ toml = "0.9"
 raw-window-handle = "0.6"
 rtrb = "0.3"
 futures = "0.3"
+# The low cut on a song fading out in an automix.
+biquad = "0.6"
+
+[dev-dependencies]
+# For the automix example's WAV output.
+hound = "3.5"
 
 [profile.dev]
 opt-level = 1
