@@ -392,6 +392,20 @@ pub enum Arpeggio {
     HeldSoundFx,
 }
 
+/// How a vibrato moves under Impulse Tracker's effects, in a format that
+/// does not share its tracker's oscillators.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Vibrato {
+    /// Impulse Tracker's.
+    #[default]
+    Family,
+    /// libopenmpt's for such formats: the wave read, then moved on (not
+    /// on a row's first tick), the pitch bent by the wave times the depth
+    /// over 2 to the power `shift`; with `rests`, no vibrato at all on a
+    /// row's first tick (DigiTrakker: 6; DigiBooster Pro: 7, resting).
+    Plain { shift: u8, rests: bool },
+}
+
 /// How a pan position divides a voice between left and right.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PanLaw {
@@ -524,6 +538,8 @@ pub struct Module {
     pub glide_carry: GlideCarry,
     /// How an arpeggio plays.
     pub arpeggio: Arpeggio,
+    /// How a vibrato moves, for formats under Impulse Tracker's effects.
+    pub vibrato: Vibrato,
     /// The lowest and highest period a channel may reach, in the player's
     /// units (four to an Amiga period), for formats with limits of their
     /// own. Applied whatever `amiga_limits` says.
@@ -594,6 +610,7 @@ impl Module {
             retrigger_restarts_ended_notes: false,
             glide_carry: GlideCarry::None,
             arpeggio: Arpeggio::Family,
+            vibrato: Vibrato::Family,
             period_limits: None,
             st2_tempo: false,
             amiga_limits: false,

@@ -2390,6 +2390,32 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_vibrato_reads_then_moves_but_not_on_the_first_tick() {
+        use crate::module::Vibrato;
+        // H8F on two rows: the second row's first tick, and its second.
+        let deltas = |style: Vibrato| {
+            let cells = vec![Cell { effect: 8, param: 0x8F, ..note(61) }, effect(8, 0x8F)];
+            let mut module = module(Format::It, cells);
+            module.vibrato = style;
+            let mut player = Player::new(Song::new(module), 48_000);
+            run(&mut player, 7);
+            let first = (player.channels[0].vibrato_delta, player.channels[0].vibrato_position);
+            run(&mut player, 1);
+            (first, (player.channels[0].vibrato_delta, player.channels[0].vibrato_position))
+        };
+        let wave = |position: u8| crate::tables::modplug_waveform(0, position, &mut 0);
+        // Five steps of 8 on the first row; the next first tick reads on
+        // without moving.
+        let ((first, at), (second, after)) = deltas(Vibrato::Plain { shift: 6, rests: false });
+        assert_eq!((first, at), (wave(40) * 60 / 64, 40));
+        assert_eq!((second, after), (wave(40) * 60 / 64, 48));
+        // Resting on the first tick, and twice as shallow.
+        let ((first, at), (second, _)) = deltas(Vibrato::Plain { shift: 7, rests: true });
+        assert_eq!((first, at), (0, 40));
+        assert_eq!(second, wave(40) * 60 / 128);
+    }
+
+    #[test]
     fn impulse_tracker_vibrato_moves_before_it_sounds() {
         // H4F: a sixteen-tick cycle, fifteen sixteenths of a semitone
         // deep, already under way on the row's first tick.

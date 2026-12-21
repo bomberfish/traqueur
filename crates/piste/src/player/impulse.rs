@@ -910,6 +910,17 @@ impl Player {
         let module = &song.module;
         let first_tick = self.tick == 0;
         let state = &mut self.channels[channel];
+        if let crate::module::Vibrato::Plain { shift, rests } = module.vibrato {
+            if first_tick && rests {
+                return;
+            }
+            let wave = modplug_waveform(state.vibrato_wave, state.vibrato_position, &mut self.random);
+            state.vibrato_delta = wave * state.vibrato_depth as i32 / (1 << shift.min(16));
+            if !first_tick {
+                state.vibrato_position = state.vibrato_position.wrapping_add(state.vibrato_speed);
+            }
+            return;
+        }
         if self.quirks.has(Quirk::ModPlugOscillators) {
             // ModPlug's own: read, then moved on, and upside down.
             let wave = modplug_waveform(state.vibrato_wave, state.vibrato_position, &mut self.random);

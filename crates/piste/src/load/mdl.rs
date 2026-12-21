@@ -106,6 +106,8 @@ pub fn load(data: &[u8]) -> Result<Module> {
     let composer = chunk::padded_text(&header[32..52]);
     module.channels = channels;
     module.compatible_gxx = true;
+    // Vibrato by libopenmpt's own oscillators.
+    module.vibrato = crate::module::Vibrato::Plain { shift: 6, rests: false };
     module.global_volume = ((header[56] as u16 + 1) / 2) as u8;
     module.initial_speed = header[57].max(1) as u32;
     module.initial_tempo = header[58].max(4) as u32;
@@ -744,6 +746,7 @@ mod tests {
         let module = load(&tiny()).unwrap();
         assert_eq!(module.format, Format::It);
         assert_eq!(module.type_name, "mdl");
+        assert_eq!(module.vibrato, crate::module::Vibrato::Plain { shift: 6, rests: false });
         assert_eq!(module.tracker, "Digitrakker 3");
         assert_eq!(module.title, "Song");
         assert_eq!(module.message, "line one\nline two\nAnne");
