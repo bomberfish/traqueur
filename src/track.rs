@@ -151,13 +151,8 @@ fn sanitize_multiline(text: &str) -> String {
         .to_string()
 }
 
-fn short_format(module: &Module) -> &'static str {
-    match module.format {
-        piste::Format::Mod => "MOD",
-        piste::Format::S3m => "S3M",
-        piste::Format::Xm => "XM",
-        piste::Format::It => "IT",
-    }
+fn short_format(module: &Module) -> String {
+    module.type_name.to_ascii_uppercase()
 }
 
 pub struct Loaded {
@@ -186,7 +181,7 @@ pub fn load(path: &Path, generation: u64) -> Result<Loaded, String> {
         file_name,
         file_size: data.len() as u64,
         title: sanitize(&module.title),
-        format: short_format(module).to_string(),
+        format: short_format(module),
         format_long: sanitize(&module.format_name),
         tracker: sanitize(&module.tracker),
         message: sanitize_multiline(&module.message),
@@ -223,7 +218,7 @@ pub fn probe(path: &Path) -> Option<Probe> {
     let song = Song::load(&data).ok()?;
     Some(Probe {
         title: sanitize(&song.module.title),
-        format: short_format(&song.module).to_string(),
+        format: short_format(&song.module),
         duration: song.duration(),
         channels: song.module.channels,
     })

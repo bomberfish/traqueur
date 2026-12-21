@@ -274,6 +274,9 @@ impl Default for ChannelSetting {
 #[derive(Clone, Debug)]
 pub struct Module {
     pub format: Format,
+    /// The file type as a short lower-case name: `mod`, `s3m`, `669`. Many
+    /// file types share one [`Format`]'s rules.
+    pub type_name: String,
     /// For display: "ProTracker MOD (M.K.)", "Impulse Tracker 2.14".
     pub format_name: String,
     /// The program that saved the file, as far as it can be told.
@@ -330,6 +333,13 @@ impl Module {
     pub fn new(format: Format) -> Module {
         Module {
             format,
+            type_name: match format {
+                Format::Mod => "mod",
+                Format::S3m => "s3m",
+                Format::Xm => "xm",
+                Format::It => "it",
+            }
+            .to_string(),
             format_name: String::new(),
             tracker: String::new(),
             title: String::new(),
