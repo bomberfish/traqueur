@@ -15,7 +15,7 @@ use crate::mixer::FRAC_BITS;
 use crate::module::{Cell, Envelope, Format, Instrument, Module, NOTE_OFF, VolCmd};
 use crate::quirks::{Quirk, Quirks};
 use crate::song::Song;
-use crate::tables::{fasttracker_period, modplug_waveform};
+use crate::tables::{fasttracker_amiga_period, fasttracker_period, modplug_waveform};
 
 /// The lowest and highest notes FastTracker plays, counted in pattern
 /// notes once the sample's relative note is added: its C-0 to A#9.
@@ -143,9 +143,21 @@ fn keyed(module: &Module, instrument: &Instrument, note: u8) -> Option<usize> {
 
 /// The period of a note: `real` counts semitones from FastTracker's C-0,
 /// and finetune in 128ths of a semitone.
+#[cfg(test)]
 fn period_of(linear: bool, real: i32, finetune: i32) -> i32 {
+    period_in(linear, real, finetune, false)
+}
+
+/// The same, from FastTracker 2's own Amiga table when `exact`.
+fn period_in(linear: bool, real: i32, finetune: i32, exact: bool) -> i32 {
     let real = real.max(0);
-    if linear { (7680 - real * 64 - finetune / 2).max(1) } else { fasttracker_period(real, finetune).max(1) }
+    if linear {
+        (7680 - real * 64 - finetune / 2).max(1)
+    } else if exact {
+        fasttracker_amiga_period(real, finetune).max(1)
+    } else {
+        fasttracker_period(real, finetune).max(1)
+    }
 }
 
 /// A sample's finetune as the channel takes it up.
@@ -155,13 +167,13 @@ fn finetune_of(sample: &crate::module::Sample, quirks: Quirks) -> i8 {
 
 /// The pattern note nearest a period: the note an arpeggio or a glissando
 /// takes the channel to be playing.
-fn note_of(linear: bool, period: i32, finetune: i32) -> i32 {
+fn note_of(linear: bool, period: i32, finetune: i32, exact: bool) -> i32 {
     // The lowest note no longer than the period, judged half a semitone up.
     let (mut low, mut count) = (1, 120);
     while count > 0 {
         let step = count / 2;
         let middle = low + step;
-        if period_of(linear, middle - 13, finetune + 64) > period {
+        if period_in(linear, middle - 13, finetune + 64, exact) > period {
             low = middle + 1;
             count -= step + 1;
         } else {
@@ -745,7 +757,7 @@ impl Player {
                 // The note beside it is retuned; its glide target is not.
                 state.finetune = ((p as i32 - 8) * 16) as i8;
                 if state.period != 0 {
-                    state.period = period_of(module.linear_slides, state.note as i32 - 13, state.finetune as i32);
+                    state.period = period_in(module.linear_slides, state.note as i32 - 13, state.finetune as i32, self.quirks.has(Quirk::FinetuneEighths));
                 }
             }
             Fx::NoteCut(at) if ticks == at as u32 => {
@@ -818,6 +830,7 @@ impl Player {
         let quirks = self.quirks;
         let linear = module.linear_slides;
         let modplug = module.tracker.starts_with("ModPlug Tracker");
+        let exact = quirks.has(Quirk::FinetuneEighths);
         let sets_volume = self.fasttracker_sets_volume(channel);
         let state = &mut self.channels[channel];
         let cell = state.cell;
@@ -876,7 +889,7 @@ impl Player {
         let mut period = state.period;
         // A glissando rounds a gliding note to the nearest semitone.
         if state.ft.glissando && state.ft.glided {
-            period = period_of(linear, note_of(linear, period, finetune) - 13, finetune);
+            period = period_in(linear, note_of(linear, period, finetune, exact) - 13, finetune, exact);
         }
         if state.ft.arpeggio != 0 && !quirks.has(Quirk::ArpeggioCountsDown) {
             // Base note, `x`, `y`, from the channel's note.
@@ -886,7 +899,7 @@ impl Player {
                 _ => 0,
             };
             if offset != 0 {
-                period = period_of(linear, state.note as i32 + offset - 13, finetune);
+                period = period_in(linear, state.note as i32 + offset - 13, finetune, exact);
             }
         } else if state.ft.arpeggio != 0 && !first {
             // FastTracker counts the row's ticks down, and looks the count
@@ -906,14 +919,14 @@ impl Player {
             if step != 0 {
                 // The arpeggio stands on the nearest note, whatever slides
                 // have done to the pitch.
-                let note = note_of(linear, period, finetune) + offset;
-                period = period_of(linear, note - 13, finetune);
+                let note = note_of(linear, period, finetune, exact) + offset;
+                period = period_in(linear, note - 13, finetune, exact);
                 // Past the top of its table (as FastTracker misjudges
                 // it), the arpeggio reads the table's last entry: B-7 a
                 // sixteenth of a semitone short of the next finetune.
                 let index = (note - 13) * 16 + (finetune >> 3) + 16;
                 if index >= ARPEGGIO_TOP {
-                    period = period_of(linear, 95, 15 * 8);
+                    period = period_in(linear, 95, 15 * 8, exact);
                 }
             }
         }
@@ -1266,7 +1279,7 @@ impl Player {
         if !glide {
             state.waiting_instrument = 0;
         }
-        let period = period_of(module.linear_slides, real - 13, state.finetune as i32);
+        let period = period_in(module.linear_slides, real - 13, state.finetune as i32, self.quirks.has(Quirk::FinetuneEighths));
         if renew && !glide && named.is_some() {
             let instrument = state.instrument;
             self.voices[channel].restart_envelopes(fade_from(module, instrument));
