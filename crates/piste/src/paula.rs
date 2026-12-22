@@ -335,6 +335,64 @@ impl Channel {
         }
     }
 
+    /// Moves `cursor` as far as `frames` of playing would, a new period
+    /// waiting for the next fetch as it does there. Ends of samples are the
+    /// caller's to see to.
+    fn travel(&mut self, cursor: &mut Cursor, mut frames: u64) {
+        if !std::mem::replace(&mut self.started, true) {
+            self.increment = cursor.increment;
+        }
+        if self.increment != cursor.increment && self.increment > 0 {
+            let boundary = ((cursor.position >> FRAC_BITS) + 1) << FRAC_BITS;
+            let until = (boundary - cursor.position).div_ceil(self.increment);
+            if until <= frames {
+                let end = cursor.position + until * self.increment;
+                let last = end >> FRAC_BITS << FRAC_BITS;
+                let since = (end - last) as u128 * cursor.increment as u128 / self.increment as u128;
+                cursor.position = last + since as u64;
+                self.increment = cursor.increment;
+                frames -= until;
+            }
+        }
+        cursor.position = cursor.position.saturating_add(self.increment.saturating_mul(frames));
+    }
+
+    /// How many frames bring `cursor` to `end` or past it, and where it is
+    /// by then.
+    pub fn frames_to(&self, cursor: &Cursor, end: u64) -> Option<(u64, u64)> {
+        let (mut channel, mut cursor, mut frames) = (*self, *cursor, 0);
+        if channel.started && channel.increment != cursor.increment && channel.increment > 0 {
+            // As far as the fetch that takes up the new period.
+            let boundary = ((cursor.position >> FRAC_BITS) + 1) << FRAC_BITS;
+            frames = (boundary - cursor.position).div_ceil(channel.increment);
+            channel.travel(&mut cursor, frames);
+        }
+        let left = end.saturating_sub(cursor.position);
+        if left > 0 && cursor.increment == 0 {
+            return None;
+        }
+        let more = left.div_ceil(cursor.increment.max(1));
+        channel.travel(&mut cursor, more);
+        Some((frames + more, cursor.position))
+    }
+
+    /// Moves `frames` on through `wave` without playing. Returns whether
+    /// there is any of it left.
+    pub fn advance(&mut self, wave: &Wave, cursor: &mut Cursor, frames: u64) -> bool {
+        self.travel(cursor, frames);
+        crate::mixer::advance(wave, cursor, 0)
+    }
+
+    /// Moves `frames` on through a block and those after it without playing.
+    pub fn advance_blocks(&mut self, block: &mut Block, next: Block, cursor: &mut Cursor, frames: u64) {
+        self.travel(cursor, frames);
+        if cursor.position >= block.end() {
+            let start = (next.start as u64) << FRAC_BITS;
+            cursor.position = start + (cursor.position - block.end()) % (next.end() - start).max(1);
+            *block = next;
+        }
+    }
+
     /// Steps the held value to `value`, `ago` output samples back.
     fn step_to(&mut self, value: f32, ago: f64, phases: &[[f32; SPAN]]) {
         let size = self.hold - value;
@@ -351,17 +409,6 @@ impl Channel {
         for (slot, value) in self.ring.iter_mut().zip(tail) {
             *slot += size * value;
         }
-    }
-}
-
-/// Moves `frames` on through a block and those after it without playing.
-pub(crate) fn pass_over(block: &mut Block, next: Block, cursor: &mut Cursor, frames: u64) {
-    let position = cursor.position + cursor.increment * frames;
-    cursor.position = position;
-    if position >= block.end() {
-        let start = (next.start as u64) << FRAC_BITS;
-        cursor.position = start + (position - block.end()) % (next.end() - start).max(1);
-        *block = next;
     }
 }
 
@@ -525,6 +572,21 @@ mod tests {
         let mut out = vec![0.0; 48];
         channel.render(&wave, &mut cursor, 1.0, &mut out);
         assert!(out[22] > 5_000.0 && out[30] < -5_000.0, "{} {}", out[22], out[30]);
+    }
+
+    #[test]
+    fn passing_over_goes_as_far_as_playing() {
+        let wave = square();
+        let (mut played, mut passed) = (Channel::default(), Channel::default());
+        let (mut a, mut b) = (Cursor::default(), Cursor::default());
+        // A vibrato: another period every 960 frames.
+        for step in 0..200u64 {
+            let increment = (1 << FRAC_BITS) / 7 + (step % 13) * 12_345_678;
+            (a.increment, b.increment) = (increment, increment);
+            played.render(&wave, &mut a, 1.0, &mut [0.0; 960]);
+            assert!(passed.advance(&wave, &mut b, 960));
+            assert_eq!(a.position, b.position, "after {step}");
+        }
     }
 
     #[test]

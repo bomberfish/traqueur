@@ -768,6 +768,7 @@ impl Player {
         if !song.scripted {
             return frames;
         }
+        let paula = self.amiga != crate::paula::Amiga::Off && song.module.amiga;
         let mut frames = frames;
         for voice in self.voices.iter_mut().filter(|voice| voice.synth.on) {
             voice.synth.due = 0;
@@ -792,11 +793,17 @@ impl Player {
             if increment == 0 {
                 continue;
             }
-            let left = (end - position - 1) / increment + 1;
+            let (left, reached) = if paula && !wave.is_stereo() {
+                let Some(ahead) = voice.paula.frames_to(&voice.cursor, end) else { continue };
+                ahead
+            } else {
+                let left = (end - position - 1) / increment + 1;
+                (left, position.wrapping_add(left.wrapping_mul(increment)))
+            };
             if left <= frames as u64 {
                 frames = left as usize;
                 voice.synth.due = left as u32;
-                voice.synth.fraction = position.wrapping_add(left.wrapping_mul(increment)) as u32;
+                voice.synth.fraction = reached as u32;
             }
         }
         frames

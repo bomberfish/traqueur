@@ -1218,8 +1218,15 @@ impl Player {
                     // leaves such a note back at its top.
                     voice.cursor.position = 0;
                     voice.active = false;
-                } else if (voice.dying && !lingers) || !mixer::advance(wave, &mut voice.cursor, count as u64) {
-                    voice.active = false;
+                } else {
+                    let left = if paula && !wave.is_stereo() {
+                        voice.paula.advance(wave, &mut voice.cursor, count as u64)
+                    } else {
+                        mixer::advance(wave, &mut voice.cursor, count as u64)
+                    };
+                    if (voice.dying && !lingers) || !left {
+                        voice.active = false;
+                    }
                 }
                 continue;
             }
@@ -1305,7 +1312,7 @@ impl Player {
         let paula = self.amiga != Amiga::Off && song.module.amiga;
         for voice in self.voices.iter_mut().filter(|voice| voice.active) {
             if let Some(block) = voice.block.as_mut().filter(|_| paula) {
-                crate::paula::pass_over(block, voice.next_block, &mut voice.cursor, frames);
+                voice.paula.advance_blocks(block, voice.next_block, &mut voice.cursor, frames);
                 voice.sample = block.sample.unwrap_or(voice.sample);
                 continue;
             }
@@ -1318,7 +1325,12 @@ impl Player {
             voice.gains.left = voice.gains.target_left;
             voice.gains.right = voice.gains.target_right;
             voice.gains.ramp = 0;
-            if (voice.dying && voice.gains.is_silent()) || !mixer::advance(wave, &mut voice.cursor, frames) {
+            let left = if paula && !wave.is_stereo() {
+                voice.paula.advance(wave, &mut voice.cursor, frames)
+            } else {
+                mixer::advance(wave, &mut voice.cursor, frames)
+            };
+            if (voice.dying && voice.gains.is_silent()) || !left {
                 voice.active = false;
             }
         }
@@ -2321,6 +2333,7 @@ impl Player {
         if !self.quirks.has(Quirk::SampleSwap) {
             return frames;
         }
+        let paula = self.amiga != Amiga::Off && song.module.amiga;
         let mut frames = frames;
         for index in 0..self.voices.len() {
             let voice = &mut self.voices[index];
@@ -2339,11 +2352,17 @@ impl Player {
             if !voice.active || increment == 0 {
                 continue;
             }
-            let left = (end - position - 1) / increment + 1;
+            let (left, reached) = if paula && !wave.is_stereo() {
+                let Some(ahead) = voice.paula.frames_to(&voice.cursor, end) else { continue };
+                ahead
+            } else {
+                let left = (end - position - 1) / increment + 1;
+                (left, position + left * increment)
+            };
             if left as usize <= frames {
                 frames = left as usize;
                 voice.swap_due = left as u32;
-                voice.swap_past = position + left * increment - end;
+                voice.swap_past = reached - end;
             }
         }
         frames
