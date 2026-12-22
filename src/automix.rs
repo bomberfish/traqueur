@@ -7,7 +7,7 @@
 //! [`Analysis`] and played by [`Transition`]:
 //!
 //!  * starts on a bar line a few bars before the outgoing song's music
-//!    ends (before any fade or silence at its end);
+//!    ends (before silence, or the last of a fade, at its end);
 //!  * starts the incoming song on that bar, its tempo bent to the outgoing
 //!    song's (or to half or twice it), its beats held to the outgoing
 //!    song's by a gentle phase lock, while the outgoing song's tempo bends
@@ -19,6 +19,13 @@
 //!  * hands over to the incoming song at the crossfade's midpoint;
 //!  * then eases the incoming song back to its own tempo, pitch and level
 //!    over a few of its bars.
+//!
+//! Where there is no room for that (the songs were got ready too late, the
+//! listener moved to the very end, the song is over in a bar or two), the
+//! incoming song simply starts where the outgoing one's music ends, or at
+//! once if it already has, while whatever still rings fades under it:
+//! silence at the end of a song is never waited out. Nor is silence at the
+//! start of the incoming one.
 
 pub mod analysis;
 
@@ -33,6 +40,12 @@ const SHORTEST: u32 = 2;
 const LOCK_REACH: f64 = 0.04;
 /// Where the outgoing song's low cut ends up, in hertz.
 const LOW_CUT: f32 = 300.0;
+/// Where a song simply follows another, how long what is left of the
+/// outgoing one takes to fade, in seconds.
+const TAIL: f64 = 3.0;
+/// An outgoing beat this many times its proper length is not coming: the
+/// song has stopped, or is holding its last row.
+const ADRIFT: f64 = 1.5;
 
 /// How one song goes into the next.
 #[derive(Clone, Debug, PartialEq)]
@@ -42,8 +55,14 @@ pub struct Plan {
     pub start: f64,
     /// Where the outgoing song's music ends.
     pub end: f64,
-    /// The transition's length, in the outgoing song's bars.
+    /// The transition's length, in the outgoing song's bars: 0 if there is
+    /// no room for one, and the incoming song just follows at the end.
     pub bars: u32,
+    /// Where the incoming song comes in, in its own seconds, past any
+    /// silence at its start: on a bar line for a transition, right at its
+    /// first sound where it just follows.
+    pub in_entry: f64,
+    pub in_begin: f64,
     /// The incoming song's bars over which it eases back to itself.
     pub ease_bars: u32,
     pub out_rows_per_beat: u32,
@@ -67,8 +86,8 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// Plans a transition of `bars` bars (fewer, if the outgoing song is
-    /// too short). `None` if it cannot be done at all.
+    /// Plans a transition of `bars` bars (fewer, or none, if the outgoing
+    /// song is too short). `None` if the songs' tempos make no sense.
     pub fn new(outgoing: &Analysis, incoming: &Analysis, bars: u32) -> Option<Plan> {
         let bar = outgoing.rows_per_bar as f64 / outgoing.rows_per_beat as f64 * 60.0 / outgoing.bpm_end;
         if !(bar.is_finite() && bar > 0.0 && incoming.bpm_start > 0.0) {
@@ -79,7 +98,7 @@ impl Plan {
         let (start, bars) = (SHORTEST..=bars.max(SHORTEST)).rev().find_map(|bars| {
             let latest = outgoing.end - bars as f64 * bar + bar * 0.25;
             outgoing.bars.iter().rev().find(|line| **line <= latest && **line > 0.0).map(|line| (*line, bars))
-        })?;
+        }).unwrap_or((outgoing.end, 0));
 
         let (bpm_out, bpm_in) = (outgoing.bpm_end, incoming.bpm_start);
         let beat_ratio = [1.0, 2.0, 0.5]
@@ -104,6 +123,8 @@ impl Plan {
             start,
             end: outgoing.end,
             bars,
+            in_entry: incoming.entry,
+            in_begin: incoming.begin,
             ease_bars: (bars / 2).max(SHORTEST),
             out_rows_per_beat: outgoing.rows_per_beat,
             out_rows_per_bar: outgoing.rows_per_bar,
@@ -123,17 +144,21 @@ impl Plan {
         self.out_rows_per_bar as f64 / self.out_rows_per_beat as f64 * 60.0 / self.bpm_out
     }
 
-    /// Whether the outgoing song, which has just rendered a block of
-    /// `frames`, began a bar in it on which to start: if so, where in the
-    /// block that bar began, and how many bars there is room for.
+    /// Whether to start now, the outgoing song having just rendered a block
+    /// of `frames`: if so, where in the block, and over how many bars. That
+    /// is where a bar began in it that has room for a transition; or, once
+    /// the music is over, anywhere, over no bars at all.
     pub fn due(&self, outgoing: &Player, frames: usize) -> Option<(usize, u32)> {
-        let into = outgoing.frames_into_row() as usize;
-        // (A row begun on the block's first frame is `frames` into it.)
-        if into > frames || outgoing.rows_begun() == 0 || !outgoing.row().is_multiple_of(self.out_rows_per_bar as usize) {
+        if outgoing.rows_begun() == 0 {
             return None;
         }
         let (now, bar) = (outgoing.position_seconds(), self.bar_seconds());
-        if now < self.start - bar * 0.5 {
+        if now >= self.end {
+            return Some((0, 0));
+        }
+        let into = outgoing.frames_into_row() as usize;
+        // (A row begun on the block's first frame is `frames` into it.)
+        if into > frames || !outgoing.row().is_multiple_of(self.out_rows_per_bar as usize) || now < self.start - bar * 0.5 {
             return None;
         }
         let bars = (((self.end - now) / bar + 0.25).floor().max(0.0) as u32).min(self.bars);
@@ -188,7 +213,7 @@ impl BeatClock {
     }
 
     /// Beats counted at `frame`. With `free`, carries on at the last
-    /// beat's pace past the next beat, for a song that has stopped.
+    /// beat's pace past the next beat, should that be late or never come.
     fn position(&self, frame: f64, free: bool) -> f64 {
         let along = (frame - self.beat_frame) / self.beat_length.max(1.0);
         self.beats as f64 + if free { along } else { along.clamp(-1.0, 1.0) }
@@ -212,6 +237,9 @@ pub struct Step {
 enum Stage {
     Overlap,
     Ease,
+    /// The incoming song just follows, over what still rings of the
+    /// outgoing one.
+    Follow,
     Done,
 }
 
@@ -248,6 +276,8 @@ pub struct Transition {
     in_pitch: f64,
     handed_over: bool,
     outgoing_ended: bool,
+    /// The outgoing song no longer gives a beat to go by.
+    adrift: bool,
     low_cut: [DirectForm2Transposed<f32>; 2],
     out_left: Vec<f32>,
     out_right: Vec<f32>,
@@ -257,25 +287,27 @@ pub struct Transition {
 
 impl Transition {
     /// Starts a transition of `bars` bars at absolute frame `frame`, where
-    /// `outgoing` has just begun the bar it starts on.
+    /// `outgoing` has just begun the bar it starts on. With no bars, the
+    /// incoming song just follows.
     pub fn new(plan: Plan, bars: u32, rate: u32, user: (f64, f64), outgoing: &Player, frame: u64) -> Transition {
         let rate = rate as f64;
         let (user_tempo, user_pitch) = user;
-        let in_tempo = plan.beat_ratio * plan.bpm_out / plan.bpm_in;
+        let follows = bars == 0;
+        let in_tempo = if follows { 1.0 } else { plan.beat_ratio * plan.bpm_out / plan.bpm_in };
         let beat_out = rate * 60.0 / (plan.bpm_out * user_tempo);
         let out_clock = BeatClock::new(plan.out_rows_per_beat, outgoing.rows_begun(), frame as f64, beat_out);
-        // The incoming song's first row is its rows_begun's first.
+        // (Its first row is set when it enters.)
         let in_clock = BeatClock::new(plan.in_rows_per_beat, 1, frame as f64, beat_out / plan.beat_ratio);
         let flat = Coefficients::<f32>::from_params(Type::HighPass, (rate as f32).hz(), 20.0.hz(), Q_BUTTERWORTH_F32)
             .unwrap_or(Coefficients { a1: 0.0, a2: 0.0, b0: 1.0, b1: 0.0, b2: 0.0 });
         Transition {
-            in_pitch: plan.shift as f64,
+            in_pitch: if follows { 0.0 } else { plan.shift as f64 },
             plan,
             bars,
             rate,
             user_tempo,
             user_pitch,
-            stage: Stage::Overlap,
+            stage: if follows { Stage::Follow } else { Stage::Overlap },
             out_clock,
             in_clock,
             progress: 0.0,
@@ -290,6 +322,7 @@ impl Transition {
             out_pitch: 0.0,
             handed_over: false,
             outgoing_ended: false,
+            adrift: false,
             low_cut: [DirectForm2Transposed::new(flat); 2],
             out_left: Vec::new(),
             out_right: Vec::new(),
@@ -327,11 +360,27 @@ impl Transition {
     /// transition began, adding it into `left` and `right` (silent as yet).
     pub fn enter(&mut self, incoming: &mut Player, from: usize, left: &mut [f32], right: &mut [f32]) -> Step {
         let frames = left.len().min(right.len());
+        // Silence at its start is passed over. (In its own time, whatever
+        // the listener's tempo, for the times to agree with its analysis.)
+        let follows = self.stage == Stage::Follow;
+        let entry = if follows { self.plan.in_begin } else { self.plan.in_entry };
+        if entry > 0.0 {
+            incoming.set_tempo_factor(1.0);
+            incoming.seek_seconds(entry);
+        }
+        self.in_clock.origin = incoming.rows_begun() + 1;
         self.apply(incoming, self.in_tempo, self.in_pitch);
         let count = frames.saturating_sub(from);
         self.in_left.resize(count, 0.0);
         self.in_right.resize(count, 0.0);
         let produced = incoming.render(&mut self.in_left, &mut self.in_right, None);
+        if follows {
+            for index in 0..produced {
+                left[from + index] += self.in_left[index];
+                right[from + index] += self.in_right[index];
+            }
+            return Step { incoming_ended: produced < count, ..Step::default() };
+        }
         // Barely begun: what the crossfade would give these frames is
         // next to nothing, so they ramp up from silence to it.
         let gain = self.crossfade(self.beat_progress(count as f64)).1;
@@ -398,8 +447,10 @@ impl Transition {
                     let produced = outgoing.render(&mut self.out_left, &mut self.out_right, out_taps);
                     if produced < frames {
                         self.outgoing_ended = true;
-                    } else {
+                    } else if !self.adrift {
                         self.out_clock.update(outgoing, end);
+                        let beat = self.rate * 60.0 / (self.plan.bpm_out * self.user_tempo * self.out_tempo);
+                        self.adrift = end as f64 - self.out_clock.beat_frame > beat * ADRIFT;
                     }
                 }
                 self.in_tempo_now = self.in_tempo * (1.0 + self.correction);
@@ -411,7 +462,7 @@ impl Transition {
                 }
 
                 let before = self.progress;
-                let counted = self.out_clock.position(end as f64, self.outgoing_ended) / self.total_beats();
+                let counted = self.out_clock.position(end as f64, true) / self.total_beats();
                 self.progress = counted.clamp(before, 1.0);
 
                 // The low cut rises as the outgoing song fades.
@@ -475,6 +526,34 @@ impl Transition {
                     step.done = true;
                 }
             }
+            Stage::Follow => {
+                for buffer in [&mut self.out_left, &mut self.out_right] {
+                    buffer.clear();
+                    buffer.resize(frames, 0.0);
+                }
+                if let Some(outgoing) = outgoing {
+                    // (Once it has ended, it renders nothing.)
+                    outgoing.render(&mut self.out_left, &mut self.out_right, out_taps);
+                }
+                let produced = incoming.render(left, right, in_taps);
+                step.incoming_ended = produced < frames;
+                let before = self.progress;
+                self.progress = (before + frames as f64 / (self.rate * TAIL)).min(1.0);
+                let (from, to) = (self.crossfade(before).0, self.crossfade(self.progress).0);
+                for index in 0..frames {
+                    let gain = from + (to - from) * (index + 1) as f32 / frames as f32;
+                    left[index] += self.out_left[index] * gain;
+                    right[index] += self.out_right[index] * gain;
+                }
+                // The outgoing song is over: the other is on show at once.
+                step.handed_over = !self.handed_over;
+                self.handed_over = true;
+                if self.progress >= 1.0 {
+                    self.stage = Stage::Done;
+                    step.outgoing_done = true;
+                    step.done = true;
+                }
+            }
             Stage::Done => {
                 let produced = incoming.render(left, right, in_taps);
                 step.incoming_ended = produced < frames;
@@ -487,7 +566,7 @@ impl Transition {
     /// Phase lock: when an incoming beat begins, nudges the incoming
     /// song's tempo so that its beats fall where the outgoing song's do.
     fn lock(&mut self, beat: u64, at: f64) {
-        if self.outgoing_ended {
+        if self.outgoing_ended || self.adrift {
             self.correction = 0.0;
             return;
         }
