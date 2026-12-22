@@ -1,6 +1,6 @@
 //! The settings popover under the gear.
 
-use gpui::{Div, MouseButton};
+use gpui::MouseButton;
 
 use super::*;
 use crate::config::{AUTOMIX_BARS, Config, ContextMenus, ExportFormat};
@@ -8,7 +8,7 @@ use crate::audio::{Amiga, Interpolation};
 use crate::ui::tip::tip;
 
 impl Traqueur {
-    pub(super) fn render_settings(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_settings(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let config = &self.cfg.config;
 
         // A chip that flips one boolean in the config.
@@ -40,7 +40,7 @@ impl Traqueur {
                 .flex()
                 .items_center()
                 .gap(px(2.))
-                .child(self.chip("-", false, t).on_mouse_down(
+                .child(self.step_chip("-", t).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         apply(&mut this.cfg.config, -1.0);
@@ -48,7 +48,7 @@ impl Traqueur {
                     }),
                 ))
                 .child(div().w(t.ch * 6.).flex().justify_center().text_color(t.fg).child(value))
-                .child(self.chip("+", false, t).on_mouse_down(
+                .child(self.step_chip("+", t).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         apply(&mut this.cfg.config, 1.0);
@@ -59,9 +59,10 @@ impl Traqueur {
         };
 
         let line = |label: &'static str, t: &Theme| {
+            // The label stays beside the first row of chips that wrap.
             div()
                 .flex()
-                .items_center()
+                .items_start()
                 .min_h(t.row)
                 .gap(t.ch)
                 .child(div().w(t.ch * 14.).flex_none().whitespace_nowrap().text_color(t.fg_dim).child(label))
@@ -343,21 +344,12 @@ impl Traqueur {
         }
 
         let panel = div()
-            .absolute()
-            .top(px(TITLEBAR_HEIGHT + 2.))
-            .right(t.pad)
-            .w(t.ch * 64.)
             .flex()
             .flex_col()
             .gap(px(2.))
             .p(t.pad * 2.)
-            .bg(t.bg_alt)
-            .border_1()
-            .border_color(t.border)
-            .rounded(t.radius)
-            .occlude()
             .child(section("look", t))
-            .child(line("theme", t).items_start().child(themes))
+            .child(line("theme", t).child(themes))
             .child(
                 line("text", t)
                     .child(stepper("size", format!("{:.0}", config.ui.font_size), t, cx, |config, delta| {
@@ -384,9 +376,14 @@ impl Traqueur {
                             cx,
                             |config| config.ui.square_corners = !config.ui.square_corners,
                         ))
-                        .child(toggle("fps", config.ui.fps_meter, None, t, cx, |config| {
-                            config.ui.fps_meter = !config.ui.fps_meter
-                        })),
+                        .child(toggle(
+                            "fps meter",
+                            config.ui.fps_meter,
+                            Some("show the frames drawn each second in the status bar"),
+                            t,
+                            cx,
+                            |config| config.ui.fps_meter = !config.ui.fps_meter,
+                        )),
                 ),
             )
             .child(
@@ -411,23 +408,9 @@ impl Traqueur {
                         )),
                 ),
             )
-            .children(menus)
-            .child(section("pattern", t))
-            .child(line("columns", t).child(columns))
             .child(
-                line("rows", t).child(
+                line("colours", t).child(
                     chips()
-                        .child(toggle(
-                            "glide",
-                            config.ui.smooth_scroll,
-                            Some("scroll smoothly between rows instead of stepping"),
-                            t,
-                            cx,
-                            |config| config.ui.smooth_scroll = !config.ui.smooth_scroll,
-                        ))
-                        .child(toggle("hex numbers", config.ui.hex_rows, None, t, cx, |config| {
-                            config.ui.hex_rows = !config.ui.hex_rows
-                        }))
                         .child(toggle(
                             "channel colours",
                             config.ui.channel_colours,
@@ -443,6 +426,30 @@ impl Traqueur {
                             t,
                             cx,
                             |config| config.ui.meter_colours = !config.ui.meter_colours,
+                        )),
+                ),
+            )
+            .children(menus)
+            .child(section("pattern", t))
+            .child(line("columns", t).child(columns))
+            .child(
+                line("rows", t).child(
+                    chips()
+                        .child(toggle(
+                            "glide",
+                            config.ui.smooth_scroll,
+                            Some("scroll smoothly between rows instead of stepping"),
+                            t,
+                            cx,
+                            |config| config.ui.smooth_scroll = !config.ui.smooth_scroll,
+                        ))
+                        .child(toggle(
+                            "hex numbers",
+                            config.ui.hex_rows,
+                            Some("number rows and patterns in hexadecimal, as some trackers do"),
+                            t,
+                            cx,
+                            |config| config.ui.hex_rows = !config.ui.hex_rows,
                         )),
                 ),
             )
@@ -501,7 +508,17 @@ impl Traqueur {
                             *bars = ((*bars as i32 + delta as i32 * 2).clamp(shortest as i32, longest as i32)) as u32;
                         },
                     )),
-            )
+            );
+        // The browser build cannot export.
+        let panel = if cfg!(target_family = "wasm") {
+            panel
+        } else {
+            panel
+                .child(section("export", t))
+                .child(line("format", t).child(formats))
+                .child(line("quality", t).child(quality))
+        };
+        let panel = panel
             .children(video)
             .child(section("session", t))
             .child(
@@ -510,7 +527,7 @@ impl Traqueur {
                         .child(toggle(
                             "restore playlist",
                             config.playback.restore_session,
-                            None,
+                            Some("bring back the last session's playlist, without playing it"),
                             t,
                             cx,
                             |config| config.playback.restore_session = !config.playback.restore_session,
@@ -521,13 +538,24 @@ impl Traqueur {
                         )),
                 ),
             );
-        // The browser build cannot export.
-        if cfg!(target_family = "wasm") {
-            return panel;
-        }
-        panel
-            .child(section("export", t))
-            .child(line("format", t).child(formats))
-            .child(line("quality", t).child(quality))
+
+        // It hangs from the gear, and scrolls where the window is too short
+        // for it all.
+        let top = super::chrome::bar_height(t) + px(2.);
+        let room = window.viewport_size();
+        div()
+            .id("settings-panel")
+            .absolute()
+            .top(top)
+            .right(t.pad)
+            .w((t.ch * 64.).min(room.width - t.pad * 2.))
+            .max_h((room.height - top - t.pad).max(px(0.)))
+            .overflow_y_scroll()
+            .bg(t.bg_alt)
+            .border_1()
+            .border_color(t.border)
+            .rounded(t.radius)
+            .occlude()
+            .child(panel)
     }
 }

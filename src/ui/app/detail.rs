@@ -22,7 +22,9 @@ impl Traqueur {
         let track = self.track.clone();
         let tab = self.tab;
 
-        let mut tabs = div().flex().flex_none().items_center().h(t.row).gap(px(2.));
+        // A second line rather than a tab out of reach, in large text or a
+        // narrow pane.
+        let mut tabs = div().flex().flex_none().flex_wrap().items_center().min_h(t.row).gap(px(2.));
         let counts = track.as_ref().map(|track| (track.samples.len(), track.instruments.len()));
         for (which, label) in [
             (DetailTab::Info, "info".to_string()),
@@ -72,6 +74,7 @@ impl Traqueur {
         let section = |title: &'static str, t: &Theme| {
             div()
                 .flex()
+                .flex_none()
                 .items_center()
                 .gap(t.ch)
                 .pt(t.pad * 2.)
@@ -117,12 +120,15 @@ impl Traqueur {
         let all: SharedString =
             facts.iter().map(|(label, value)| format!("{label}: {value}")).collect::<Vec<_>>().join("\n").into();
 
+        // Nothing in here may shrink: lines squeezed to fit a short window
+        // print over each other instead of scrolling.
         let mut info = div().id("info").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().p(t.pad);
         for (label, value) in facts {
             let (copied, all) = (value.clone(), all.clone());
             info = info.child(
                 div()
                     .flex()
+                    .flex_none()
                     .gap(t.ch)
                     .min_h(t.row)
                     .child(div().flex_none().w(t.ch * 9.).text_color(t.fg_faint).child(label))
@@ -148,11 +154,12 @@ impl Traqueur {
                        apply: fn(&mut Traqueur, i32, &mut Context<Traqueur>)| {
             div()
                 .flex()
+                .flex_none()
                 .items_center()
                 .h(t.row)
                 .gap(t.ch)
                 .child(div().flex_none().w(t.ch * 9.).text_color(t.fg_faint).child(label))
-                .child(self.chip("-", false, t).on_mouse_down(
+                .child(self.step_chip("-", t).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| apply(this, -1, cx)),
                 ))
@@ -164,7 +171,7 @@ impl Traqueur {
                         .text_color(if changed { t.yellow } else { t.fg })
                         .child(value),
                 )
-                .child(self.chip("+", false, t).on_mouse_down(
+                .child(self.step_chip("+", t).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| apply(this, 1, cx)),
                 ))
@@ -193,6 +200,7 @@ impl Traqueur {
             info = info.child(
                 div()
                     .flex()
+                    .flex_none()
                     .items_center()
                     .h(t.row)
                     .gap(t.ch)
@@ -209,6 +217,7 @@ impl Traqueur {
         info = info.child(section("file", t)).child(
             div()
                 .flex()
+                .flex_none()
                 .flex_wrap()
                 .gap(px(2.))
                 .child(
@@ -249,7 +258,7 @@ impl Traqueur {
         if !track.warnings.is_empty() {
             info = info
                 .child(section("warnings", t))
-                .child(div().text_color(t.orange).child(track.warnings.clone()));
+                .child(div().flex_none().text_color(t.orange).child(track.warnings.clone()));
         }
         info
     }

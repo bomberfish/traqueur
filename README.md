@@ -257,6 +257,8 @@ In debug builds, `TRAQUEUR_DEBUG` drives the interface without input
 events, for screenshots: a comma-separated list of `settings`, `help`,
 `tab:samples`, `tab:instruments`, `tab:message`, `seek:<seconds>`,
 `pause`, `mute:<channel>`, `solo:<channel>`, `theme:<name>`, `unload`,
+`size:<width>x<height>`, `tempo:<percent>`, `error:<text>`,
+`hover-seek:<percent>`,
 `select:<n>+<n>...`, `playnext`, `sort:<title|filename|format|length>`,
 `remove`, `undo`,
 `add:<path>`, `collapse:<folder|all>`, `expand:<folder|all>`,

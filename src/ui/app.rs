@@ -133,7 +133,32 @@ pub const ROOT_CONTEXT: &str = "Traqueur";
 pub const PLAYLIST_CONTEXT: &str = "Playlist";
 
 pub(crate) const TITLEBAR_HEIGHT: f32 = 26.;
-pub(crate) const TRAFFIC_LIGHTS_WIDTH: f32 = 70.;
+pub(crate) const TRAFFIC_LIGHTS_WIDTH: f32 = 74.;
+
+/// Shown for the output device when there is none.
+const NO_AUDIO: &str = "no audio";
+
+/// The narrowest the playlist, the details pane, and what lies between them.
+const SIDEBAR_MIN: f32 = 140.;
+const DETAIL_MIN: f32 = 200.;
+const CENTRE_MIN: f32 = 320.;
+
+/// How wide the playlist and the details pane (each `None` where hidden) are
+/// in a window `total` wide. In a narrow one both give way towards their
+/// narrowest, so the song between them keeps some room; the widths in the
+/// settings stay for when the window is wide again.
+fn pane_widths(total: f32, sidebar: Option<f32>, detail: Option<f32>) -> (f32, f32) {
+    let sidebar = sidebar.map_or(0.0, |width| width.clamp(SIDEBAR_MIN, 600.));
+    let detail = detail.map_or(0.0, |width| width.clamp(DETAIL_MIN, 700.));
+    let slack = [(sidebar - SIDEBAR_MIN).max(0.0), (detail - DETAIL_MIN).max(0.0)];
+    let spare = slack[0] + slack[1];
+    let excess = (sidebar + detail + CENTRE_MIN - total).clamp(0.0, spare);
+    if excess <= 0.0 {
+        return (sidebar, detail);
+    }
+    let share = excess / spare;
+    ((sidebar - slack[0] * share).round(), (detail - slack[1] * share).round())
+}
 
 pub fn bind_keys(cx: &mut App) {
     let root = Some(ROOT_CONTEXT);
@@ -317,6 +342,24 @@ pub(crate) enum NoticeLevel {
 pub(crate) struct Notice {
     pub text: SharedString,
     pub level: NoticeLevel,
+    since: Instant,
+}
+
+impl Notice {
+    fn new(text: SharedString, level: NoticeLevel) -> Notice {
+        Notice { text, level, since: Instant::now() }
+    }
+
+    /// Whether it went up a moment ago and may not have been read yet.
+    pub fn fresh(&self) -> bool {
+        self.since.elapsed() < Duration::from_secs(6)
+    }
+
+    /// Passing remarks go by themselves; an error stays until something
+    /// takes its place.
+    fn stale(&self) -> bool {
+        self.level == NoticeLevel::Info && !self.fresh()
+    }
 }
 
 /// What the mouse is dragging, for sliders drawn on canvases.
@@ -438,6 +481,8 @@ pub struct Traqueur {
     drag: Option<Drag>,
     /// Position shown while dragging the seek bar, in seconds.
     seek_preview: Option<f64>,
+    /// Where along the seek bar the pointer rests, 0.0..=1.0.
+    seek_hover: Option<f32>,
     bar_drag: bool,
     device: SharedString,
     /// The export running, if one is: what it makes and how far it is.
@@ -484,8 +529,9 @@ impl FrameMeter {
 }
 
 pub(crate) fn format_time(seconds: f64) -> String {
-    let seconds = seconds.max(0.0) as u64;
-    format!("{}:{:02}", seconds / 60, seconds % 60)
+    let total = seconds.max(0.0) as u64;
+    let (hours, minutes, seconds) = (total / 3600, total / 60 % 60, total % 60);
+    if hours > 0 { format!("{hours}:{minutes:02}:{seconds:02}") } else { format!("{minutes}:{seconds:02}") }
 }
 
 impl Traqueur {
@@ -616,6 +662,7 @@ impl Traqueur {
             notice: None,
             drag: None,
             seek_preview: None,
+            seek_hover: None,
             bar_drag: false,
             device: "".into(),
             exporting: None,
@@ -648,13 +695,18 @@ impl Traqueur {
             this.restore_session(Session::load(), cx);
         }
 
-        // Settings changed with the keyboard are written out lazily.
+        // Settings changed with the keyboard are written out lazily, and old
+        // notices cleared away.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
-                let alive = this.update(cx, |this, _| {
+                let alive = this.update(cx, |this, cx| {
                     if std::mem::take(&mut this.cfg_dirty) {
                         this.cfg.save();
+                    }
+                    if this.notice.as_ref().is_some_and(Notice::stale) {
+                        this.notice = None;
+                        cx.notify();
                     }
                 });
                 if alive.is_err() {
@@ -705,11 +757,14 @@ impl Traqueur {
         for problem in problems {
             self.error(problem);
         }
-        let volume = self.cfg.config.audio.volume.clamp(0.0, 1.0);
-        // Perceptual taper: the slider's midpoint is about -12 dB.
-        self.shared.set_volume(volume * volume);
+        self.shared.set_volume(Self::volume_gain(self.cfg.config.audio.volume.clamp(0.0, 1.0)));
         self.send_settings();
         cx.notify();
+    }
+
+    /// Perceptual taper: the slider's midpoint is about -12 dB.
+    fn volume_gain(volume: f32) -> f32 {
+        volume * volume
     }
 
     fn send_settings(&self) {
@@ -736,11 +791,15 @@ impl Traqueur {
     }
 
     pub(crate) fn info(&mut self, text: impl Into<SharedString>) {
-        self.notice = Some(Notice { text: text.into(), level: NoticeLevel::Info });
+        // An error only just up is worth more than a passing remark.
+        if self.notice.as_ref().is_some_and(|notice| notice.level == NoticeLevel::Error && notice.fresh()) {
+            return;
+        }
+        self.notice = Some(Notice::new(text.into(), NoticeLevel::Info));
     }
 
     pub(crate) fn error(&mut self, text: impl Into<SharedString>) {
-        self.notice = Some(Notice { text: text.into(), level: NoticeLevel::Error });
+        self.notice = Some(Notice::new(text.into(), NoticeLevel::Error));
     }
 
     fn wake(&mut self, cx: &mut Context<Self>) {
@@ -1044,7 +1103,8 @@ impl Traqueur {
         }
         if !info.warnings.is_empty() {
             self.info(info.warnings.lines().next().unwrap_or_default().to_string());
-        } else {
+        } else if self.notice.as_ref().is_some_and(|notice| !notice.fresh()) {
+            // Not a fresh one: it may say why the song before was skipped.
             self.notice = None;
         }
 
@@ -1079,13 +1139,16 @@ impl Traqueur {
             }
             Event::Advanced(generation) => self.automix_advanced(generation, cx),
             Event::DeviceReady { name, rate, channels } => {
-                self.device = format!("{name} {:.1}k {channels}ch", rate as f32 / 1000.0).into();
-                if self.notice.as_ref().is_some_and(|notice| notice.level == NoticeLevel::Error) {
+                // Only the device's own trouble is over, not anyone else's.
+                if self.device.as_ref() == NO_AUDIO
+                    && self.notice.as_ref().is_some_and(|notice| notice.level == NoticeLevel::Error)
+                {
                     self.notice = None;
                 }
+                self.device = format!("{name} {:.1}k {channels}ch", rate as f32 / 1000.0).into();
             }
             Event::DeviceError(error) => {
-                self.device = "no audio".into();
+                self.device = NO_AUDIO.into();
                 self.error(error);
             }
         }
@@ -1205,8 +1268,13 @@ impl Traqueur {
     }
 
     pub(crate) fn set_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
-        self.cfg.config.audio.volume = volume.clamp(0.0, 1.0);
-        self.config_changed(cx);
+        // Not `config_changed`: a drag sends many of these, and nothing else
+        // depends on the level.
+        let volume = volume.clamp(0.0, 1.0);
+        self.cfg.config.audio.volume = volume;
+        self.shared.set_volume(Self::volume_gain(volume));
+        self.cfg_dirty = true;
+        cx.notify();
     }
 
     pub(crate) fn toggle_mute(&mut self, channel: usize, solo: bool, cx: &mut Context<Self>) {
@@ -1432,6 +1500,24 @@ impl Traqueur {
                     }
                 }
                 ("pause", _) => self.engine.send(Command::Pause),
+                // `size:640x400`: the window, in points.
+                ("size", dimensions) => {
+                    if let Some((width, height)) = dimensions.split_once('x')
+                        && let (Ok(width), Ok(height)) = (width.parse::<f32>(), height.parse::<f32>())
+                    {
+                        window.resize(gpui::size(px(width), px(height)));
+                    }
+                }
+                ("tempo", percent) => {
+                    if let Ok(percent) = percent.parse::<f64>() {
+                        self.set_tempo(percent / 100.0, cx);
+                    }
+                }
+                // As if the pointer were that far along the seek bar.
+                ("hover-seek", percent) => {
+                    self.seek_hover = percent.parse::<f32>().ok().map(|percent| percent / 100.0);
+                }
+                ("error", text) => self.error(text.to_string()),
                 ("mute", channel) => {
                     if let Ok(channel) = channel.parse() {
                         self.toggle_mute(channel, false, cx);
@@ -1845,6 +1931,12 @@ impl Traqueur {
             .children(label)
     }
 
+    /// The "-" or "+" of a stepper: wider than its one character needs, to
+    /// be easier to hit.
+    pub(crate) fn step_chip(&self, sign: &'static str, t: &Theme) -> Div {
+        self.chip(sign, false, t).w(t.ch * 3.).px_0().justify_center()
+    }
+
     pub(crate) fn chip_base(&self, active: bool, t: &Theme) -> Div {
         let hover = t.bg_hover;
         div()
@@ -1960,14 +2052,19 @@ impl Render for Traqueur {
             window.focus(&self.focus, cx);
         }
         let mut main = div().flex().flex_1().min_h_0().w_full();
+        let (sidebar_width, detail_width) = pane_widths(
+            window.viewport_size().width / px(1.),
+            ui.sidebar.then_some(ui.sidebar_width),
+            ui.detail.then_some(ui.detail_width),
+        );
         self.refresh_panes(cx);
         if ui.sidebar {
-            let style = gpui::StyleRefinement::default().flex_none().h_full().w(px(ui.sidebar_width.clamp(140., 600.)));
+            let style = gpui::StyleRefinement::default().flex_none().h_full().w(px(sidebar_width));
             main = main
                 .child(gpui::AnyView::from(self.sidebar_view.clone()).cached(style))
                 .child(self.resize_handle(Pane::Sidebar, &t));
         }
-        let mut centre = div().flex().flex_col().flex_1().min_w_0().h_full();
+        let mut centre = div().flex().flex_col().flex_1().min_w_0().h_full().overflow_hidden();
         if let Some(track) = self.track.clone() {
             if ui.scopes {
                 let share = ui.scope_share.clamp(0.1, 0.8);
@@ -1996,7 +2093,7 @@ impl Render for Traqueur {
                 .flex_col()
                 .flex_none()
                 .h_full()
-                .w(px(ui.detail_width.clamp(200., 700.)))
+                .w(px(detail_width))
                 .child(gpui::AnyView::from(self.detail_view.clone()).cached(style));
             // The master visuals move every frame, so they stay out of the
             // cached pane.
@@ -2113,15 +2210,15 @@ impl Render for Traqueur {
                 let viewport = window.viewport_size();
                 match event.drag(cx).0 {
                     Pane::Sidebar => {
-                        this.cfg.config.ui.sidebar_width = (position.x / px(1.)).clamp(140., 600.)
+                        this.cfg.config.ui.sidebar_width = (position.x / px(1.)).clamp(SIDEBAR_MIN, 600.)
                     }
                     Pane::Detail => {
                         this.cfg.config.ui.detail_width =
-                            ((viewport.width - position.x) / px(1.)).clamp(200., 700.)
+                            ((viewport.width - position.x) / px(1.)).clamp(DETAIL_MIN, 700.)
                     }
                     Pane::Scopes => {
                         let t = Theme::get(cx);
-                        let top = px(TITLEBAR_HEIGHT) + chrome::seek_height(t);
+                        let top = chrome::bar_height(t) + chrome::seek_height(t);
                         let height = viewport.height - top - t.row;
                         if height > px(1.) {
                             this.cfg.config.ui.scope_share = ((position.y - top) / height).clamp(0.1, 0.8);
@@ -2175,7 +2272,7 @@ impl Render for Traqueur {
             .child(self.render_status_bar(&t));
 
         if self.show_settings {
-            root = root.child(self.render_settings(&t, cx));
+            root = root.child(self.render_settings(&t, window, cx));
         }
         if self.show_help {
             root = root.child(self.render_help(&t, cx));
@@ -2184,5 +2281,24 @@ impl Render for Traqueur {
             root = root.child(menu);
         }
         root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panes_give_way_in_a_narrow_window() {
+        // Room enough: as configured, within limits.
+        assert_eq!(pane_widths(1280., Some(230.), Some(290.)), (230., 290.));
+        assert_eq!(pane_widths(1280., Some(20.), None), (SIDEBAR_MIN, 0.));
+        // Too narrow: both shrink, down to their least and no further.
+        let (sidebar, detail) = pane_widths(760., Some(230.), Some(290.));
+        assert!(sidebar < 230. && detail < 290.);
+        assert!((sidebar + detail + CENTRE_MIN - 760.).abs() <= 1.);
+        assert_eq!(pane_widths(400., Some(230.), Some(290.)), (SIDEBAR_MIN, DETAIL_MIN));
+        // One pane alone does not lose more than it must.
+        assert_eq!(pane_widths(640., Some(230.), None), (230., 0.));
     }
 }
