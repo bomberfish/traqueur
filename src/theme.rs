@@ -123,14 +123,14 @@ pub const BUILTIN: &[(&str, Palette)] = &[
     (
         "gruvbox-dark",
         palette!(bg: 0x1d2021, bg_alt: 0x282828, bg_hover: 0x32302f, bg_sel: 0x45403d, border: 0x3c3836,
-                 fg: 0xebdbb2, fg_dim: 0xa89984, fg_faint: 0x7c6f64, accent: 0xfabd2f,
+                 fg: 0xebdbb2, fg_dim: 0xa89984, fg_faint: 0x7d7065, accent: 0xfabd2f,
                  red: 0xfb4934, green: 0xb8bb26, yellow: 0xfabd2f, blue: 0x83a598, purple: 0xd3869b,
                  aqua: 0x8ec07c, orange: 0xfe8019),
     ),
     (
         "gruvbox-light",
         palette!(bg: 0xfbf1c7, bg_alt: 0xf2e5bc, bg_hover: 0xebdbb2, bg_sel: 0xd5c4a1, border: 0xd5c4a1,
-                 fg: 0x3c3836, fg_dim: 0x665c54, fg_faint: 0x928374, accent: 0xb57614,
+                 fg: 0x3c3836, fg_dim: 0x665c54, fg_faint: 0x8e8071, accent: 0xb57614,
                  red: 0x9d0006, green: 0x79740e, yellow: 0xb57614, blue: 0x076678, purple: 0x8f3f71,
                  aqua: 0x427b58, orange: 0xaf3a03),
     ),
@@ -144,35 +144,35 @@ pub const BUILTIN: &[(&str, Palette)] = &[
     (
         "tokyo-night",
         palette!(bg: 0x1a1b26, bg_alt: 0x16161e, bg_hover: 0x292e42, bg_sel: 0x33467c, border: 0x292e42,
-                 fg: 0xc0caf5, fg_dim: 0xa9b1d6, fg_faint: 0x565f89, accent: 0x7aa2f7,
+                 fg: 0xc0caf5, fg_dim: 0xa9b1d6, fg_faint: 0x5d668f, accent: 0x7aa2f7,
                  red: 0xf7768e, green: 0x9ece6a, yellow: 0xe0af68, blue: 0x7aa2f7, purple: 0xbb9af7,
                  aqua: 0x7dcfff, orange: 0xff9e64),
     ),
     (
         "nord",
         palette!(bg: 0x2e3440, bg_alt: 0x3b4252, bg_hover: 0x434c5e, bg_sel: 0x4c566a, border: 0x434c5e,
-                 fg: 0xd8dee9, fg_dim: 0xb4bccb, fg_faint: 0x7b88a1, accent: 0x88c0d0,
+                 fg: 0xd8dee9, fg_dim: 0xb4bccb, fg_faint: 0x828ea6, accent: 0x88c0d0,
                  red: 0xbf616a, green: 0xa3be8c, yellow: 0xebcb8b, blue: 0x81a1c1, purple: 0xb48ead,
                  aqua: 0x8fbcbb, orange: 0xd08770),
     ),
     (
         "dracula",
         palette!(bg: 0x282a36, bg_alt: 0x21222c, bg_hover: 0x343746, bg_sel: 0x44475a, border: 0x44475a,
-                 fg: 0xf8f8f2, fg_dim: 0xbfc0d0, fg_faint: 0x6272a4, accent: 0xbd93f9,
+                 fg: 0xf8f8f2, fg_dim: 0xbfc0d0, fg_faint: 0x6373a4, accent: 0xbd93f9,
                  red: 0xff5555, green: 0x50fa7b, yellow: 0xf1fa8c, blue: 0x8be9fd, purple: 0xbd93f9,
                  aqua: 0x8be9fd, orange: 0xffb86c),
     ),
     (
         "solarized-dark",
         palette!(bg: 0x002b36, bg_alt: 0x073642, bg_hover: 0x0a4352, bg_sel: 0x14505f, border: 0x0d4a59,
-                 fg: 0x93a1a1, fg_dim: 0x839496, fg_faint: 0x586e75, accent: 0x268bd2,
+                 fg: 0x93a1a1, fg_dim: 0x839496, fg_faint: 0x6b7f84, accent: 0x268bd2,
                  red: 0xdc322f, green: 0x859900, yellow: 0xb58900, blue: 0x268bd2, purple: 0x6c71c4,
                  aqua: 0x2aa198, orange: 0xcb4b16),
     ),
     (
         "one-dark",
         palette!(bg: 0x282c34, bg_alt: 0x21252b, bg_hover: 0x2c313a, bg_sel: 0x3e4451, border: 0x3b4048,
-                 fg: 0xabb2bf, fg_dim: 0x8b92a0, fg_faint: 0x5c6370, accent: 0x61afef,
+                 fg: 0xabb2bf, fg_dim: 0x8b92a0, fg_faint: 0x6f7683, accent: 0x61afef,
                  red: 0xe06c75, green: 0x98c379, yellow: 0xe5c07b, blue: 0x61afef, purple: 0xc678dd,
                  aqua: 0x56b6c2, orange: 0xd19a66),
     ),
@@ -181,7 +181,7 @@ pub const BUILTIN: &[(&str, Palette)] = &[
         // FastTracker 2: slate-blue chrome around a black pattern, yellow text.
         "fasttracker",
         palette!(bg: 0x000000, bg_alt: 0x3a4a6a, bg_hover: 0x4a5c80, bg_sel: 0x5a6e98, border: 0x6a7ea8,
-                 fg: 0xffffff, fg_dim: 0xb8c4e4, fg_faint: 0x7686ac, accent: 0xf4f49c,
+                 fg: 0xffffff, fg_dim: 0xb8c4e4, fg_faint: 0x8998bc, accent: 0xf4f49c,
                  red: 0xf07070, green: 0x90e890, yellow: 0xf4f49c, blue: 0x90b0ff, purple: 0xc8a0f0,
                  aqua: 0x90e0e8, orange: 0xf0b868),
     ),
@@ -189,15 +189,15 @@ pub const BUILTIN: &[(&str, Palette)] = &[
         // Impulse Tracker: VGA green on black, khaki chrome.
         "impulse",
         palette!(bg: 0x000000, bg_alt: 0x3c382c, bg_hover: 0x504a38, bg_sel: 0x6a6248, border: 0x7a7254,
-                 fg: 0x54fc54, fg_dim: 0xc4b68e, fg_faint: 0x7c7458, accent: 0xf4e9c1,
+                 fg: 0x54fc54, fg_dim: 0xc4b68e, fg_faint: 0x8c8364, accent: 0xf4e9c1,
                  red: 0xfc5454, green: 0x54fc54, yellow: 0xfcfc54, blue: 0x7c7cfc, purple: 0xfc54fc,
                  aqua: 0x54fcfc, orange: 0xfca854),
     ),
     (
         // ProTracker on the Amiga: blue pattern text, grey bevelled chrome.
         "protracker",
-        palette!(bg: 0x000000, bg_alt: 0x4a4a4a, bg_hover: 0x5e5e5e, bg_sel: 0x777777, border: 0x888888,
-                 fg: 0x6f8fff, fg_dim: 0xbbbbbb, fg_faint: 0x6a6a6a, accent: 0xffffff,
+        palette!(bg: 0x000000, bg_alt: 0x4a4a4a, bg_hover: 0x363636, bg_sel: 0x2a3f8c, border: 0x888888,
+                 fg: 0x6f8fff, fg_dim: 0xbbbbbb, fg_faint: 0x989898, accent: 0xffffff,
                  red: 0xff5566, green: 0x66dd77, yellow: 0xeedd66, blue: 0x6f8fff, purple: 0xaa88ff,
                  aqua: 0x66ccdd, orange: 0xffaa55),
     ),
@@ -205,7 +205,7 @@ pub const BUILTIN: &[(&str, Palette)] = &[
         // Scream Tracker 3: deep teal panels, mint text.
         "screamtracker",
         palette!(bg: 0x000000, bg_alt: 0x163c38, bg_hover: 0x22544e, bg_sel: 0x2e6a62, border: 0x3a7a70,
-                 fg: 0xe8f6ec, fg_dim: 0x8fd0b4, fg_faint: 0x4f8a78, accent: 0x6cf0b0,
+                 fg: 0xe8f6ec, fg_dim: 0x8fd0b4, fg_faint: 0x508b79, accent: 0x6cf0b0,
                  red: 0xf07878, green: 0x6cf0b0, yellow: 0xf0e080, blue: 0x78b8f0, purple: 0xc090f0,
                  aqua: 0x70e0e0, orange: 0xf0a868),
     ),
@@ -213,7 +213,7 @@ pub const BUILTIN: &[(&str, Palette)] = &[
         // OpenMPT's default pattern colours: navy notes on white.
         "openmpt",
         palette!(bg: 0xffffff, bg_alt: 0xf0f0f0, bg_hover: 0xe2e8f2, bg_sel: 0xc6d4ee, border: 0xc4c4c4,
-                 fg: 0x000080, fg_dim: 0x404040, fg_faint: 0x949494, accent: 0x000080,
+                 fg: 0x000080, fg_dim: 0x404040, fg_faint: 0x898989, accent: 0x000080,
                  red: 0x800000, green: 0x008000, yellow: 0x808000, blue: 0x000080, purple: 0x800080,
                  aqua: 0x008080, orange: 0xa05000),
     ),
@@ -221,7 +221,7 @@ pub const BUILTIN: &[(&str, Palette)] = &[
         // MilkyTracker: steel-blue chrome, pastel columns.
         "milkytracker",
         palette!(bg: 0x000000, bg_alt: 0x263646, bg_hover: 0x32485c, bg_sel: 0x406080, border: 0x466a8c,
-                 fg: 0xffffff, fg_dim: 0xa8c0d8, fg_faint: 0x607890, accent: 0x80e0ff,
+                 fg: 0xffffff, fg_dim: 0xa8c0d8, fg_faint: 0x698199, accent: 0x80e0ff,
                  red: 0xff8080, green: 0x80ff80, yellow: 0xffe080, blue: 0x80a0ff, purple: 0xff80e0,
                  aqua: 0x80e0ff, orange: 0xffb060),
     ),
@@ -229,7 +229,7 @@ pub const BUILTIN: &[(&str, Palette)] = &[
         // Renoise: charcoal with an orange accent.
         "renoise",
         palette!(bg: 0x1a1a1a, bg_alt: 0x262626, bg_hover: 0x333333, bg_sel: 0x4a3c2c, border: 0x3a3a3a,
-                 fg: 0xe6e6e6, fg_dim: 0xa0a0a0, fg_faint: 0x626262, accent: 0xff8a1e,
+                 fg: 0xe6e6e6, fg_dim: 0xa0a0a0, fg_faint: 0x707070, accent: 0xff8a1e,
                  red: 0xe05858, green: 0x90d060, yellow: 0xf0d050, blue: 0x60a8f0, purple: 0xb080f0,
                  aqua: 0x50d0c0, orange: 0xff8a1e),
     ),
@@ -424,6 +424,35 @@ mod tests {
                 assert!(p.slot(slot).is_some(), "{name}.{slot}");
             }
             assert_ne!(p.bg, p.fg, "{name}");
+        }
+    }
+
+    /// WCAG's contrast ratio, 1 to 21.
+    fn contrast(a: u32, b: u32) -> f32 {
+        let luminance = |color: u32| {
+            [(16, 0.2126), (8, 0.7152), (0, 0.0722)].iter().fold(0.0, |sum, (shift, weight)| {
+                let value = ((color >> shift) & 0xFF) as f32 / 255.0;
+                sum + weight * if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
+            })
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn text_stands_out_in_every_builtin() {
+        for (name, p) in BUILTIN {
+            // Even the faintest text carries meaning: labels, times, keys.
+            for (what, text, under) in [
+                ("fg_faint on bg", p.fg_faint, p.bg),
+                ("fg_faint on bg_alt", p.fg_faint, p.bg_alt),
+                ("fg_dim on bg_alt", p.fg_dim, p.bg_alt),
+                ("fg on bg_hover", p.fg, p.bg_hover),
+                ("fg on bg_sel", p.fg, p.bg_sel),
+            ] {
+                let ratio = contrast(text, under);
+                assert!(ratio >= 3.0, "{name}: {what} is {ratio:.1}");
+            }
         }
     }
 
