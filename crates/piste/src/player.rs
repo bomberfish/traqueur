@@ -2360,7 +2360,9 @@ impl Player {
                     .and_then(|state| state.ft.global)
                     .filter(|_| voice.foreground)
                     .map_or((global * 64.0).round() as i64, |global| global as i64 / 2);
-                let level = (envelope * voice.volume.clamp(0, 64) as i64 * (fade.max(0) as i64 / 2)) >> 18;
+                let held = self.channels.get(voice.channel).and_then(|state| state.ft.held).filter(|_| voice.foreground);
+                let volume = held.unwrap_or(voice.volume as i32).clamp(0, 64);
+                let level = (envelope * volume as i64 * (fade.max(0) as i64 / 2)) >> 18;
                 let level = (level * global) >> 7;
                 (level - 1).max(0) as f32 / 256.0
             } else {
@@ -2425,9 +2427,10 @@ impl Player {
             // envelope or a slide makes, is spread over the whole tick.
             let sounding = voice.gains.target_left != 0.0 || voice.gains.target_right != 0.0;
             let quick = voice.foreground && self.channels.get(voice.channel).is_some_and(|state| state.ft.quick);
-            // (FastTracker 2 spreads a fall to silence over the tick too.)
+            // (FastTracker 2 spreads a fall to silence, or a rise from it,
+            // over the tick too.)
             let aimed = left != 0.0 || right != 0.0 || (latching && !voice.dying && voice.foreground);
-            if module.format == Format::Xm && self.ramping && !voice.fresh && !quick && sounding && aimed {
+            if module.format == Format::Xm && self.ramping && !voice.fresh && !quick && (sounding || latching) && aimed {
                 ramp = ramp.max(tick_frames);
             }
             let started = voice.fresh;
@@ -2550,6 +2553,7 @@ impl GlobalLatch {
         let state = &player.channels[channel];
         if self.changed_at.is_some() || state.ft.global.is_none() || player.fasttracker_touched(song, channel) {
             player.channels[channel].ft.global = Some(player.global_volume);
+            player.channels[channel].ft.held = None;
         }
     }
 
