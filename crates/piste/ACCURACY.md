@@ -190,6 +190,7 @@ windows over about the first half minute.
 | MultiTracker 1.01b, Gravis Ultrasound | 15 | 0.570 to 0.978 |
 | Scream Tracker 2.3, Sound Blaster at 15,909 Hz | 24 | 0.695 to 0.976 |
 | X-Tracker 1.03, Gravis Ultrasound | 23 | 0.837 to 0.998 |
+| PolyTracker 2.03, Gravis Ultrasound | 25 | 0.469 to 0.920 |
 
 FastTracker 2.09 is also compared sample by sample, with the emulator's mixer
 set to its 44,000 Hz and the emulator's own filters undone. That explains the
@@ -463,6 +464,53 @@ What remains:
   of 90 taken from Modland none was older. Nor was the Sound Blaster driver
   tried;
 - samples kept in a library beside the song are silent, with a warning.
+
+### PolyTracker
+
+PolyTracker 2.03, which saved all 101 of Modland's songs, plays on a Gravis
+Ultrasound only. Its player was read in full from memory, and 26 songs picked
+at random were recorded from their start for 48 seconds, with four small ones
+that go through its rarer effects. (One of the 26 is left out: it has 3 MB of
+samples, and the card held 1.) The mean went from 0.413 to 0.677. That is lower
+than for other trackers, for a reason that is known: its ticks start on the
+PC's timer, 150 times a second, and where the first falls is chance. The same
+recordings average 0.777 when each is given the start that suits it best, out
+of 22 tried; piste always takes the middle. The notes keep step to the end of
+every one either way. The small songs average 0.96 to 0.99, from 0.36 to 0.66.
+
+Heard in the small songs, as well as read:
+
+- A tick lasts a whole number of 150ths of a second, so at most tempos they
+  are uneven.
+- `E5x`, and the note slides `13` to `16`, play a semitone higher than asked.
+- `Exx` and `Fxx` share a memory, and the three volume slides another. Vibrato
+  moves on the first tick too, and its place in the wave is never reset.
+- `11` changes the volume in even steps where Scream Tracker's doubles.
+- `EDx` starts its note a tick earlier than elsewhere, so 0 and 1 are no delay.
+- `ECx` only takes the volume to 0: a volume on the next row brings the sound
+  back, and many songs gate their chords that way. piste ended the note.
+- A change of main volume reaches the channels before it only when they next
+  change their own.
+- `17` starts a sample backwards on every tick. An empty sample leaves the last
+  one sounding.
+- `Dxx` is in hexadecimal, and does nothing on a pattern's last row. All
+  channels share one loop, which from the last row goes to the next pattern. A
+  break past row 63 plays one empty row.
+- To start a note it first ramps the channel's last one down, and waits for
+  that. So the more notes start at once, the later the last of them.
+
+Read, but not picked out in a recording: offsets count bytes in 16-bit samples
+too.
+
+What remains:
+
+- how long a start takes beside its ramp. piste takes 60 millionths of a
+  second, from the number of times the card is addressed; it is an estimate.
+  The recordings cannot tell: in DOSBox-X a ramp ends on the next thousandth of
+  a second, so there two notes started together are 1.000 ms apart at any
+  speed of PC. With that copied, they match the small song exactly;
+- a stopped voice holds its last value, as a step in the output. piste ends it;
+- sounds a card with less memory would have had to leave out.
 
 ### Future Composer
 

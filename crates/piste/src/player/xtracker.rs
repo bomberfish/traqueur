@@ -724,7 +724,7 @@ impl Player {
         }
         if start && self.voices[channel].active {
             let ahead = (late.ceil() - late) * self.xt_increment(&self.voices[channel]) as f64;
-            self.voices[channel].wait = late.ceil() as u32;
+            self.voices[channel].late = late.ceil() as u32;
             self.voices[channel].cursor.position += ahead as u64;
         }
     }

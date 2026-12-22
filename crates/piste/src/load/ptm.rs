@@ -1,9 +1,11 @@
 //! PolyTracker `.ptm` files.
 //!
 //! The layout follows S3M's, the effects ProTracker's with a few more.
-//! Sample data is delta-coded byte by byte, also in 16-bit samples.
+//! Sample data is delta-coded byte by byte, also in 16-bit samples. Effects
+//! are written in Impulse Tracker's letters, which is how libopenmpt shows
+//! them; [`crate::player`] has a way of its own with them, PolyTracker's.
 
-use crate::load::common::{Cmd, Event, Grid, MAX_PADDING, Rules, mod_effect, orders};
+use crate::load::common::{Cmd, Event, Grid, MAX_PADDING, Rules, orders};
 use crate::load::reader::{LoadError, Reader, Result, decode_text};
 use crate::module::{ChannelSetting, Format, Loop, LoopKind, Module, NOTE_CUT, NOTE_NONE, Sample};
 
@@ -34,6 +36,57 @@ fn decode(bytes: &[u8], bits16: bool, frames: usize, padding: &mut usize) -> Vec
     }
     data.resize(decoded, 0);
     data
+}
+
+/// An effect as it is written for the player. What did nothing in
+/// PolyTracker is nothing.
+fn effect(command: u8, param: u8) -> (Cmd, u8) {
+    let low = param & 15;
+    match command {
+        0 if param != 0 => (Cmd::Arpeggio, param),
+        1 => (Cmd::PortaUp, param),
+        2 => (Cmd::PortaDown, param),
+        3 => (Cmd::TonePorta, param),
+        4 => (Cmd::Vibrato, param),
+        5 => (Cmd::TonePortaVol, param),
+        6 => (Cmd::VibratoVol, param),
+        7 => (Cmd::Tremolo, param),
+        // From 0 to 128, in the card's sixteen steps.
+        8 => (Cmd::S3mEx, 0x80 | ((param >> 3).max(1) - 1) & 15),
+        9 => (Cmd::Offset, param),
+        0xA => (Cmd::VolumeSlide, param),
+        0xB => (Cmd::Jump, param),
+        0xC => (Cmd::Volume, param),
+        0xD => (Cmd::Break, param),
+        0xE => match param >> 4 {
+            1 => (Cmd::PortaUp, 0xF0 | low),
+            2 => (Cmd::PortaDown, 0xF0 | low),
+            4 if low < 4 => (Cmd::S3mEx, 0x30 | low),
+            // Its middle is 8.
+            5 => (Cmd::S3mEx, 0x20 | low ^ 8),
+            6 => (Cmd::S3mEx, 0xB0 | low),
+            7 if low < 4 => (Cmd::S3mEx, 0x40 | low),
+            8 => (Cmd::S3mEx, param),
+            9 if low != 0 => (Cmd::Retrig, low),
+            0xA if low != 0 => (Cmd::VolumeSlide, low << 4 | 15),
+            0xB if low != 0 => (Cmd::VolumeSlide, 0xF0 | low.min(14)),
+            0xC if low != 0 => (Cmd::S3mEx, param),
+            0xD | 0xE => (Cmd::S3mEx, param),
+            _ => (Cmd::None, 0),
+        },
+        0xF if param > 0x20 => (Cmd::Tempo, param),
+        0xF if param != 0 => (Cmd::Speed, param),
+        0x10 => (Cmd::GlobalVolume, param.min(64) * 2),
+        0x11 => (Cmd::Retrig, param),
+        0x12 => (Cmd::FineVibrato, param),
+        // Note slides, without and with retrigger.
+        0x13 => (Cmd::NoteSlideUp, param),
+        0x14 => (Cmd::NoteSlideDown, param),
+        0x15 => (Cmd::NoteSlideUpRetrig, param),
+        0x16 => (Cmd::NoteSlideDownRetrig, param),
+        0x17 => (Cmd::ReverseOffset, param),
+        _ => (Cmd::None, 0),
+    }
 }
 
 pub fn load(data: &[u8]) -> Result<Module> {
@@ -86,11 +139,10 @@ pub fn load(data: &[u8]) -> Result<Module> {
     module.orders = orders(&order_bytes[..order_count], Some(0xFF), Some(0xFE));
     module.channel_settings = pans[..channels]
         .iter()
-        .map(|pan| ChannelSetting { pan: ((pan & 0x0F) << 4) + 4, ..ChannelSetting::default() })
+        .map(|pan| ChannelSetting { pan: (pan & 0x0F) * 17, ..ChannelSetting::default() })
         .collect();
 
     let mut padding = MAX_PADDING;
-    let mut bits16 = Vec::with_capacity(sample_count);
     for _ in 0..sample_count {
         let mut header = Reader::new(reader.bytes(SAMPLE_HEADER_LENGTH)?);
         let mut sample = Sample { global_volume: 64, ..Sample::default() };
@@ -107,11 +159,11 @@ pub fn load(data: &[u8]) -> Result<Module> {
         header.skip(14)?;
         sample.name = header.string(28)?;
         let wide = flags & 0x10 != 0 && flags & 3 == 1;
-        bits16.push(wide);
+        sample.bits16 = wide;
         if flags & 3 == 1 {
-            if loop_end > loop_start {
-                loop_end -= 1;
-            }
+            // The card is told both ends a byte early, but for a 0.
+            loop_start = loop_start.saturating_sub(1);
+            loop_end = loop_end.saturating_sub(1);
             if wide {
                 length /= 2;
                 loop_start /= 2;
@@ -157,37 +209,13 @@ pub fn load(data: &[u8]) -> Result<Module> {
                 }
                 if what & 0x40 != 0 {
                     let (command, param) = pair(&mut source);
-                    (event.cmd, event.param) = match command {
-                        0x00..=0x0F => mod_effect(command, param),
-                        0x10 => (Cmd::GlobalVolume, param),
-                        0x11 => (Cmd::Retrig, param),
-                        0x12 => (Cmd::FineVibrato, param),
-                        // Note slides, without and with retrigger.
-                        0x13 => (Cmd::NoteSlideUp, param),
-                        0x14 => (Cmd::NoteSlideDown, param),
-                        0x15 => (Cmd::NoteSlideUpRetrig, param),
-                        0x16 => (Cmd::NoteSlideDownRetrig, param),
-                        0x17 => (Cmd::ReverseOffset, param),
-                        _ => (Cmd::None, 0),
-                    };
-                    match event.cmd {
-                        Cmd::Panning => {
-                            (event.cmd, event.param) = (Cmd::S3mEx, 0x80 | ((event.param >> 3).max(1) - 1) & 0x0F)
-                        }
-                        Cmd::GlobalVolume => event.param = event.param.min(0x40) * 2,
-                        // Offsets count bytes, also in 16-bit samples.
-                        Cmd::Offset | Cmd::ReverseOffset => {
-                            let wide = (event.instrument as usize).checked_sub(1).and_then(|index| bits16.get(index));
-                            if wide == Some(&true) {
-                                event.param /= 2;
-                            }
-                        }
-                        Cmd::None => event.param = 0,
-                        _ => {}
-                    }
+                    (event.cmd, event.param) = effect(command, param);
                 }
                 if what & 0x80 != 0 {
-                    event.set_volume(source.u8().unwrap_or(0));
+                    let volume = source.u8().unwrap_or(0);
+                    if volume < 128 {
+                        event.set_volume(volume);
+                    }
                 }
             }
         }
@@ -269,7 +297,7 @@ mod tests {
         assert_eq!(module.tracker, "PolyTracker 2.03");
         assert_eq!(module.title, "demo");
         assert_eq!(module.orders, vec![0]);
-        assert_eq!((module.channel_settings[0].pan, module.channel_settings[1].pan), (0x74, 0xF4));
+        assert_eq!((module.channel_settings[0].pan, module.channel_settings[1].pan), (0x77, 0xFF));
         let cells = &module.patterns[0].cells;
         assert_eq!(cells.len(), 128);
         let cell = cells[0];
@@ -278,17 +306,34 @@ mod tests {
         assert_eq!((cell.effect, cell.param), (19, 0x87));
         // Global volume 0x30 on Impulse Tracker's scale.
         assert_eq!((cells[1].effect, cells[1].param), (22, 0x60));
-        // The offset is halved for the 16-bit sample.
-        assert_eq!((cells[2].note, cells[2].effect, cells[2].param), (62, 15, 0x08));
+        // The offset is in bytes, which the player knows.
+        assert_eq!((cells[2].note, cells[2].effect, cells[2].param), (62, 15, 0x10));
+        assert!(!module.samples[0].bits16 && module.samples[1].bits16);
 
         let sample = &module.samples[0];
         assert_eq!((sample.name.as_str(), sample.filename.as_str()), ("sample", "file.smp"));
         assert_eq!(sample.data, vec![0x100, 0x200, 0x300, 0x400]);
         assert_eq!((sample.volume, sample.c5_speed), (40, 8362));
-        assert_eq!(sample.loop_, Loop { kind: LoopKind::Forward, start: 1, end: 3 });
+        assert_eq!(sample.loop_, Loop { kind: LoopKind::Forward, start: 0, end: 3 });
         let sample = &module.samples[1];
         assert_eq!(sample.data, vec![0x0100, 0x0302, 0x0504, 0x0706]);
         assert_eq!(sample.loop_, Loop::default());
+    }
+
+    #[test]
+    fn effects_that_do_nothing_are_dropped() {
+        assert_eq!(effect(0, 0), (Cmd::None, 0));
+        assert_eq!(effect(0xE, 0x00), (Cmd::None, 0));
+        assert_eq!(effect(0xE, 0x35), (Cmd::None, 0));
+        assert_eq!(effect(0xE, 0x47), (Cmd::None, 0));
+        assert_eq!(effect(0xF, 0), (Cmd::None, 0));
+        assert_eq!(effect(0x18, 1), (Cmd::None, 0));
+        // 32 is still a speed, and a break's row is not in decimal.
+        assert_eq!(effect(0xF, 0x20), (Cmd::Speed, 0x20));
+        assert_eq!(effect(0xF, 0x21), (Cmd::Tempo, 0x21));
+        assert_eq!(effect(0xD, 0x20), (Cmd::Break, 0x20));
+        assert_eq!(effect(8, 0x80), (Cmd::S3mEx, 0x8F));
+        assert_eq!(effect(8, 0), (Cmd::S3mEx, 0x80));
     }
 
     #[test]

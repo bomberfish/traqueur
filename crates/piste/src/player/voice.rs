@@ -160,8 +160,8 @@ pub(super) struct Voice {
     pub reached: u64,
     /// The volume it was last set to there, 0 to 64.
     pub volume_set: u8,
-    /// Frames until it starts to sound.
-    pub wait: u32,
+    /// Frames until it starts to sound (X-Tracker).
+    pub late: u32,
     /// The card's own volume an X-Tracker track's voice was last sent to.
     pub card_volume: u16,
     /// Scream Tracker's note cut: the voice stands still until its pitch
@@ -184,6 +184,9 @@ pub(super) struct Voice {
     /// counts it, before any muting: macros can send it (`u`).
     pub final_volume: u8,
     pub pattern_note: u8,
+    /// Frames until what the tick has for it happens: until then a new note
+    /// is silent, and one that is ending goes on as it was (PolyTracker).
+    pub wait: u32,
     /// Playing the sample's sustain layout.
     pub in_sustain: bool,
     /// Which way it plays the sample.
@@ -259,6 +262,17 @@ pub(super) struct Voice {
 }
 
 impl Voice {
+    /// Counts off some frames of its wait, which is no shorter unless over.
+    /// Returns whether they were waited.
+    #[inline]
+    pub fn wait_for(&mut self, frames: usize) -> bool {
+        if self.wait == 0 {
+            return false;
+        }
+        self.wait = self.wait.saturating_sub(frames as u32);
+        true
+    }
+
     /// Past its sample's end, going round the silence ProTracker leaves the
     /// chip on.
     pub fn resting(&self) -> bool {

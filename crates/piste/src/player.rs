@@ -12,6 +12,7 @@ mod echo;
 mod effects;
 mod fasttracker;
 mod impulse;
+mod polytracker;
 mod protracker;
 mod screamtracker;
 mod screamtracker2;
@@ -207,6 +208,8 @@ struct Channel {
     st2: screamtracker2::State,
     /// ...and X-Tracker.
     xt: xtracker::State,
+    /// ...and PolyTracker.
+    poly: polytracker::State,
     /// ...which a vibrato or a tone portamento takes up from its second
     /// tick, the first still playing the arpeggio's.
     st3_restore_due: bool,
@@ -251,6 +254,12 @@ struct Channel {
     ft: fasttracker::State,
     /// Level for the interface's meters.
     level: [f32; 2],
+}
+
+/// Whether the song's tracker has a player of its own here, which hands its
+/// voices their pitches and levels.
+fn own_way(module: &Module) -> bool {
+    multitracker::made(module) || screamtracker2::made(module) || polytracker::made(module)
 }
 
 /// Whether any of a module's effects play samples backwards, so that its
@@ -357,6 +366,8 @@ pub struct Player {
     st2: screamtracker2::Clock,
     /// X-Tracker's time, for its songs.
     xt: xtracker::Clock,
+    /// PolyTracker's in another.
+    poly: polytracker::Clock,
     /// Samples ProTracker's `EFx` has changed, as they now are.
     inverted: Vec<(usize, Vec<i16>)>,
     /// Where the row after this one is, as things stand.
@@ -570,6 +581,7 @@ impl Player {
             multi: Default::default(),
             st2: Default::default(),
             xt: Default::default(),
+            poly: Default::default(),
             inverted: Vec::new(),
             next_order: 0,
             next_row: 0,
@@ -916,6 +928,7 @@ impl Player {
             multi: self.multi.clone(),
             st2: self.st2.clone(),
             xt: self.xt.clone(),
+            poly: self.poly.clone(),
             inverted: self.inverted.clone(),
             next_order: self.next_order,
             next_row: self.next_row,
@@ -971,6 +984,7 @@ impl Player {
         loop {
             let count = self.frames_to_wave_change(song, frames);
             let count = self.frames_to_swap(song, count);
+            let count = self.poly_frames_to_start(count);
             self.advance_voices(count as u64);
             self.swap_samples(song, count);
             self.change_waves(song, count);
@@ -1070,6 +1084,9 @@ impl Player {
                 channel.asked_note = 1;
             }
         }
+        if polytracker::made(module) {
+            self.poly_reset(module);
+        }
         self.voices = (0..module.channels + BACKGROUND_VOICES).map(|_| Voice::default()).collect();
         if module.format == Format::Xm {
             // A FastTracker channel's voice is the channel's for good.
@@ -1092,7 +1109,7 @@ impl Player {
                 Some(pattern) if (pattern as usize) < module.patterns.len() => {
                     self.pattern = pattern as usize;
                     // (Scream Tracker can break to a row past the end.)
-                    if self.row >= module.patterns[self.pattern].rows && !screamtracker::made(module) {
+                    if self.row >= module.patterns[self.pattern].rows && !screamtracker::made(module) && !polytracker::made(module) {
                         self.row = 0;
                     }
                     return true;
@@ -1166,6 +1183,7 @@ impl Player {
             // A synthetic voice changing waveform ends the chunk there.
             let count = self.frames_to_wave_change(&song, count);
             let count = self.frames_to_swap(&song, count);
+            let count = self.poly_frames_to_start(count);
             self.mix(&song, &mut left[produced..produced + count], &mut right[produced..produced + count], taps.as_deref_mut(), produced, frames);
             if let Some(adlib) = self.adlib.as_deref_mut().filter(|adlib| adlib.used) {
                 // Scream Tracker mixes the samples lower to make room for
@@ -1214,13 +1232,21 @@ impl Player {
         let paula = self.amiga != Amiga::Off && song.module.amiga;
         let scratch = &mut self.scratch[..count];
         for voice in self.voices.iter_mut().filter(|voice| voice.active) {
+            let held = voice.wait_for(count).then_some(voice.gains);
+            if held.is_some() && !voice.dying {
+                continue;
+            }
+            if held.is_some() {
+                voice.gains.ramp = 0;
+                (voice.gains.target_left, voice.gains.target_right) = (voice.gains.left, voice.gains.right);
+            }
             let Some(prepared) = song.waves.get(voice.sample) else {
                 voice.active = false;
                 continue;
             };
             let wave = prepared.wave(voice.in_sustain, voice.layout);
-            let wait = (voice.wait as usize).min(count);
-            voice.wait -= wait as u32;
+            let wait = (voice.late as usize).min(count);
+            voice.late -= wait as u32;
             let (count, scratch) = (count - wait, &mut scratch[wait..]);
             if count == 0 {
                 continue;
@@ -1319,6 +1345,7 @@ impl Player {
             if produced < count {
                 voice.active = false;
             }
+            voice.gains = held.unwrap_or(voice.gains);
         }
         if let Some(echo) = self.echo.as_mut() {
             echo.process(self.rate, left, right);
@@ -1330,6 +1357,9 @@ impl Player {
         let song = self.song.clone();
         let paula = self.amiga != Amiga::Off && song.module.amiga;
         for voice in self.voices.iter_mut().filter(|voice| voice.active) {
+            if voice.wait_for(frames as usize) && !voice.dying {
+                continue;
+            }
             if let Some(block) = voice.block.as_mut().filter(|_| paula) {
                 voice.paula.advance_blocks(block, voice.next_block, &mut voice.cursor, frames);
                 voice.sample = block.sample.unwrap_or(voice.sample);
@@ -1340,8 +1370,8 @@ impl Player {
                 continue;
             };
             let wave = prepared.wave(voice.in_sustain, voice.layout);
-            let wait = (voice.wait as u64).min(frames);
-            voice.wait -= wait as u32;
+            let wait = (voice.late as u64).min(frames);
+            voice.late -= wait as u32;
             let frames = frames - wait;
             // Gains jump straight to where they were heading.
             voice.gains.left = voice.gains.target_left;
@@ -1383,6 +1413,9 @@ impl Player {
         }
         if xtracker::made(module) {
             return self.xt_tick(&song);
+        }
+        if polytracker::made(module) {
+            return self.poly_tick(&song);
         }
         self.scream_random = ((self.scream_random as u32 * 0xCDEF) >> 16).wrapping_add(0x1727) as u16;
         if !self.row_started {
@@ -2897,6 +2930,7 @@ impl Player {
             let own = voice.foreground && voice.channel < self.channels.len();
             let (multi, st2) = (own && multitracker::made(module), own && screamtracker2::made(module));
             let xt = xtracker::made(module) && (voice.channel < self.channels.len());
+            let poly = own && polytracker::made(module);
             voice.cursor.increment = if voice.halted.is_some() {
                 0
             } else if xt {
@@ -2905,10 +2939,12 @@ impl Player {
                 self.multi_increment(song, &voice)
             } else if st2 {
                 self.st2_increment(song, &voice)
-            } else if voice.dying && !voice.foreground && (fasttracker::own(module) || multitracker::made(module) || screamtracker2::made(module)) {
+            } else if poly {
+                self.poly_increment(&voice)
+            } else if voice.dying && !voice.foreground && (fasttracker::own(module) || own_way(module)) {
                 // FastTracker 2 lets a note it has stopped fade out at the
-                // pitch it had. (MultiTracker's and Scream Tracker 2's are
-                // given no other.)
+                // pitch it had. (The trackers with a way of their own have
+                // given it no other.)
                 voice.cursor.increment
             } else if let (true, Some(mix_rate)) = (scream && period >= 1.0 && self.pitch_factor == 1.0, module.mix_rate) {
                 // Scream Tracker's from a frequency in whole hertz, its
@@ -3001,6 +3037,8 @@ impl Player {
                 self.st2_level(voice.channel)
             } else if xt && own {
                 self.xt_level(voice.channel)
+            } else if poly {
+                self.poly_level(voice.channel)
             } else {
                 level
             };
@@ -3038,7 +3076,7 @@ impl Player {
                 pan = (pan + envelope_pan * room / 32).clamp(0, 255);
             }
             // (All the way to a side is all the way.)
-            let pan = if module.fixed_panning && pan == 255 { 256 } else { pan };
+            let pan = if (module.fixed_panning || poly) && pan == 255 { 256 } else { pan };
             let position = (0.5 + (pan as f32 - 128.0) / 256.0 * separation).clamp(0.0, 1.0);
             let (pan_left, pan_right) = match module.pan_law {
                 // FastTracker keeps power constant across the field.
@@ -3052,7 +3090,7 @@ impl Player {
                 left = amplitude * 0.5;
                 right = -amplitude * 0.5;
             }
-            if module.format == Format::It && !self.quirks.has(Quirk::ModPlugLevels) && module.mix_volume > 0 && level > 0.0 {
+            if module.format == Format::It && !own_way(module) && !self.quirks.has(Quirk::ModPlugLevels) && module.mix_volume > 0 && level > 0.0 {
                 // Impulse Tracker works out each side's volume in whole
                 // steps, (pan * mix volume * volume) >> 14 out of 16384, so a
                 // voice faded almost to nothing falls silent on a side.
@@ -3095,6 +3133,9 @@ impl Player {
             }
             if xt {
                 (left, right) = self.xt_gains(&mut voice, silenced, separation, master / 32768.0);
+            }
+            if self.ramping && polytracker::made(module) {
+                self.poly_ramp(&mut voice, silenced, (left, right));
             }
             let mut ramp = if voice.fresh { ramp_fresh } else { ramp_normal };
             // FastTracker: a change from one level to another, as an

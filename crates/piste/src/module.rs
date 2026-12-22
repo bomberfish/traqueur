@@ -216,6 +216,9 @@ pub struct Sample {
     /// The right channel of a stereo sample, as long as `data`; empty for
     /// a mono sample.
     pub right: Vec<i16>,
+    /// The file has it in 16 bits, in a format whose sample offsets count
+    /// bytes (PolyTracker).
+    pub bits16: bool,
     pub loop_: Loop,
     /// IT's sustain loop, held until the key is released.
     pub sustain: Loop,

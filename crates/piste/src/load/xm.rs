@@ -600,6 +600,7 @@ fn convert_sample(
         filename: String::new(),
         data,
         right,
+        bits16: false,
         loop_,
         sustain: Loop::default(),
         c5_speed: (8363.0 * pitch.exp2()).round() as u32,
