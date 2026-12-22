@@ -7,6 +7,23 @@ safe Rust.
 Built with [GPUI](https://www.gpui.rs). Runs on macOS, Linux (Wayland and
 X11) and Windows.
 
+## Status
+
+Not finished yet: it plays music well, but there has been no release, and
+parts of it are still changing.
+
+- There are no downloads: build it from source, as below.
+- Linux, Windows and the browser version get far less testing than macOS.
+- Settings, their file and piste's API can still change without notice.
+- Playback is closest to the original for ProTracker, FastTracker 2,
+  Impulse Tracker and Scream Tracker 3 files. Songs from the Amiga's older
+  trackers (SoundTracker, NoiseTracker, StarTrekker) do not all play by
+  their own tracker's rules yet, and StarTrekker's synthesised instruments
+  are missing. [ACCURACY.md](crates/piste/ACCURACY.md) has the measurements.
+
+If a song sounds wrong, an issue naming the file and the tracker it was
+made in helps a great deal.
+
 ## Building
 
 ```sh
@@ -65,9 +82,11 @@ open too.
 Files packed with PowerPacker, XPK (SQSH) or MMCMP are unpacked on the
 way in. Formats are recognised by content, not by file name.
 
-Playback is checked against libopenmpt, file by file: the same rows at
-the same moments, and the same sound. Nothing of libopenmpt is linked or
-shipped; it is the yardstick during development, no more.
+Playback is checked against ports and clones of the original trackers
+where there are any (ProTracker, FastTracker 2, Scream Tracker 3, Impulse
+Tracker), and against libopenmpt for the rest. None of them is linked or
+shipped, though piste has learnt a good deal from their source: see
+[THIRD-PARTY.md](crates/piste/THIRD-PARTY.md).
 
 ### Tracker quirks
 
@@ -91,12 +110,12 @@ interpolation). The LED filter follows the music's `E0x` commands.
 ## Using it
 
 Drop files or folders on the window, or open them with the keys below.
-Click a channel's oscilloscope or header to mute it, alt-click to solo.
+Click a channel's oscilloscope or header to mute it, right-click to solo.
 Drag on the overview strip to seek and on the volume bar to set the
 level. Click a sample or instrument in the details pane to hear it.
 
 Right-click for a menu about what is there: playlist entries and the space
-around them, the song's title, the oscilloscopes, the pattern view, the
+around them, the song's title, the rows of the pattern view, the
 details pane, the meters and the recent list. These are the system's own
 menus on macOS and Windows and drawn by traqueur elsewhere
 (`ui.context_menus = "gpui"` draws them everywhere).
@@ -301,7 +320,9 @@ out.mp4 [h264|hevc|prores] [WxH] [fps]` exports a video without the app.
 ## Licence
 
 MIT; see [LICENCE](LICENCE). The vendored copy of GPUI's macOS backend in
-`vendor/gpui_platform_macos` keeps its own Apache 2.0 licence. The audio
+`vendor/gpui_platform_macos` keeps its own Apache 2.0 licence. piste has
+code ported from other players, whose notices are in
+[crates/piste/THIRD-PARTY.md](crates/piste/THIRD-PARTY.md). The audio
 encoders have licences of their own, summarised in
 [crates/piste/EXPORT-LICENCES.md](crates/piste/EXPORT-LICENCES.md); AAC
 in particular comes with no patent licence.
