@@ -3,9 +3,15 @@
 //! leave that to GTK/Qt), and nor has a browser page, so [`AVAILABLE`] is
 //! false there and the app draws its own.
 //!
-//! [`popup`] runs the platform's menu loop and blocks until the menu closes.
-//! Call it from a spawned task, not from inside an event handler, so GPUI's
-//! state isn't borrowed while the platform pumps events.
+//! A platform menu runs an event loop of its own until it closes. Call
+//! [`popup`] from a spawned task, not from inside an event handler, so GPUI's
+//! state isn't borrowed while that loop pumps events.
+//!
+//! On macOS GPUI's tasks are blocks on the main dispatch queue, which does
+//! not start another block until the one running is done, whatever loops run
+//! inside it: a menu opened from one would hold up every other task, and
+//! drawing with them. So there the menu opens from the run loop itself, and
+//! the task waits for its result.
 
 use gpui::{Keystroke, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -48,8 +54,11 @@ impl Anchor {
 }
 
 /// Shows `entries` at the anchor and returns the index chosen, if any.
-pub fn popup(anchor: Anchor, entries: &[Entry]) -> Option<usize> {
-    platform::popup(anchor, entries)
+pub async fn popup(anchor: Anchor, entries: Vec<Entry>) -> Option<usize> {
+    #[cfg(target_os = "macos")]
+    return platform::popup_from_run_loop(anchor, entries).await.ok().flatten();
+    #[cfg(not(target_os = "macos"))]
+    platform::popup(anchor, &entries)
 }
 
 #[cfg(target_os = "macos")]
@@ -59,6 +68,8 @@ mod platform {
     use objc2::rc::autoreleasepool;
     use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
     use objc2::{class, msg_send, sel};
+    use futures::channel::oneshot;
+    use std::cell::RefCell;
     use std::ffi::CString;
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicIsize, Ordering};
@@ -101,15 +112,51 @@ mod platform {
         }
     }
 
-    /// A tiny `NSObject` subclass that receives the items' action.
+    struct Request {
+        anchor: Anchor,
+        entries: Vec<Entry>,
+        done: oneshot::Sender<Option<usize>>,
+    }
+
+    thread_local! {
+        /// The menu to open when the run loop comes round (main thread only).
+        static WAITING: RefCell<Option<Request>> = const { RefCell::new(None) };
+    }
+
+    /// Opens the menu the next time the run loop comes round, by when the
+    /// caller's block on the main queue is over.
+    pub fn popup_from_run_loop(anchor: Anchor, entries: Vec<Entry>) -> oneshot::Receiver<Option<usize>> {
+        let (done, picked) = oneshot::channel();
+        WAITING.set(Some(Request { anchor, entries, done }));
+        // SAFETY: `traqueurShow:` takes one object, here none; the run loop
+        // retains the target until it has called it.
+        unsafe {
+            let target: *mut AnyObject = msg_send![target_class(), new];
+            let none: *mut AnyObject = std::ptr::null_mut();
+            let _: () = msg_send![target, performSelector: sel!(traqueurShow:), withObject: none, afterDelay: 0.0f64];
+            let _: () = msg_send![target, release];
+        }
+        picked
+    }
+
+    extern "C" fn show(_this: &AnyObject, _sel: Sel, _argument: *mut AnyObject) {
+        if let Some(Request { anchor, entries, done }) = WAITING.take() {
+            let _ = done.send(popup(anchor, &entries));
+        }
+    }
+
+    /// A tiny `NSObject` subclass that opens menus and receives their items'
+    /// action.
     fn target_class() -> &'static AnyClass {
         static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
         CLASS.get_or_init(|| {
             let mut builder = ClassBuilder::new(c"TraqueurMenuTarget", class!(NSObject))
                 .expect("TraqueurMenuTarget registered once");
-            // SAFETY: the signature matches `-(void)traqueurPick:(id)sender`.
+            // SAFETY: the signatures match `-(void)traqueurPick:(id)sender` and
+            // `-(void)traqueurShow:(id)argument`.
             unsafe {
                 builder.add_method(sel!(traqueurPick:), pick as extern "C" fn(_, _, _));
+                builder.add_method(sel!(traqueurShow:), show as extern "C" fn(_, _, _));
             }
             builder.register()
         })
@@ -134,7 +181,7 @@ mod platform {
         }
     }
 
-    pub fn popup(anchor: Anchor, entries: &[Entry]) -> Option<usize> {
+    fn popup(anchor: Anchor, entries: &[Entry]) -> Option<usize> {
         let view = anchor.handle as *mut AnyObject;
         if view.is_null() || entries.is_empty() {
             return None;

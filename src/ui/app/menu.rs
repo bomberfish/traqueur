@@ -125,11 +125,11 @@ impl Traqueur {
             self.context_menu = None;
             cx.notify();
             let this = cx.weak_entity();
-            // The platform menu loop holds up drawing for as long as it
-            // runs, so let a frame show what was just selected first. (A
-            // callback for the next frame runs before that frame is drawn,
-            // hence two.) The loop also pumps events, so run it from a task,
-            // while nothing of ours is borrowed.
+            // The platform's menu loop may hold up drawing for as long as it
+            // runs (not on macOS), so let a frame show what was just selected
+            // first. (A callback for the next frame runs before that frame is
+            // drawn, hence two.) The loop also pumps events, so run it from a
+            // task, while nothing of ours is borrowed.
             window.on_next_frame(move |window, _| {
                 window.on_next_frame(move |window, cx| {
                     window
@@ -143,7 +143,7 @@ impl Traqueur {
                                     separator: item.cmd.is_none(),
                                 })
                                 .collect();
-                            let picked = native_menu::popup(anchor, &entries);
+                            let picked = native_menu::popup(anchor, entries).await;
                             let cmd = picked.and_then(|index| items.get(index)).and_then(|item| item.cmd.clone());
                             if let Some(cmd) = cmd {
                                 let _ = this.update_in(cx, |this, window, cx| this.run_menu(cmd, window, cx));
