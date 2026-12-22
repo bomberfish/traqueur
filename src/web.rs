@@ -341,6 +341,23 @@ pub fn intake() -> UnboundedReceiver<Vec<PathBuf>> {
     receiver
 }
 
+/// Whether the page is out of sight, where the browser asks for no frames.
+pub fn is_hidden() -> bool {
+    web_sys::window().and_then(|window| window.document()).is_some_and(|document| document.hidden())
+}
+
+/// Whether the browser is built on Chromium, by the name it gives. (Chrome on
+/// iOS, which is Safari inside, calls itself `CriOS`.) Its folder picker is no
+/// sign of it: some Chromium browsers turn that off.
+pub fn is_chromium() -> bool {
+    thread_local! {
+        static CHROMIUM: bool = web_sys::window()
+            .and_then(|window| window.navigator().user_agent().ok())
+            .is_some_and(|name| name.contains("Chrome/") || name.contains("Chromium/"));
+    }
+    CHROMIUM.with(|chromium| *chromium)
+}
+
 fn click_chooser(which: usize) {
     CHOOSERS.with_borrow(|choosers| {
         if let Some(choosers) = choosers {
@@ -354,12 +371,21 @@ pub fn choose_files() {
     click_chooser(0);
 }
 
+/// Whether the browser lets a page read a folder where it is, rather than
+/// through an upload field.
+pub fn has_folder_picker() -> bool {
+    thread_local! {
+        static HAS: bool = web_sys::window().is_some_and(|window| {
+            js_sys::Reflect::has(&window, &"showDirectoryPicker".into()).unwrap_or(false)
+        });
+    }
+    HAS.with(|has| *has)
+}
+
 /// Asks for a folder to read. This has to be called while the page is
 /// handling a click or a key, or the browser refuses.
 pub fn choose_folder() {
-    let has_picker = web_sys::window()
-        .is_some_and(|window| js_sys::Reflect::has(&window, &"showDirectoryPicker".into()).unwrap_or(false));
-    if !has_picker {
+    if !has_folder_picker() {
         return click_chooser(1);
     }
     let picked = show_directory_picker();

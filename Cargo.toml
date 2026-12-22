@@ -72,10 +72,11 @@ wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 web-time = "1"
 web-sys = { version = "0.3", features = [
+    "Blob", "BlobPropertyBag", "HtmlAudioElement", "HtmlMediaElement", "Url",
     "DataTransfer", "DataTransferItem", "DataTransferItemList", "Document", "DragEvent", "Element", "Event",
     "EventTarget", "File", "FileList", "FileSystemDirectoryEntry", "FileSystemDirectoryHandle",
     "FileSystemDirectoryReader", "FileSystemEntry", "FileSystemFileEntry", "FileSystemFileHandle", "FileSystemHandle", "FileSystemHandleKind",
-    "HtmlElement", "HtmlInputElement", "Storage", "Window",
+    "HtmlElement", "HtmlInputElement", "Navigator", "Storage", "Window",
 ] }
 
 # GPUI's macOS backend with one change: frames follow displays faster than

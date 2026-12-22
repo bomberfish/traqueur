@@ -66,7 +66,8 @@ impl Traqueur {
             .child(
                 self.icon_chip(Icon::Folder, None, false, t)
                     .id("add-folder")
-                    .tooltip(tip("add a folder", Some(mod_key!("-shift-o")), None))
+                    .when(Self::folder_trouble().is_some(), |chip| chip.opacity(0.4))
+                    .tooltip(tip("add a folder", Some(mod_key!("-shift-o")), Self::folder_trouble()))
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.open_dialog(true, cx))),
             );
 

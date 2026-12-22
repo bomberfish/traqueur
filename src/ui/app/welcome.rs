@@ -301,8 +301,32 @@ impl Traqueur {
                             .child(div().text_color(t.fg_dim).truncate().child("tracker module player"))
                             .child(div().text_color(t.fg_faint).truncate().child(status)),
                     ),
-            )
-            .child(section("get started", t));
+            );
+        #[cfg(target_family = "wasm")]
+        if !crate::web::is_chromium() {
+            menu = menu.child(
+                div()
+                    .flex()
+                    .gap(t.ch)
+                    .pt(t.pad * 3.)
+                    .px(t.pad)
+                    .text_color(t.yellow)
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(t.ch * 2.)
+                            .h(t.row)
+                            .flex()
+                            .items_center()
+                            .child(icon(Icon::Warn, t.yellow, t.font_size)),
+                    )
+                    .child(div().flex_1().min_w_0().child(
+                        "traqueur may run poorly in this browser, and cannot open folders directly. \
+                         Chrome, Edge or another Chromium browser is recommended.",
+                    )),
+            );
+        }
+        menu = menu.child(section("get started", t));
         if !self.playlist.is_empty() {
             menu = menu.child(
                 item("welcome-play", Icon::Play, "play the playlist".into(), "space", t)
@@ -316,6 +340,9 @@ impl Traqueur {
             )
             .child(
                 item("welcome-folder", Icon::Folder, "open a folder...".into(), mod_key!("-shift-o"), t)
+                    .when_some(Self::folder_trouble(), |item, why| {
+                        item.opacity(0.4).tooltip(tip("open a folder", None, Some(why)))
+                    })
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.open_dialog(true, cx))),
             )
             .child(

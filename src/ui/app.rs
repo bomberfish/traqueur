@@ -571,6 +571,24 @@ impl Traqueur {
             .detach();
         }
 
+        // A page out of sight draws no frames, while its music and the
+        // browser's media controls go on: those are seen to from here.
+        #[cfg(target_family = "wasm")]
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(500)).await;
+                let seen_to = this.update(cx, |this, _| {
+                    if crate::web::is_hidden() {
+                        this.keep_up_unseen();
+                    }
+                });
+                if seen_to.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         // In a browser, files arrive from the page: chosen or dropped.
         #[cfg(target_family = "wasm")]
         {
@@ -1180,7 +1198,18 @@ impl Traqueur {
         }
         // Answer at once rather than on the next frame.
         self.media_told = None;
+        #[cfg(target_family = "wasm")]
+        if crate::web::is_hidden() {
+            self.keep_up_unseen();
+        }
         cx.notify();
+    }
+
+    /// What drawing a frame does besides drawing.
+    #[cfg(target_family = "wasm")]
+    fn keep_up_unseen(&mut self) {
+        self.sync();
+        self.tell_media();
     }
 
     /// Keeps the system's now-playing display in step: the song, and the
@@ -1721,6 +1750,19 @@ impl Traqueur {
         } else {
             crate::web::choose_files();
         }
+    }
+
+    /// What is in the way of opening a folder properly, if anything is: the
+    /// buttons for it are greyed out then, and say this.
+    pub(crate) fn folder_trouble() -> Option<&'static str> {
+        #[cfg(target_family = "wasm")]
+        if !crate::web::has_folder_picker() {
+            return Some(
+                "this browser does not give pages access to folders. It offers an upload field instead, \
+                 though nothing leaves your computer. Dropping a folder on the page works too.",
+            );
+        }
+        None
     }
 
     #[cfg(not(target_family = "wasm"))]
