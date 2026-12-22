@@ -24,8 +24,8 @@
 //! # Orders
 //!
 //! Every order of the file is kept, so order numbers match the file. An
-//! entry naming a pattern the file does not have becomes [`ORDER_SKIP`]:
-//! that is how libopenmpt plays it (FT2 itself would play 64 empty rows).
+//! entry naming a pattern the file does not have is left as it is: FT2 plays
+//! 64 empty rows for it, and the songs of other trackers pass over it.
 //!
 //! # Instruments and samples
 //!

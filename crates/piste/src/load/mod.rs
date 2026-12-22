@@ -76,7 +76,7 @@ fn settle_quirks(module: &mut Module) {
         Format::It => "it",
     };
     // (MO3 is a wrapping, not a format: what is inside keeps its ways.)
-    if module.type_name != native && module.type_name != "mo3" {
+    if module.type_name != native && module.type_name != "mo3" && !module.in_fasttracker() {
         module.quirks = Quirks::none();
     }
 }

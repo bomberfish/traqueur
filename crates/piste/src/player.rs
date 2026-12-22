@@ -2476,7 +2476,7 @@ impl Player {
                 // (FastTracker's is a plain addition to the period.)
                 period = if module.format == Format::Xm { period + vibrato } else { self.transpose(module, period, -vibrato / 64.0) };
                 // (And past its longest period FastTracker 2 stops the note.)
-                if module.format == Format::Xm && module.type_name == "xm" && !module.by_modplug() && (period as i64 as u16) >= 32000 {
+                if module.in_fasttracker() && module.type_name != "mo3" && !module.by_modplug() && (period as i64 as u16) >= 32000 {
                     period = 0.0;
                 }
             }
@@ -2512,8 +2512,7 @@ impl Player {
                 ((speed * 1_000_000) << (FRAC_BITS - 16)) / ((256 - constant) * self.rate as u64)
             } else if let (true, Some(card)) = (scream && period >= 1.0 && self.pitch_factor == 1.0, module.ultrasound) {
                 ultrasound::increment(card, period as u32, voice.fresh, self.rate)
-            } else if module.format == Format::Xm
-                && matches!(module.type_name.as_str(), "xm" | "mo3")
+            } else if module.in_fasttracker()
                 && !self.quirks.has(Quirk::ModPlugPeriods)
                 && self.pitch_factor == 1.0
             {

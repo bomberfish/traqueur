@@ -70,6 +70,15 @@ and a half, two
 have nothing to play, and the other three were made by OpenMPT or
 ModPlug Tracker, whose rules piste follows for them.
 
+MODs with the signatures FastTracker 2 gives more channels (`6CHN`, `8CHN`,
+`10CH` and so on) play by its rules too, since it plays a MOD as the song it
+would have made of it. Of 240 random ones with eight channels, 232 agree with
+ft2play on every tick in pitch and volume; the others are off by one to four
+ticks, where a sample has just run out. A real one at hand has the same
+waveform as ft2play's (1.000, libopenmpt: 0.819). One thing is not taken from
+FastTracker 2: it plays these MODs in mono, and piste keeps the channels to
+the left and right, as MODs have them.
+
 Songs Impulse Tracker saved are checked against it2play likewise, with
 linear and Amiga slides, "old effects", "compatible Gxx", envelopes,
 automatic vibrato, new-note actions and random volume and panning (its

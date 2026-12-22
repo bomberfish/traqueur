@@ -789,6 +789,12 @@ impl Module {
         }
     }
 
+    /// Whether the file is one FastTracker 2 had for its own: an XM, or a MOD
+    /// of the kind it saved, which it plays by the same rules.
+    pub(crate) fn in_fasttracker(&self) -> bool {
+        self.format == Format::Xm && matches!(self.type_name.as_str(), "xm" | "mo3" | "mod")
+    }
+
     /// The cell at `row`, `channel` of `pattern`, if all three exist.
     pub fn cell(&self, pattern: usize, row: usize, channel: usize) -> Option<&Cell> {
         let pattern = self.patterns.get(pattern)?;

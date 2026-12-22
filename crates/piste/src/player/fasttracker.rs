@@ -37,6 +37,8 @@ pub(super) struct State {
     /// The glide has come up to its note from below, and from now on is
     /// treated as coming down to it.
     glide_arrived: bool,
+    /// The song plays by FastTracker 2's rules to the letter.
+    exact: bool,
     /// FastTracker 2: which way glides move, settled when the glide's
     /// note comes (0 nowhere, 1 to longer periods, 2 to shorter).
     glide_way: u8,
@@ -101,7 +103,7 @@ pub(super) struct State {
 /// Whether the song plays by FastTracker 2's rules to the letter, rather
 /// than as OpenMPT or ModPlug Tracker, which made it, understood them.
 pub(super) fn exactly(module: &Module) -> bool {
-    module.format == Format::Xm && matches!(module.type_name.as_str(), "xm" | "mo3") && !module.by_modplug() && !module.by_openmpt()
+    module.in_fasttracker() && !module.by_modplug() && !module.by_openmpt()
 }
 
 /// Half a wave of FastTracker's vibrato and tremolo.
@@ -258,7 +260,7 @@ fn nearest_period(linear: bool, period: i32, finetune: i32, up: i32) -> i32 {
 /// clock, the remainder dropped. Only FastTracker's own files (and MO3's
 /// copies of them) count this way.
 pub(super) fn frequency(module: &Module, period: f64, quirks: Quirks, rate: u32) -> Option<f64> {
-    if module.format != Format::Xm || !matches!(module.type_name.as_str(), "xm" | "mo3") {
+    if !module.in_fasttracker() {
         return None;
     }
     // FastTracker's periods are whole and sixteen bits wide.
@@ -778,7 +780,8 @@ impl Player {
         }
 
         let state = &mut self.channels[channel];
-        state.ft.wraps = !module.by_modplug() && module.type_name == "xm";
+        state.ft.exact = exactly(module);
+        state.ft.wraps = !module.by_modplug() && module.in_fasttracker() && module.type_name != "mo3";
         // (FastTracker 2 counts afresh each time a row delay repeats the row.)
         let within = if exactly(module) { self.tick } else { ticks };
         match fx {
@@ -1575,9 +1578,11 @@ impl Player {
 
         let state = &mut self.channels[channel];
         if fasttracker && !glide {
-            state.ft.old = Some(sample.map_or((0, 128), |index| {
+            // (A MOD's samples have no panning; its channels do.)
+            let side = module.channel_settings.get(channel).map_or(128, |setting| setting.pan as i32);
+            state.ft.old = Some(sample.map_or((0, side), |index| {
                 let sample = &module.samples[index];
-                (sample.volume as i32, sample.panning.map_or(128, |pan| pan as i32))
+                (sample.volume as i32, sample.panning.map_or(side, |pan| pan as i32))
             }));
         }
         if !glide {
@@ -1804,7 +1809,7 @@ impl Player {
         if speed != 0 {
             state.ft.glide_speed = speed;
         }
-        if first || state.period == 0 || state.target_period == 0 {
+        if first || (!state.ft.exact && (state.period == 0 || state.target_period == 0)) {
             return;
         }
         let step = state.ft.glide_speed as i32 * 4;
@@ -2090,7 +2095,8 @@ fn slide_pitch(state: &mut super::Channel, amount: i32) {
 }
 
 fn move_pitch(state: &mut super::Channel, amount: i32) {
-    if state.period == 0 || amount == 0 {
+    // (FastTracker 2 slides a channel's pitch before it has had a note, too.)
+    if (state.period == 0 && !state.ft.exact) || amount == 0 {
         return;
     }
     if state.ft.wraps {

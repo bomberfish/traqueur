@@ -13,7 +13,7 @@
 use crate::load::reader::{LoadError, Pcm, Reader, Result};
 use crate::quirks::Quirk;
 use crate::module::{
-    Cell, ChannelSetting, Format, Loop, LoopKind, Module, ORDER_END, ORDER_SKIP, Pattern, Sample,
+    Cell, ChannelSetting, Format, Instrument, Loop, LoopKind, Module, ORDER_END, ORDER_SKIP, Pattern, Sample,
 };
 
 /// Finetune-0 periods for C-2 to B-8 in the unified note numbering: the
@@ -63,6 +63,69 @@ fn period_to_note(period: u16) -> u8 {
         _ => below,
     };
     (index + FIRST_NOTE) as u8
+}
+
+/// The signatures FastTracker 2 gives the MODs it saves, but for `M.K.`,
+/// which it shares with everyone.
+fn fasttracker_signature(magic: &[u8; 4]) -> bool {
+    match magic {
+        [b'2' | b'6' | b'8', b'C', b'H', b'N'] => true,
+        [b'1'..=b'3', ones, b'C', b'H'] => ones.is_ascii_digit() && ones % 2 == 0,
+        _ => false,
+    }
+}
+
+/// A pattern entry as FastTracker 2 reads it. A period between two notes is
+/// the higher one, and slides of nothing are dropped.
+fn decode_fasttracker_cell(raw: [u8; 4]) -> Cell {
+    let [b0, b1, b2, b3] = raw;
+    let period = (b0 as u16 & 0x0F) << 8 | b1 as u16;
+    let note = if period == 0 {
+        0
+    } else {
+        // Its table is this one with an octave more below, and 906 for 907.
+        const LOWEST: [u16; 12] = [6848, 6464, 6096, 5760, 5424, 5120, 4832, 4560, 4304, 4064, 3840, 3624];
+        let mut table = LOWEST.iter().chain(&PERIODS).map(|&entry| if entry == 907 { 906 } else { entry });
+        table.position(|entry| period >= entry).map_or(0, |index| index as u8 + FIRST_NOTE as u8 - 12)
+    };
+    let (effect, param) = match (b2 & 0x0F, b3) {
+        (1 | 2 | 10, 0) => (0, 0),
+        (5, 0) => (3, 0),
+        (6, 0) => (4, 0),
+        (12, volume) => (12, volume.min(64)),
+        other => other,
+    };
+    Cell { note, instrument: (b2 >> 4) | (b0 & 0xF0), effect, param, ..Cell::default() }
+}
+
+/// Makes a MOD of FastTracker 2's into the song it makes of it: every
+/// sample an instrument, on Amiga periods. The channels stay on the sides
+/// MODs have them on.
+fn into_fasttracker(module: Module) -> Module {
+    let mut song = Module::new(Format::Xm);
+    song.instruments = (1..).zip(&module.samples).map(|(number, sample)| Instrument {
+        name: sample.name.clone(),
+        keymap: (1..=120).map(|note| (note, if sample.data.is_empty() { 0 } else { number })).collect(),
+        ..Instrument::default()
+    }).collect();
+    song.samples = module.samples.into_iter().map(|sample| Sample { finetune: sample.finetune * 16, ..sample }).collect();
+    song.use_instruments = true;
+    Module {
+        type_name: module.type_name,
+        format_name: module.format_name,
+        tracker: module.tracker,
+        title: module.title,
+        channels: module.channels,
+        channel_settings: module.channel_settings,
+        orders: module.orders,
+        restart: module.restart,
+        patterns: module.patterns,
+        global_volume: module.global_volume,
+        mix_volume: module.mix_volume,
+        pan_law: module.pan_law,
+        warnings: module.warnings,
+        ..song
+    }
 }
 
 /// One four-byte pattern entry, effect untranslated.
@@ -373,6 +436,7 @@ fn load_signed(data: &[u8]) -> Result<Module> {
     let order_table = reader.bytes(128)?;
 
     let is_mk = &magic == b"M.K.";
+    let fasttracker = fasttracker_signature(&magic);
     let mut shapes: Vec<Shape> = headers.iter().map(|header| header.shape(signature.channels == 4)).collect();
     let total_sample_len: usize = shapes.iter().map(|shape| shape.length as usize).sum();
     // A loop length of zero freezes ProTracker, so such a file was not
@@ -459,7 +523,7 @@ fn load_signed(data: &[u8]) -> Result<Module> {
         let (target, first_channel) = if flt8 { (file_pattern / 2, file_pattern % 2 * 4) } else { (file_pattern, 0) };
         let Some(pattern) = patterns.get_mut(target) else { continue };
         for (index, raw) in bytes.as_chunks::<4>().0.iter().enumerate() {
-            let mut cell = decode_cell(*raw);
+            let mut cell = if fasttracker { decode_fasttracker_cell(*raw) } else { decode_cell(*raw) };
             // His Master's NoiseTracker's 7xy is its mega arpeggio.
             if cell.effect == 7 && matches!(&magic, b"M&K!" | b"FEST") {
                 cell.effect = crate::module::EFFECT_MEGA_ARPEGGIO;
@@ -597,7 +661,7 @@ fn load_signed(data: &[u8]) -> Result<Module> {
     if matches!(&magic, b"M&K!" | b"FEST") {
         mupp_instruments(data, signature.pattern_offset, &mut module);
     }
-    Ok(module)
+    Ok(if fasttracker { into_fasttracker(module) } else { module })
 }
 
 /// His Master's NoiseTracker's "Mupp" instruments: a sample header that
@@ -1262,6 +1326,20 @@ mod tests {
         assert_eq!(shape(100, 0, 2, false), (200, 0, 4, true));
         // One word of data is no sample.
         assert_eq!(shape(1, 0, 1, true), (0, 0, 0, false));
+    }
+
+    #[test]
+    fn fasttracker_s_mods_play_as_it_plays_them() {
+        // A note between two periods is the higher one; a slide of nothing
+        // is dropped; the finetune is in FastTracker's steps.
+        assert_eq!(decode_fasttracker_cell([0x01, 0xAC, 0x10, 0]).note, 61);
+        assert_eq!(decode_fasttracker_cell([0x01, 0xAD, 0x10, 0]).note, 61);
+        assert_eq!(decode_cell([0x01, 0xAD, 0x10, 0]).note, 61);
+        assert_eq!(decode_fasttracker_cell([0x01, 0xAB, 0x1A, 0]), Cell { note: 62, instrument: 1, ..Cell::default() });
+        assert_eq!(decode_cell([0x01, 0xAB, 0x1A, 0]).note, 61);
+        for (signature, format) in [(b"8CHN", Format::Xm), (b"10CH", Format::Xm), (b"5CHN", Format::Mod), (b"11CH", Format::Mod), (b"M.K.", Format::Mod)] {
+            assert_eq!(fasttracker_signature(signature), format == Format::Xm);
+        }
     }
 
     #[test]
