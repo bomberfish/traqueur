@@ -50,8 +50,9 @@
 //! index. The rules are those of the original 68000 replay routines (1.3
 //! and 1.4), checked against them tick by tick (see `ACCURACY.md`), which
 //! differ from libopenmpt's: among them the table's entries past the
-//! first 72, what a level script's holds and loops do, and what a
-//! sequence number past its table reads.
+//! first 72, and what a level script's holds and loops do. A sequence number
+//! past its table is an empty sequence, as it was in the tracker, where the
+//! routines play whatever the file holds there.
 //!
 //! Two things are left out of or added to what the routines do:
 //!
@@ -616,13 +617,13 @@ pub fn load(data: &[u8]) -> Result<Module> {
         VoiceStep { pattern: sequence[at], transpose: sequence[at + 1] as i8, sound_transpose: sequence[at + 2] as i8 }
     };
     let patterns = reader.at(header.patterns_offset)?.bytes(header.patterns_size)?;
-    // Nothing bounds the sequence numbers: one past a table reads whatever
-    // the file holds there, and so must these run on to its end.
-    reader.at(header.frequencies_offset)?.bytes(header.frequencies_size)?;
-    reader.at(header.volumes_offset)?.bytes(header.volumes_size)?;
-    let frequencies = data.get(header.frequencies_offset..).unwrap_or(&[]);
-    let frequencies = &frequencies[..frequencies.len().min(SEQUENCE_SIZE * MAX_SEQUENCES)];
-    let volumes = data.get(header.volumes_offset..).unwrap_or(&[]);
+    // Future Composer saves its sequences up to the last one in use, so a
+    // number past a table names one that was empty when the song was
+    // written: all zeros, which changes a note's pitch and leaves its
+    // waveform and level as they were. (The replay routines, which have
+    // only the file, play whatever comes after the table.)
+    let frequencies = reader.at(header.frequencies_offset)?.bytes(header.frequencies_size)?;
+    let volumes = reader.at(header.volumes_offset)?.bytes(header.volumes_size)?;
     // The sounds: those of the table, and any the patterns name past it.
     let sound_number = |info: u8, transpose: i8| (info & 0x3F).wrapping_add(transpose as u8).min(254) as usize;
     let mut sounds = (header.volumes_size / SEQUENCE_SIZE + 1).min(255);
@@ -829,9 +830,8 @@ pub fn load(data: &[u8]) -> Result<Module> {
     // Sounds: a volume sequence each, which names its frequency sequence.
     let mut translator = Translator { fc14, playable: &playable, rest, budget: MAX_STEPS };
     for sound in 0..sounds {
-        let volume = volumes.get(sound * SEQUENCE_SIZE..).unwrap_or(&[]);
-        // (Past the table a script may find no end; a few thousand steps
-        // outlast any note.)
+        let volume = volumes.get(sound * SEQUENCE_SIZE..).filter(|rest| !rest.is_empty()).unwrap_or(&[0; SEQUENCE_SIZE]);
+        // (A script may find no end; a few thousand steps outlast any note.)
         let volume = &volume[..volume.len().min(SEQUENCE_SIZE * 16)];
         let byte = |at: usize| volume.get(at).copied().unwrap_or(0);
         let first = byte(1) as usize;
@@ -1047,8 +1047,7 @@ mod tests {
         assert_eq!(module.orders, [0, 1]);
         assert_eq!(module.patterns.len(), 2);
         assert!(module.patterns.iter().all(|pattern| pattern.rows == ROWS));
-        // Two sounds, and one past the table made of what the file holds
-        // there.
+        // Two sounds, and an empty one past the table.
         assert_eq!(module.instruments.len(), 3);
         // Ten samples, the 47 waveforms, the rest.
         assert_eq!(module.samples.len(), 58);
@@ -1127,8 +1126,9 @@ mod tests {
         // A level script two ticks a step still holds for ticks: before
         // 1.4, one fewer than it says.
         assert_eq!(tracks(&module, 1)[1], [Step::Pace(2), Step::Volume(64), Step::Sustain(1), Step::End]);
-        // A sound past the table is whatever the file holds there.
-        assert_eq!(tracks(&module, 2)[1][..3], [Step::Pace(1), Step::Volume(6), Step::Volume(7)]);
+        // A sound past the table was an empty one in the tracker.
+        // Its first level takes 255 ticks to come.
+        assert_eq!(tracks(&module, 2)[1][..3], [Step::Pace(255), Step::Volume(0), Step::Volume(0)]);
     }
 
     #[test]

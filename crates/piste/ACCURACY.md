@@ -315,7 +315,18 @@ Future Composer's own 68000 replay routines (1.3 and 1.4) are run in the same
 emulator, and the period, volume and sample of each voice compared with
 piste's on every tick. Over the first 12,000 ticks of 51 songs, one from the
 set at hand and 50 taken at random from Modland, 99.69% of voice-ticks agree
-and 45 songs agree throughout (75.64% and 3 songs before). What remains:
+and 45 songs agree throughout (75.64% and 3 songs before).
+
+In one thing piste leaves the routines on purpose. Future Composer saves its
+sound tables only up to the last sound in use, and 7 of 31 songs from 1.4 play
+a sound past the end. In the tracker that was an empty sound, all zeros (as
+the unused ones inside the tables nearly always are): the note takes its pitch
+and goes on with the channel's last waveform and level. The routines play the
+bytes that follow the table instead, which can be heard as a hiccup. piste
+plays the empty sound, as the routines do when the zeros are there. (The
+figures above are from before that change.)
+
+What remains:
 
 - from 1.4, each voice ends its own pattern early. piste ends all four at the
   first end, which puts one of the 51 songs out from tick 5,513;
@@ -340,6 +351,16 @@ not copy. Also left out: its panning law, how its mixer stops a voice, and its
 reverb and chorus, which these songs send nothing to. Its pattern delay (which
 its player seems not to have) has not been compared, and nor have effects
 that the three songs do not use.
+
+## Before a change to the player goes in
+
+- List the voices of every song it touches before and after (`examples/voices.rs`)
+  and read where they part. "Agrees with the original routine" is not enough:
+  a note that appears, or that leaps where it did not, needs a reason.
+- A song that names something its file does not hold (an instrument, sample,
+  pattern or sequence past the end of a table) is a case where the replay
+  routine and the tracker may differ. What the tracker had there when the song
+  was written is what counts, not the bytes that happen to follow.
 
 ## Against libopenmpt
 

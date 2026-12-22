@@ -24,7 +24,8 @@ player.render_interleaved(&mut buffer);
 That is all it takes. piste opens no files or audio devices and starts no
 threads; a `Player` can be sent to the audio thread, and any number can
 share one `Song`. `examples/wav.rs` is a whole program: `cargo run --release
---example wav song.xm song.wav`.
+--example wav song.xm song.wav`. `examples/voices.rs` lists what every voice
+does on every tick, and compares two such lists.
 
 The same API goes as deep as an app wants; traqueur has no other.
 
