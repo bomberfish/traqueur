@@ -279,6 +279,8 @@ pub struct Player {
     amiga_output: crate::paula::Output,
     /// The Amiga's LED filter, which `E0x` switches.
     led_filter: bool,
+    /// The song was heard with Impulse Tracker's Sound Blaster 16 MMX driver.
+    mmx: bool,
     muted: Vec<bool>,
 
     order: usize,
@@ -440,6 +442,8 @@ fn protracker_period(key: i32, finetune: i8, own: bool) -> i32 {
     }
 }
 
+pub(crate) use impulse::heard_with_mmx;
+
 /// Whether the song's own tracker plays an order naming a pattern the file
 /// lacks as an empty one. (OpenMPT and ModPlug Tracker pass over it.)
 pub(crate) fn plays_missing_patterns(module: &Module) -> bool {
@@ -477,6 +481,7 @@ impl Player {
             amiga: Amiga::default(),
             amiga_output: Default::default(),
             led_filter: false,
+            mmx: false,
             muted: vec![false; channels],
             order: 0,
             row: 0,
@@ -761,6 +766,7 @@ impl Player {
         self.global_volume = module.global_volume as i32;
         self.pending_tempo = None;
         self.led_filter = false;
+        self.mmx = impulse::heard_with_mmx(module);
         self.tick = 0;
         self.pattern_delay = 0;
         self.fine_delay = 0;
@@ -1014,7 +1020,7 @@ impl Player {
                     target_left: voice.paula_pan.0,
                     target_right: voice.paula_pan.1,
                     ramp: 0,
-                    ratio: 0.0,
+                    ..Default::default()
                 };
                 mixer::accumulate(scratch, &mut pan, left, right, tap);
                 voice.gains.left = voice.gains.target_left;
@@ -2685,7 +2691,11 @@ impl Player {
             if voice.dying && voice.gains.is_silent() {
                 voice.stopping = true;
             }
-            voice.gains.aim(left, right, ramp);
+            if self.ramping && self.mmx {
+                voice.gains.close_in(left, right);
+            } else {
+                voice.gains.aim(left, right, ramp);
+            }
             if voice.foreground {
                 if let Some(state) = self.channels.get_mut(voice.channel) {
                     state.level = [level * pan_left, level * pan_right];
@@ -2699,7 +2709,11 @@ impl Player {
                 let level = (filter_scale * 256.0).min(255.0);
                 let cutoff = voice.cutoff as f32 * level / 256.0;
                 if voice.cutoff < 127 || voice.resonance > 0 || level < 255.0 {
-                    voice.filter.set(cutoff, voice.resonance, self.rate);
+                    if self.mmx {
+                        voice.filter.set_whole(voice.cutoff as u32 * level as u32, voice.resonance, self.rate);
+                    } else {
+                        voice.filter.set(cutoff, voice.resonance, self.rate);
+                    }
                 } else if started {
                     // Wide open and without resonance, a note starts with
                     // no filter at all...
@@ -2708,6 +2722,9 @@ impl Player {
                 // ...but a filter that opens that far while the note
                 // sounds stays as it last was: Impulse Tracker only looks
                 // at whether to filter when a note begins.
+                if started && self.mmx {
+                    voice.filter.remember(impulse::filter_left_over(frequency as u32, self.rate));
+                }
             }
 
             self.voices[index] = voice;
@@ -4803,6 +4820,23 @@ mod tests {
         assert_eq!((played[4], played.len()), ((0, 0), 8));
         // A jump beside a loop goes to the loop's row.
         assert_eq!(rows(&[(2, 0, 14, 0x60), (3, 0, 11, 1), (3, 1, 14, 0x61)], 5)[4], (1, 0));
+    }
+
+    #[test]
+    fn impulse_tracker_s_filter_starts_with_something_in_it() {
+        // Silence through a closed filter: a thump, in its own songs.
+        let loudest = |tracker: &str| {
+            let mut module = module(Format::It, vec![Cell { effect: 26, param: 0x10, ..note(61) }]);
+            module.tracker = tracker.to_string();
+            module.samples[0].data.fill(0);
+            let mut player = Player::new(Song::new(module), 48_000);
+            let (left, _) = render(&mut player, 2000);
+            left.iter().fold(0f32, |most, sample| most.max(sample.abs()))
+        };
+        assert!(loudest("Impulse Tracker 2.14p4-5") > 0.001);
+        assert_eq!(loudest("Schism Tracker 0.50"), 0.0);
+        // The remainder of 8363 * 65536 by 48000, in sixteen bits.
+        assert_eq!(impulse::filter_left_over(8363, 48_000), (8363u32 * 65536 % 48_000) as u16 as i16 as f32 * 2.0);
     }
 
     #[test]

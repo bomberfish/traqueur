@@ -7,23 +7,30 @@ can be run, and against libopenmpt everywhere else.
 
 Each file is rendered by piste, by libopenmpt and by a port or clone of
 the tracker it was written for. Each player is then scored against that
-render. "Closer" means a score at least 0.02 higher.
+render, on sixth-octave spectra (MOD on its waveform). "Closer" means a
+score at least 0.02 higher.
 
 | Format | Reference | Files | piste closer | Tied | libopenmpt closer |
 |---|---|---|---|---|---|
 | MOD | pt2-clone (ProTracker 2.3D), A1200 Paula emulation | 31 | 30 | 1 | 0 |
-| XM | ft2play (FastTracker 2.09) | 66 | 39 | 27 | 0 |
-| IT | it2play (Impulse Tracker 2.15, SB16 or SB16 MMX driver) | 117 | 48 | 69 | 0 |
-| S3M | st3play (Scream Tracker 3.21) | 22 | 10 | 12 | 0 |
+| XM | ft2play (FastTracker 2.09) | 78 | 38 | 40 | 0 |
+| IT | it2play (Impulse Tracker 2.15, SB16 or SB16 MMX driver) | 165 | 86 | 79 | 0 |
+| S3M | st3play (Scream Tracker 3.21) | 25 | 20 | 4 | 1 |
 
-The same comparison on the XM, S3M and IT files outside the core corpus,
-mostly OpenMPT's and libxmp's test files, scored on sixth-octave spectra:
+The mean correlation of the waveforms themselves, over the first minute of
+the same files (1 is the same wave):
 
-| Format | Reference | Files | piste closer | Tied | libopenmpt closer |
-|---|---|---|---|---|---|
-| XM | ft2play | 142 | 90 | 52 | 0 |
-| S3M | st3play | 43 | 12 | 31 | 0 |
-| IT | it2play | 226 | 94 | 132 | 0 |
+| Format | piste | libopenmpt 0.8.7 |
+|---|---|---|
+| XM | 1.000 | 0.942 |
+| IT | 0.982 | 0.802 |
+| S3M | 0.781 | 0.358 |
+
+These are the songs at hand (some real ones, the rest OpenMPT's and
+libxmp's test files) that were not saved by OpenMPT or ModPlug Tracker;
+piste plays those by their own maker's rules, so an original player is no
+yardstick for them. The one S3M where libopenmpt is closer cancels itself
+out: what is left to score is rounding noise in all three players.
 
 A song that never ends plays on in the original players until their
 time limit; piste and libopenmpt are both scored up to the earlier of
@@ -113,9 +120,15 @@ How each format is scored:
 IT files that use the resonant filter (an instrument's cutoff or
 resonance, a filter envelope, or Zxx) are rendered with Impulse Tracker's
 SB16 MMX driver, the one it filters with; the rest with its SB16 driver,
-which has no filter. That is 10 of the core files and 33 of the others.
+which has no filter.
 (it2play's HQ driver is its own floating-point design, not Impulse
 Tracker's, so it is not used as a reference.)
+
+Songs Impulse Tracker saved that use filters sound as that MMX driver made
+them. It filters in whole numbers, always rounding down; its volumes close
+in on a new level by 1/128 of the way each sample; and where it means to
+clear a filter for a new note, a slip leaves a number behind in it, which
+is heard as a thump when the cutoff is low.
 
 Like the trackers themselves, piste steps through IT, XM and S3M samples
 in 16.16 fixed point, from whole-hertz frequencies. IT notes and linear
@@ -125,9 +138,6 @@ card really ran at (in stereo about 1.2% slower than Scream Tracker
 counted on), with ticks of a whole number of its samples. So long notes stay in phase
 with the original players instead of drifting ahead. Schism Tracker's IT
 files play as Impulse Tracker plays them, whichever release saved them.
-
-On the 32 of those other files that render, piste scores 0.871 on spectra
-and 0.832 on correlation, against libopenmpt's 0.840 and 0.746.
 
 Both players are rendered with the same settings: linear interpolation
 with volume ramping for XM, nearest-neighbour for S3M (linear with ramping

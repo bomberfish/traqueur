@@ -30,6 +30,29 @@ pub(super) fn exactly(module: &Module) -> bool {
         && !module.by_modplug() && !module.by_openmpt()
 }
 
+/// Whether the song was made with Impulse Tracker itself and uses its filters,
+/// and so was heard with its Sound Blaster 16 MMX driver, the one that has
+/// them. That driver also ramps volumes.
+pub(crate) fn heard_with_mmx(module: &Module) -> bool {
+    exactly(module)
+        && module.tracker.starts_with("Impulse Tracker")
+        && (module.instruments.iter().any(|instrument| {
+            instrument.cutoff.is_some()
+                || instrument.resonance.is_some()
+                || (instrument.pitch_envelope.enabled && instrument.pitch_envelope.filter)
+        }) || module.patterns.iter().flat_map(|pattern| &pattern.cells).any(|cell| matches!(cell.effect, 26 | 28)))
+}
+
+/// What is left over in the filter as a note starts. The driver means to clear
+/// both of the filter's past samples but for the second stores the wrong register, which holds the remainder
+/// of the division that made the note's speed. With a low cutoff it is heard
+/// as a thump.
+pub(super) fn filter_left_over(hertz: u32, rate: u32) -> f32 {
+    let remainder = (hertz % rate.max(1)).wrapping_shl(16) % rate.max(1);
+    // (The driver filters samples of fifteen bits.)
+    remainder as u16 as i16 as f32 * 2.0
+}
+
 impl super::Channel {
     /// A tick of a glide as Impulse Tracker makes it: the way it set out,
     /// until it is there or past, when the note it went to is forgotten.

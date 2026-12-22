@@ -241,12 +241,14 @@ pub fn load(data: &[u8]) -> Result<Module> {
     // lets a file cut short keep the lengths of the samples it lost.
     let mut frame_budget = data.len().saturating_mul(8).saturating_add(1 << 20);
     let mut any_adpcm = false;
+    let mut narrow = Vec::new();
     for (index, offset) in sample_offsets.iter().enumerate() {
         let loaded = read_sample(&file, *offset, &header, &origin, &mut frame_budget);
         if let Some(warning) = loaded.warning {
             module.warnings.push(format!("sample {}: {}", index + 1, warning));
         }
         any_adpcm |= loaded.adpcm;
+        narrow.push(loaded.narrow);
         module.samples.push(loaded.sample);
     }
 
@@ -366,6 +368,16 @@ pub fn load(data: &[u8]) -> Result<Module> {
         module.quirks = super::modplug_quirks(Format::It);
     }
     module.tracker = origin.tracker;
+    if crate::player::heard_with_mmx(&module) {
+        // Impulse Tracker's Sound Blaster 16 MMX driver widens samples of eight bits by
+        // writing them into both bytes, so that a sample turned upside down
+        // cancels the original.
+        for (sample, _) in module.samples.iter_mut().zip(narrow).filter(|(_, narrow)| *narrow) {
+            for value in sample.data.iter_mut().chain(&mut sample.right) {
+                *value |= (*value >> 8) & 0xFF;
+            }
+        }
+    }
     if any_adpcm {
         module.tracker.push_str(" (ADPCM packed)");
     }
@@ -897,6 +909,8 @@ struct LoadedSample {
     sample: Sample,
     warning: Option<&'static str>,
     adpcm: bool,
+    /// Stored in eight bits.
+    narrow: bool,
 }
 
 struct SampleHeader {
@@ -967,6 +981,7 @@ fn read_sample(file: &Reader, offset: usize, song: &Header, origin: &Origin, fra
         sample: Sample { c5_speed: 8363, volume: 64, global_volume: 64, ..Sample::default() },
         warning: None,
         adpcm: false,
+        narrow: false,
     };
     if offset == 0 {
         return loaded;
@@ -997,6 +1012,7 @@ fn read_sample(file: &Reader, offset: usize, song: &Header, origin: &Origin, fra
     let has_data = flags & SAMPLE_HAS_DATA != 0 || !origin.trust_data_flag;
     let length = if has_data { header.length as usize } else { 0 };
     let bits16 = flags & SAMPLE_16BIT != 0;
+    loaded.narrow = !bits16;
     // Impulse Tracker before 2.14 had no stereo samples but could leave the
     // flag set on ones it imported.
     let stereo = flags & SAMPLE_STEREO != 0 && song.cwtv >= 0x0214;
@@ -1946,6 +1962,7 @@ mod tests {
         let module = load(&bytes).unwrap();
         assert_eq!(module.samples.len(), 6);
 
+        let widened = |value: i16| value << 8;
         let first = &module.samples[0];
         assert_eq!((first.name.as_str(), first.filename.as_str()), ("a sample", "FILE.RAW"));
         assert_eq!((first.volume, first.global_volume, first.panning), (40, 48, Some(64)));
@@ -1954,15 +1971,15 @@ mod tests {
         assert_eq!(first.sustain, Loop { kind: LoopKind::PingPong, start: 1, end: 4 });
         let vibrato = first.vibrato;
         assert_eq!((vibrato.rate, vibrato.depth, vibrato.sweep, vibrato.waveform), (5, 6, 7, 2));
-        assert_eq!(first.data, values.iter().map(|value| (*value as i16) << 8).collect::<Vec<_>>());
+        assert_eq!(first.data, values.iter().map(|value| widened(*value as i16)).collect::<Vec<_>>());
 
         // Stereo: both channels, each as long as the other.
         assert_eq!(module.samples[1].data, first.data);
-        assert_eq!(module.samples[1].right, right.iter().map(|value| (*value as i16) << 8).collect::<Vec<_>>());
+        assert_eq!(module.samples[1].right, right.iter().map(|value| widened(*value as i16)).collect::<Vec<_>>());
         assert!(first.right.is_empty());
         assert!(!module.samples[1].loop_.is_active() && !module.samples[1].sustain.is_active());
 
-        assert_eq!(module.samples[2].data, [0, 0x10, -0x10, 0x7F, -0x80, -0x7F, -0x7E, -0x7D].map(|v: i16| v << 8));
+        assert_eq!(module.samples[2].data, [0, 0x10, -0x10, 0x7F, -0x80, -0x7F, -0x7E, -0x7D].map(widened));
         assert_eq!(module.samples[2].loop_, Loop { kind: LoopKind::PingPong, start: 2, end: 6 });
         assert_eq!(module.samples[3].data, vec![0x1000, 0x2000]);
         assert_eq!(module.samples[3].right, vec![0x3000, 0x4000]);
@@ -1972,7 +1989,7 @@ mod tests {
         assert!(module.samples[4].data.is_empty());
         assert!(!module.samples[4].loop_.is_active());
 
-        assert_eq!(module.samples[5].data, [1, 2, 3, 0, 0, 0, 0, 0].map(|v: i16| v << 8));
+        assert_eq!(module.samples[5].data, [1, 2, 3, 0, 0, 0, 0, 0].map(widened));
         assert_eq!(module.samples[5].loop_, Loop { kind: LoopKind::Forward, start: 2, end: 6 });
         assert!(module.warnings.iter().any(|warning| warning.starts_with("sample 6")));
 

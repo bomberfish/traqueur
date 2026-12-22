@@ -169,7 +169,7 @@ pub(crate) fn advance(wave: &Wave, cursor: &mut Cursor, frames: u64) -> bool {
 }
 
 /// Left and right gains of a voice, moving towards targets: in even steps,
-/// or by an even ratio.
+/// by an even ratio, or by an even share of what is left to go.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Gains {
     pub left: f32,
@@ -181,6 +181,8 @@ pub(crate) struct Gains {
     /// What a frame of the ramp multiplies the gains by, or 0 for a ramp of
     /// even steps.
     pub ratio: f32,
+    /// The share of the way left that each frame of the ramp goes, or 0.
+    pub share: f32,
 }
 
 impl Gains {
@@ -195,7 +197,7 @@ impl Gains {
         }
         self.target_left = left;
         self.target_right = right;
-        self.ratio = 0.0;
+        (self.ratio, self.share) = (0.0, 0.0);
         if frames == 0 || (left == self.left && right == self.right) {
             self.left = left;
             self.right = right;
@@ -210,9 +212,19 @@ impl Gains {
     pub fn slide(&mut self, from: (f32, f32), to: (f32, f32), ratio: f32, frames: u32) {
         (self.left, self.right) = from;
         (self.target_left, self.target_right) = to;
-        (self.ratio, self.ramp) = (ratio, frames);
+        (self.ratio, self.share, self.ramp) = (ratio, 0.0, frames);
         if frames == 0 {
             (self.left, self.right) = to;
+        }
+    }
+
+    /// Aims for new gains, each frame going 1/128 of the way left, as in
+    /// Impulse Tracker's Sound Blaster 16 MMX driver.
+    pub fn close_in(&mut self, left: f32, right: f32) {
+        // (After this many frames it is all but there.)
+        self.aim(left, right, 1024);
+        if self.ramp > 0 {
+            (self.ratio, self.share) = (1.0 - 1.0 / 128.0, 1.0 / 128.0);
         }
     }
 
@@ -221,7 +233,7 @@ impl Gains {
         if self.ramp == 0 {
             (1.0, 0.0, 0.0)
         } else if self.ratio > 0.0 {
-            (self.ratio, 0.0, 0.0)
+            (self.ratio, self.target_left * self.share, self.target_right * self.share)
         } else {
             let steps = self.ramp as f32;
             (1.0, (self.target_left - self.left) / steps, (self.target_right - self.right) / steps)
@@ -264,8 +276,8 @@ fn accumulate_ramped<const RATIO: bool>(
                 tap[index] += sample * (gain_left + gain_right) * 0.5;
             }
             if RATIO {
-                gain_left *= ratio;
-                gain_right *= ratio;
+                gain_left = gain_left * ratio + step_left;
+                gain_right = gain_right * ratio + step_right;
             } else {
                 gain_left += step_left;
                 gain_right += step_right;
@@ -353,6 +365,8 @@ pub(crate) struct Filter {
     /// History for the right channel of a stereo sample.
     right_y1: f32,
     right_y2: f32,
+    /// The response in 16384ths for [`Filter::set_whole`], or zeroes.
+    whole: [i32; 3],
 }
 
 impl Filter {
@@ -371,14 +385,49 @@ impl Filter {
         self.enabled = true;
     }
 
+    /// The same as Impulse Tracker's Sound Blaster 16 MMX driver has it: in
+    /// whole numbers, always rounded down, which gives low cutoffs an offset
+    /// and a grain of their own. `cutoff` is up to 127 times 255, in the
+    /// driver's order of single-precision steps.
+    pub fn set_whole(&mut self, cutoff: u32, resonance: u8, rate: u32) {
+        let open = (rate as f64 / (std::f64::consts::TAU * 110.0 * 2f64.powf(0.25))) as f32;
+        let r = 2f32.powf(cutoff as f32 * (-1.0 / (24.0 * 256.0))) * open;
+        let damping = 10f64.powf(-(resonance as f64) * 24.0 / (128.0 * 20.0)) as f32;
+        let d = damping * r + (damping - 1.0);
+        let e = r * r;
+        let a = 16384.0 / (1.0 + d + e);
+        let round = |value: f32| value.round_ties_even() as i32;
+        self.whole = [round(a).max(1), round((d + e + e) * a), round(-(e * a))];
+        self.enabled = true;
+    }
+
     pub fn disable(&mut self) {
         self.enabled = false;
+    }
+
+    /// Starts afresh, but with `sample` for the last output but one.
+    pub fn remember(&mut self, sample: f32) {
+        (self.y1, self.y2, self.right_y1, self.right_y2) = (0.0, sample, 0.0, sample);
     }
 
     #[cfg(test)]
     pub fn reset(&mut self) {
         self.y1 = 0.0;
         self.y2 = 0.0;
+    }
+
+    /// The driver's filter takes samples of fifteen bits and gives out up to
+    /// sixteen.
+    fn process_whole(&mut self, samples: &mut [f32]) {
+        let [a, b, c] = self.whole.map(i64::from);
+        let (mut y1, mut y2) = ((self.y1 * 0.5) as i64, (self.y2 * 0.5) as i64);
+        for sample in samples {
+            let x = (*sample * 0.5).floor() as i64;
+            let y = ((x * a + y1 * b + y2 * c) >> 14).clamp(i16::MIN as i64, i16::MAX as i64);
+            (y1, y2) = (y, y1);
+            *sample = y as f32 * 2.0;
+        }
+        (self.y1, self.y2) = (y1 as f32 * 2.0, y2 as f32 * 2.0);
     }
 
     /// Filters the right channel of a stereo sample with its own history.
@@ -391,6 +440,9 @@ impl Filter {
     }
 
     pub fn process(&mut self, samples: &mut [f32]) {
+        if self.whole != [0; 3] {
+            return self.process_whole(samples);
+        }
         let (a0, b0, b1) = (self.a0, self.b0, self.b1);
         let (mut y1, mut y2) = (self.y1, self.y2);
         // What the filter gives out, and so remembers, is at most twice
@@ -482,7 +534,7 @@ mod tests {
         assert_eq!(from_left[4], 1000.0);
         assert_eq!(from_right[4], -3000.0);
 
-        let mut gains = Gains { left: 1.0, right: 0.5, target_left: 1.0, target_right: 0.5, ramp: 0, ratio: 0.0 };
+        let mut gains = Gains { left: 1.0, right: 0.5, target_left: 1.0, target_right: 0.5, ramp: 0, ..Gains::default() };
         let (mut left, mut right, mut tap) = (vec![0.0; 8], vec![0.0; 8], vec![0.0; 8]);
         accumulate_stereo(&from_left, &from_right, &mut gains, &mut left, &mut right, Some(&mut tap));
         assert_eq!(left[4], 1000.0);
@@ -514,6 +566,32 @@ mod tests {
         let mut alternating: Vec<f32> = (0..4000).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
         filter.process(&mut alternating);
         assert!(alternating[3999].abs() < 0.01);
+    }
+
+    #[test]
+    fn the_whole_number_filter_rounds_down() {
+        // Closed all the way, silence settles below zero: each step loses
+        // what is left of a whole number, and that adds up.
+        let mut filter = Filter::default();
+        filter.set_whole(0, 0, 48_000);
+        let mut silence = vec![0.0; 4096];
+        filter.process(&mut silence);
+        assert_eq!(silence, vec![0.0; 4096]);
+        let mut pulse = vec![0.0; 40_000];
+        pulse[0] = -20_000.0;
+        filter.process(&mut pulse);
+        assert!(pulse[39_999] < 0.0 && pulse[39_999] == pulse[39_000]);
+
+        // Half open it does as the other one does.
+        let tone: Vec<f32> = (0..4096).map(|i| (i as f32 * 0.02).sin() * 20_000.0).collect();
+        let (mut whole, mut real) = (tone.clone(), tone);
+        let mut exact = Filter::default();
+        filter.set_whole(64 * 255, 40, 48_000);
+        filter.remember(0.0);
+        exact.set(64.0 * 255.0 / 256.0, 40, 48_000);
+        filter.process(&mut whole);
+        exact.process(&mut real);
+        assert!(whole.iter().zip(&real).all(|(a, b)| (a - b).abs() < 400.0));
     }
 
     #[test]
