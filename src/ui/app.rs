@@ -1357,6 +1357,20 @@ impl Traqueur {
                     }
                 }
                 ("pause", _) => self.engine.send(Command::Pause),
+                // `size:640x400`: the window, in points.
+                ("size", dimensions) => {
+                    if let Some((width, height)) = dimensions.split_once('x')
+                        && let (Ok(width), Ok(height)) = (width.parse::<f32>(), height.parse::<f32>())
+                    {
+                        window.resize(gpui::size(px(width), px(height)));
+                    }
+                }
+                ("tempo", percent) => {
+                    if let Ok(percent) = percent.parse::<f64>() {
+                        self.set_tempo(percent / 100.0, cx);
+                    }
+                }
+                ("error", text) => self.error(text.to_string()),
                 ("mute", channel) => {
                     if let Ok(channel) = channel.parse() {
                         self.toggle_mute(channel, false, cx);
