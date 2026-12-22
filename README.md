@@ -60,6 +60,10 @@ callback and the frame loop rather than a thread of its own, settings are
 kept in the page's storage, and opening folders, revealing files and audio
 export are not there.
 
+It will be at <https://bomberfish.github.io/traqueur/>, published by hand
+(the `pages` workflow) rather than on every commit, so it may be behind
+`master`.
+
 ## What it plays
 
 The replayer is `piste`, a crate in this repository (`crates/piste`): no

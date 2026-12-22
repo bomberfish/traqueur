@@ -1,0 +1,67 @@
+name: pages
+
+# Publishes the browser build to GitHub Pages. By hand only: not every commit
+# on master is worth publishing while things move this fast.
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+# One deploy at a time, and never cut one off halfway.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  BINARYEN: version_131
+  BINARYEN_SHA256: b5bf1f0eaf17c63ee588ff7a5954dc8f6ce2c26989051c66f24dfe9ece3e46db
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      # The same version as the crate in Cargo.lock, or build.sh refuses.
+      - run: |
+          version=$(awk '$0 == "name = \"wasm-bindgen\"" { getline; gsub(/"/, "", $3); print $3; exit }' Cargo.lock)
+          cargo install wasm-bindgen-cli --locked --version "$version"
+      - run: cargo fetch --locked
+      - run: web/build.sh release
+      # Takes about a quarter off the module's size.
+      - run: |
+          name=binaryen-$BINARYEN-x86_64-linux.tar.gz
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://github.com/WebAssembly/binaryen/releases/download/$BINARYEN/$name"
+          echo "$BINARYEN_SHA256  $name" | sha256sum -c
+          tar -xzf "$name"
+          cd "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/binaryen-$BINARYEN/bin/wasm-opt" -O2 web/pkg/traqueur_bg.wasm -o web/pkg/traqueur_bg.wasm
+      - run: |
+          mkdir _site
+          cp -R web/index.html web/pkg _site/
+          du -ab _site
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v5
