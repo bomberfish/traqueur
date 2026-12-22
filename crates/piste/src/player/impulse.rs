@@ -1137,7 +1137,17 @@ impl Player {
     /// the channel's own panning returns; without instruments, Impulse
     /// Tracker makes it the channel's own.
     fn default_pan(&mut self, module: &Module, channel: usize, instrument: Option<&Instrument>, sample: Option<&Sample>) {
-        let pan = sample.and_then(|sample| sample.panning).or(instrument.and_then(|instrument| instrument.default_pan));
+        let samples = sample.and_then(|sample| sample.panning);
+        let instruments = instrument.and_then(|instrument| instrument.default_pan);
+        // (Which goes first went back and forth.)
+        let named = self.channels[channel].cell.instrument != 0;
+        let pan = if self.quirks.has(Quirk::InstrumentPansFirst) {
+            instruments.or(samples.filter(|_| module.use_instruments))
+        } else if self.quirks.has(Quirk::ImpulseTracker211) && module.old_effects && named {
+            instruments.or(samples)
+        } else {
+            samples.or(instruments)
+        };
         let state = &mut self.channels[channel];
         let own = exactly(module) && !module.use_instruments;
         if own {
@@ -1706,7 +1716,9 @@ impl Player {
         }
         let state = &self.channels[channel];
         let note = if cell.instrument != 0 { state.asked_note } else { cell.note };
-        if !is_note(note) {
+        let ending = cell.note > NOTE_MAX && self.quirks.has(Quirk::ImpulseTracker214);
+        let note = if ending { state.last_note } else { note };
+        if !is_note(note) || (cell.note == NOTE_NONE && self.quirks.has(Quirk::OffsetNeedsNote)) {
             return;
         }
         if let Some(definition) = self.instrument_named(module, state.instrument) {
@@ -1771,7 +1783,8 @@ pub(super) fn glide(state: &mut super::Channel, amount: u8, rule: super::effects
 /// then the volume column's slide, then the effect column's: whichever
 /// comes last has the last word, and a slide in one column then moves by
 /// what the other left in the memory.
-pub(super) fn slide_memories(state: &mut super::Channel, fx: Fx, compatible_gxx: bool) -> Fx {
+/// (`early`: see [`Quirk::ImpulseTracker214`].)
+pub(super) fn slide_memories(state: &mut super::Channel, fx: Fx, compatible_gxx: bool, early: bool) -> Fx {
     let shares = !compatible_gxx;
     let cell = state.cell;
     let effect_glide = matches!(fx, Fx::TonePorta(_) | Fx::TonePortaVol(_));
@@ -1794,7 +1807,7 @@ pub(super) fn slide_memories(state: &mut super::Channel, fx: Fx, compatible_gxx:
     match cell.vol_cmd {
         VolCmd::TonePorta => start_glide(state, crate::tables::IT_VOLUME_PORTA[(cell.vol as usize).min(9)]),
         VolCmd::PortaUp | VolCmd::PortaDown if cell.vol != 0 => {
-            state.mem_porta_up = cell.vol.saturating_mul(4);
+            state.mem_porta_up = cell.vol.saturating_mul(if early { 16 } else { 4 });
             if !effect_glide && shares {
                 state.mem_tone_porta = state.mem_porta_up;
             }

@@ -375,13 +375,15 @@ impl Player {
             }
         }
 
+        // Whether Impulse Tracker's `Gxx` has a memory of its own.
+        let parted = module.compatible_gxx || (module.old_effects && quirks.has(Quirk::OldEffectsPartMemories));
         // Each effect's own memory.
         let classic_no_memory = quirks.has(Quirk::NoSlideMemory);
         let fx = match fx {
             // Impulse Tracker's portamentos share memories across both
             // columns, in an order of their own.
             Fx::PortaUp(_) | Fx::PortaDown(_) | Fx::TonePorta(_) | Fx::TonePortaVol(_) if format == Format::It => {
-                super::impulse::slide_memories(state, fx, module.compatible_gxx)
+                super::impulse::slide_memories(state, fx, parted, quirks.has(Quirk::ImpulseTracker214))
             }
             Fx::PortaUp(p) if !classic_no_memory => Fx::PortaUp(recall(&mut state.mem_porta_up, p)),
             Fx::PortaDown(p) if !classic_no_memory => Fx::PortaDown(recall(&mut state.mem_porta_down, p)),
@@ -429,6 +431,7 @@ impl Player {
             Fx::ExtraFinePortaDown(p) => Fx::ExtraFinePortaDown(recall(&mut state.mem_extra_fine_down, p)),
             Fx::FineVolUp(p) if format == Format::Xm => Fx::FineVolUp(recall(&mut state.mem_fine_vol_up, p)),
             Fx::FineVolDown(p) if format == Format::Xm => Fx::FineVolDown(recall(&mut state.mem_fine_vol_down, p)),
+            Fx::Tempo(p) if quirks.has(Quirk::NoTempoSlides) => if p > 0x20 { fx } else { Fx::None },
             Fx::Tempo(p) if format == Format::It => Fx::Tempo(recall(&mut state.mem_tempo, p)),
             other => other,
         };
@@ -439,7 +442,7 @@ impl Player {
             other => other,
         };
         if format == Format::It && !matches!(fx, Fx::PortaUp(_) | Fx::PortaDown(_) | Fx::TonePorta(_) | Fx::TonePortaVol(_)) {
-            super::impulse::slide_memories(state, fx, module.compatible_gxx);
+            super::impulse::slide_memories(state, fx, parted, quirks.has(Quirk::ImpulseTracker214));
         }
         if format == Format::It {
             // Impulse Tracker keeps one depth for `Hxy` and the four times
@@ -606,6 +609,9 @@ impl Player {
             Fx::Break(p) if format == Format::S3m && p >= 64 => {}
             Fx::Break(p) => {
                 self.break_row = Some(p as usize);
+                if self.quirks.has(Quirk::BreakBeatsLoop) {
+                    self.loop_jump = None;
+                }
                 self.next_start_row = 0;
             }
             Fx::SetVolume(p) => state.volume = (p as i32).min(64),
@@ -731,7 +737,8 @@ impl Player {
                 let modplug_loops = self.quirks.has(Quirk::ModPlugLoops);
                 let waits = (self.quirks.has(Quirk::OneLoopAtATime) || module.one_loop_at_a_time)
                     && self.channels.iter().enumerate().any(|(other, state)| other != channel && state.loop_count != 0);
-                let state = if format == Format::S3m { &mut self.channels[0] } else { &mut self.channels[channel] };
+                let shared = format == Format::S3m || self.quirks.has(Quirk::SharedLoop);
+                let state = if shared { &mut self.channels[0] } else { &mut self.channels[channel] };
                 let mut jump = false;
                 if count == 0 {
                     state.loop_row = row;
@@ -744,7 +751,7 @@ impl Player {
                     state.loop_count -= 1;
                     if state.loop_count > 0 {
                         jump = true;
-                    } else if scream && !modplug_loops {
+                    } else if scream && !modplug_loops && !self.quirks.has(Quirk::ImpulseTracker209) {
                         // Done: a second loop command starts from here.
                         state.loop_row = row + 1;
                     }
@@ -1141,7 +1148,7 @@ impl Player {
                 // Impulse Tracker settled the row's slide memory at its
                 // start, and both columns slide by what it settled on.
                 let amount = if format == Format::It {
-                    state.mem_porta_up as i32 * 4
+                    state.mem_porta_up as i32 * if self.quirks.has(Quirk::ImpulseTracker214) { 1 } else { 4 }
                 } else {
                     recall(&mut state.mem_porta_up, cell.vol.saturating_mul(4)) as i32 * 4
                 };
@@ -1223,6 +1230,7 @@ impl Player {
                 state.volume = (state.volume + slide(st3_priority(format, p), false, scream, fast)).clamp(0, 64);
             }
             Fx::GlobalVolSlide(p) => {
+                let p = if self.quirks.has(Quirk::ImpulseTracker211) && (1..15).contains(&(p & 15)) && p >> 4 != 15 { p & 15 } else { p };
                 // FastTracker's global volume runs 0..=64.
                 let step = slide(p, false, scream, false) * if scream { 1 } else { 2 };
                 self.global_volume = (self.global_volume + step).clamp(0, 128);

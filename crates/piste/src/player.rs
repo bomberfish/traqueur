@@ -4926,6 +4926,131 @@ mod tests {
     }
 
     #[test]
+    fn what_an_offset_needs_beside_it_depends_on_the_impulse_tracker() {
+        // As versions 2.14, 2.14 patch 3 and 2.14 patch 5 played them.
+        let position = |quirk: Option<Quirk>, beside: Cell| {
+            let mut module = module(Format::It, vec![note(61), Cell { effect: 15, param: 8, ..beside }]);
+            module.samples[0].data = vec![1000; 8192];
+            module.samples[0].loop_.end = 8192;
+            quirk.map(|quirk| module.quirks.set(quirk));
+            let mut player = Player::new(Song::new(module), 48_000);
+            run(&mut player, 7);
+            player.voices[0].cursor.position >> crate::mixer::FRAC_BITS
+        };
+        let (instrument, off) = (Cell { instrument: 1, ..Cell::default() }, Cell { note: NOTE_OFF, ..Cell::default() });
+        for (quirk, beside, moves) in [
+            (Some(Quirk::ImpulseTracker214), instrument, true),
+            (Some(Quirk::OffsetNeedsNote), instrument, false),
+            (None, instrument, true),
+            (Some(Quirk::ImpulseTracker214), off, true),
+            (Some(Quirk::OffsetNeedsNote), off, false),
+            (None, off, false),
+            (Some(Quirk::OffsetNeedsNote), note(61), true),
+        ] {
+            assert_eq!(position(quirk, beside) >= 2048, moves, "{quirk:?} {beside:?}");
+        }
+    }
+
+    #[test]
+    fn early_impulse_trackers_keep_volume_column_slides_at_another_scale() {
+        // `E1` in the volume column, then `E00`: 4 a tick and 4 again, or
+        // up to 2.14's second patch 4 and then 16.
+        let pitch = |early: bool| {
+            let column = Cell { vol_cmd: VolCmd::PortaDown, vol: 1, ..Cell::default() };
+            let mut module = module(Format::It, vec![note(61), column, Cell { effect: 5, ..Cell::default() }]);
+            module.linear_slides = true;
+            if early {
+                module.quirks.set(Quirk::ImpulseTracker214);
+            }
+            let mut player = Player::new(Song::new(module), 48_000);
+            run(&mut player, 12);
+            let first = player.channels[0].period;
+            run(&mut player, 6);
+            (first, player.channels[0].period)
+        };
+        let slid = |from: i32, amount: i32| (0..5).fold(from, |period, _| crate::tables::hertz_linear_slide(period, -amount));
+        let first = slid(-8363, 16);
+        assert_eq!(pitch(false), (first, slid(first, 16)));
+        assert_eq!(pitch(true), (first, slid(first, 64)));
+    }
+
+    #[test]
+    fn older_impulse_trackers_play_their_own_way() {
+        let play = |quirk: Option<Quirk>, cells: Vec<Cell>, ticks: usize, set: fn(&mut Module)| {
+            let mut module = module(Format::It, cells);
+            set(&mut module);
+            quirk.map(|quirk| module.quirks.set(quirk));
+            let mut player = Player::new(Song::new(module), 48_000);
+            run(&mut player, ticks);
+            player
+        };
+        let fx = |effect: u8, param: u8| Cell { effect, param, ..Cell::default() };
+
+        // `W35`, five ticks of it.
+        let volume = |quirk| play(quirk, vec![fx(22, 0x80), fx(23, 0x35)], 12, |_| ()).global_volume;
+        assert_eq!((volume(None), volume(Some(Quirk::ImpulseTracker211))), (128, 103));
+
+        // `SB1` on row 3 after a finished loop from row 0: back to the row
+        // after the loop, or before 2.10 to its start.
+        let rows = |quirk| {
+            let cells = vec![fx(19, 0xB0), fx(19, 0xB1), Cell::default(), fx(19, 0xB1), Cell::default()];
+            play(quirk, cells, 6 * 6 + 1, |_| ()).row()
+        };
+        assert_eq!((rows(None), rows(Some(Quirk::ImpulseTracker209))), (2, 0));
+
+        // A break beside a loop, to its right; and two channels' loops.
+        let place = |quirk, cells: Vec<Cell>, rows: usize| {
+            let wide = |module: &mut Module| {
+                module.channels = 2;
+                module.channel_settings = vec![Default::default(); 2];
+                module.patterns[0].rows /= 2;
+                module.orders = vec![0, 0];
+            };
+            let player = play(quirk, cells, 6 * rows + 1, wide);
+            (player.order(), player.row())
+        };
+        let beside = vec![Cell::default(), Cell::default(), fx(19, 0xB1), fx(3, 0), Cell::default(), Cell::default()];
+        assert_eq!(place(None, beside.clone(), 2), (0, 0));
+        assert_eq!(place(Some(Quirk::BreakBeatsLoop), beside, 2), (1, 0));
+        let mut both = vec![Cell::default(); 8];
+        (both[2], both[5]) = (fx(19, 0xB0), fx(19, 0xB1));
+        assert_eq!(place(None, both.clone(), 3), (0, 0));
+        assert_eq!(place(Some(Quirk::SharedLoop), both, 3), (0, 1));
+
+        // `T14` slides from 125 or is nothing at all.
+        let tempo = |quirk| play(quirk, vec![fx(20, 0x14)], 6, |_| ()).tempo();
+        assert_eq!((tempo(None), tempo(Some(Quirk::NoTempoSlides))), (145, 125));
+
+        // A sample to the left whose instrument is to the right, or with no
+        // instruments at all.
+        let pan = |quirk, cells: Vec<Cell>, instruments: bool, old_effects: bool| {
+            let mut module = module(Format::It, cells);
+            module.samples[0].panning = Some(32);
+            module.old_effects = old_effects;
+            if instruments {
+                module = with_instrument(module, crate::module::Instrument { default_pan: Some(224), ..Default::default() });
+            }
+            module.quirks = Default::default();
+            Option::map(quirk, |quirk| module.quirks.set(quirk));
+            let mut player = Player::new(Song::new(module), 48_000);
+            run(&mut player, 7);
+            player.voices[0].gains.target_left > player.voices[0].gains.target_right
+        };
+        let (named, unnamed) = (vec![note(61); 2], vec![note(61), Cell { instrument: 0, ..note(61) }]);
+        for (quirk, cells, instruments, old_effects, left) in [
+            (None, &named, true, true, true),
+            (Some(Quirk::ImpulseTracker211), &named, true, false, true),
+            (Some(Quirk::ImpulseTracker211), &named, true, true, false),
+            (Some(Quirk::ImpulseTracker211), &unnamed, true, true, true),
+            (Some(Quirk::InstrumentPansFirst), &named, true, false, false),
+            (Some(Quirk::InstrumentPansFirst), &named, false, false, false),
+            (None, &named, false, false, true),
+        ] {
+            assert_eq!(pan(quirk, cells.clone(), instruments, old_effects), left, "{quirk:?} {instruments} {old_effects}");
+        }
+    }
+
+    #[test]
     fn impulse_tracker_slides_in_both_columns_share_a_memory() {
         // A slide down of 9 in the volume column beside E02: the effect
         // column has the last word, and both columns slide by its 2.

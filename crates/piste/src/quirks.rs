@@ -160,6 +160,35 @@ pub enum Quirk {
     /// passes over the last tick before each of its points, so that it runs
     /// fast. (Not with old effects on.)
     EnvelopesSkipTicks,
+    /// Impulse Tracker up to 2.14's second patch. The volume column's pitch
+    /// slides keep their amount in the memory they share with `Exx` and
+    /// `Fxx` at four times the scale, and `Oxx` beside a note-off moves the
+    /// note that is ending.
+    ImpulseTracker214,
+    /// Impulse Tracker 2.12: an instrument's own panning goes before its
+    /// sample's, and a sample's counts for nothing in a song without
+    /// instruments.
+    InstrumentPansFirst,
+    /// Impulse Tracker up to 2.11: `Wxy` with both digits slides down by
+    /// the second, and with old effects on an instrument's panning goes
+    /// before its sample's on the rows that name it.
+    ImpulseTracker211,
+    /// Impulse Tracker up to 2.09: a pattern loop that has finished keeps
+    /// its start.
+    ImpulseTracker209,
+    /// Impulse Tracker 2.08: the "old effects" switch is also the one that
+    /// gives `Gxx` a memory of its own.
+    OldEffectsPartMemories,
+    /// Impulse Tracker before 2.00: a break to the right of a pattern loop
+    /// goes before it.
+    BreakBeatsLoop,
+    /// Impulse Tracker before 1.04: all channels share one pattern loop.
+    SharedLoop,
+    /// Impulse Tracker up to 2.06: `T` only sets the tempo, from 33 up.
+    NoTempoSlides,
+    /// Impulse Tracker 2.14's third patch: `Oxx` needs a note beside it, an
+    /// instrument number being enough before and since.
+    OffsetNeedsNote,
     /// Scream Tracker up to 3.01. A pattern loop with no start given comes
     /// back to its own row, one that has finished keeps its start, and a
     /// break does not wait for it. `Oxx` has no memory; `S1x`, `S8x` and
@@ -174,7 +203,7 @@ pub enum Quirk {
 }
 
 impl Quirk {
-    pub const ALL: [Quirk; 46] = [
+    pub const ALL: [Quirk; 55] = [
         Quirk::VblankTiming,
         Quirk::VblankSuspect,
         Quirk::TempoOnSecondTick,
@@ -219,6 +248,15 @@ impl Quirk {
         Quirk::ChannelFinetune,
         Quirk::UnplayedDelaySetsPeriod,
         Quirk::EnvelopesSkipTicks,
+        Quirk::ImpulseTracker214,
+        Quirk::InstrumentPansFirst,
+        Quirk::ImpulseTracker211,
+        Quirk::ImpulseTracker209,
+        Quirk::OldEffectsPartMemories,
+        Quirk::BreakBeatsLoop,
+        Quirk::SharedLoop,
+        Quirk::NoTempoSlides,
+        Quirk::OffsetNeedsNote,
         Quirk::ScreamTracker301,
         Quirk::ScreamTracker303,
     ];
@@ -270,6 +308,15 @@ impl Quirk {
             Quirk::ChannelFinetune => "finetune per channel",
             Quirk::UnplayedDelaySetsPeriod => "unplayed delays set the period",
             Quirk::EnvelopesSkipTicks => "envelopes skip ticks",
+            Quirk::ImpulseTracker214 => "effects as before version 2.14's patch 3",
+            Quirk::InstrumentPansFirst => "instrument panning before sample panning",
+            Quirk::ImpulseTracker211 => "effects as before version 2.12",
+            Quirk::ImpulseTracker209 => "pattern loops as before version 2.10",
+            Quirk::OldEffectsPartMemories => "old effects part the slide memories",
+            Quirk::BreakBeatsLoop => "a break goes before a loop on its left",
+            Quirk::SharedLoop => "one pattern loop for all channels",
+            Quirk::NoTempoSlides => "no tempo slides",
+            Quirk::OffsetNeedsNote => "offsets need a note",
             Quirk::ScreamTracker301 => "effects as before version 3.03",
             Quirk::ScreamTracker303 => "effects as before version 3.20",
         }

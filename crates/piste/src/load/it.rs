@@ -371,6 +371,24 @@ pub fn load(data: &[u8]) -> Result<Module> {
     if matches!(module.tracker.as_str(), "Impulse Tracker 2.13" | "Impulse Tracker 2.14") && !module.old_effects {
         module.quirks.set(crate::quirks::Quirk::EnvelopesSkipTicks);
     }
+    if module.tracker.starts_with("Impulse Tracker") {
+        use crate::quirks::Quirk;
+        for (versions, quirk) in [
+            (0..=0x0103, Quirk::SharedLoop),
+            (0..=0x01FF, Quirk::BreakBeatsLoop),
+            (0..=0x0206, Quirk::NoTempoSlides),
+            (0x0208..=0x0208, Quirk::OldEffectsPartMemories),
+            (0..=0x0209, Quirk::ImpulseTracker209),
+            (0..=0x0211, Quirk::ImpulseTracker211),
+            (0x0212..=0x0212, Quirk::InstrumentPansFirst),
+            (0..=0x0215, Quirk::ImpulseTracker214),
+            (0x0216..=0x0216, Quirk::OffsetNeedsNote),
+        ] {
+            if versions.contains(&header.cwtv) {
+                module.quirks.set(quirk);
+            }
+        }
+    }
     if crate::player::heard_with_mmx(&module) {
         // Impulse Tracker's Sound Blaster 16 MMX driver widens samples of eight bits by
         // writing them into both bytes, so that a sample turned upside down
@@ -1737,7 +1755,16 @@ mod tests {
         assert_eq!(module.patterns[0].cells.len(), 12);
         // With its edit history present this is Impulse Tracker's work.
         assert_eq!(module.tracker, "Impulse Tracker 2.14");
-        assert!(module.quirks.has(crate::quirks::Quirk::EnvelopesSkipTicks));
+        use crate::quirks::Quirk;
+        assert!(module.quirks.has(Quirk::EnvelopesSkipTicks));
+        // Each release's ways go by the version it leaves.
+        let stamp = file.cwtv;
+        for (cwtv, early, third) in [(0x0212, true, false), (0x0215, true, false), (0x0216, false, true), (0x0217, false, false)] {
+            file.cwtv = cwtv;
+            let quirks = load(&file.build()).unwrap().quirks;
+            assert_eq!((quirks.has(Quirk::ImpulseTracker214), quirks.has(Quirk::OffsetNeedsNote)), (early, third), "{cwtv:x}");
+        }
+        file.cwtv = stamp;
 
         // Without the names the patterns decide.
         file.extra.truncate(2 + 16 + 4896);

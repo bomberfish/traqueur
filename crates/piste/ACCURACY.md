@@ -243,14 +243,39 @@ the same as piste. The two in patch 3
 were saved by later versions than plain 2.14: one makes no sound there, for no
 reason yet known, and the other has envelopes, which 2.14 plays differently.
 
-That is something it2play, which follows 2.15, does not have.
 Impulse Tracker 2.13 and 2.14 step over the tick before each point of an
 envelope, unless old effects are on, so their envelopes run fast; the notes
 to 2.14's first patch own up to it. The code that does it is in those two
 versions alone, of all from 2.00 to patch 3 that were looked at (not 2.01 to
 2.03), and both leave their number in what they save. Of 360 songs picked at
 random from Modland, 20 have instruments and come from them without old
-effects (leaving out ModPlug Tracker's, which also say 2.14). The rule gives the levels measured on each tick of a held note.
+effects (leaving out ModPlug Tracker's, which also say 2.14). The rule gives
+the levels measured on each tick of a held note. (it2play follows 2.15, and
+does not have it.)
+
+Other rules changed between its versions too, and a song plays by those of the
+one that saved it. They were read from the programs, then each was tried with
+a small song in the version named, recorded, and compared with piste:
+
+| Saved by | What differs from the last version | Recorded in |
+| --- | --- | --- |
+| 2.14 patch 3 | `Oxx` needs a note beside it, not just an instrument | patch 3 |
+| up to 2.14 patch 2 | `Oxx` beside a note-off moves the note that is ending; slides in the volume column leave another amount for `E00`, `F00` and `G00` | 2.12, 2.14 |
+| 2.12 | an instrument's panning goes before its sample's, and a sample's is ignored without instruments | 2.12 |
+| up to 2.11 | `Wxy` with both digits slides down; with old effects, an instrument's panning goes before its sample's | 2.11 |
+| up to 2.09 | a finished pattern loop keeps its start | 2.09 |
+| 2.08 | "old effects" also gives `Gxx` its own memory | 2.08 |
+| up to 2.06 | `T` below 33 does nothing, and `T00` recalls nothing | not recorded |
+| 1.x | a break to the right of a loop wins; before 1.04 all channels share one loop | see below |
+
+The loop rules were checked against libxmp's five tests of them, which give the
+row at every tick for versions 1.00 to 2.10: piste has every one right. In
+2.09 itself a song with two loop ends after one start repeats for ever; piste
+plays the same rows, and ends the song there. Versions before 2.07 would not
+play the test songs, so the rule for `T` rests on the program alone.
+Other differences that were read and not taken over, for want of a recording:
+sample panning before 2.09, vibrato beside note-offs before 2.09, note-offs
+beside glides before 2.08, and tremor in 2.00.
 
 In its usual mixing mode Impulse Tracker has 128 levels of volume for a voice,
 and the measured levels show it. Its 32-bit modes have 32,768, as piste and
