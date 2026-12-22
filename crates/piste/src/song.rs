@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::load::LoadError;
 use crate::module::{Envelope, Format, Instrument, Loop, Module, ORDER_SKIP};
-use crate::player::Player;
+use crate::player::{Player, Rests};
 use crate::quirks::Quirk;
 use crate::wave::{GUARD_BEFORE, Prepared, Turn};
 
@@ -51,6 +51,13 @@ impl Song {
         let backwards = crate::player::plays_backwards(&module);
         let held = module.ultratracker.is_some();
         let rests = crate::player::rests(&module);
+        let nexts: Vec<Option<i16>> = match rests {
+            // (After the last is whatever was in the card's memory.)
+            Rests::OnNext => (1..=module.samples.len())
+                .map(|index| module.samples[index..].iter().find_map(|sample| sample.data.first().copied()))
+                .collect(),
+            _ => Vec::new(),
+        };
         if module.amiga {
             crate::paula::prepare();
         }
@@ -65,13 +72,20 @@ impl Song {
         let waves = module
             .samples
             .iter_mut()
-            .map(|sample| {
+            .enumerate()
+            .map(|(index, sample)| {
                 let (frames, loop_) = (sample.data.len() as u32, sample.loop_);
                 let lead = tails && sample.right.is_empty() && loop_.is_active() && loop_.start == 0 && loop_.end < frames;
                 if !lead {
                     let mut prepared = Prepared::take_with(sample, turn, backwards, held);
-                    if rests {
-                        prepared.rest();
+                    match rests {
+                        Rests::Never => {}
+                        Rests::OnLast => prepared.rest(None),
+                        Rests::OnNext => {
+                            if let Some(value) = nexts[index].filter(|&value| value != 0) {
+                                prepared.rest(Some(value));
+                            }
+                        }
                     }
                     return prepared;
                 }
@@ -118,7 +132,7 @@ impl Song {
     pub fn sample_wave(&self, sample: usize) -> Option<(&[i16], Option<usize>)> {
         let prepared = self.waves.get(sample)?;
         let wave = prepared.sustain.as_ref().unwrap_or(&prepared.main);
-        // (One that rests on its last value has no loop to speak of.)
+        // (One that only rests where it ends has no loop to speak of.)
         let end = if wave.rests { wave.loop_start } else { wave.end };
         let frames = wave.data.get(GUARD_BEFORE..GUARD_BEFORE + end as usize)?;
         Some((frames, (wave.loops() && !wave.rests).then_some(wave.loop_start as usize)))

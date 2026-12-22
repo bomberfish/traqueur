@@ -100,7 +100,7 @@ pub(super) fn made(module: &Module) -> bool {
 /// Whether the song shows that its author had a Gravis Ultrasound. Only
 /// there do channels go anywhere but to alternate sides, and only there is
 /// a sample heard past its first 65535 frames.
-fn for_ultrasound(module: &Module) -> bool {
+pub(super) fn for_ultrasound(module: &Module) -> bool {
     let moved = |cell: &Cell| cell.effect == letter(b'S') && cell.param >> 4 == 8;
     let usual = |(index, pan): (usize, u8)| pan >> 4 == if index % 2 == 0 { 4 } else { 11 } || (index % 2 == 1 && pan >> 4 == 12);
     module.patterns.iter().any(|pattern| pattern.cells.iter().any(moved))
@@ -524,6 +524,9 @@ impl Player {
             // (An instrument the song lacks is an empty one: it is silent.)
             let wave = song.waves.get(state.sample).filter(|_| song.sample_frames(state.sample) > 0).map(|wave| &wave.main);
             let voice = wave.and_then(|wave| {
+                if wave.is_past(start) {
+                    return None;
+                }
                 // (The Ultrasound brings a place past the loop back round it.)
                 let position = match start.checked_sub(wave.loop_end) {
                     Some(past) if wave.loops() => wave.loop_start + if card { past % (wave.loop_end - wave.loop_start).max(1) } else { 0 },
@@ -623,6 +626,24 @@ mod tests {
         }
         heard.retain(|(row, ..)| *row < cells.len());
         heard
+    }
+
+    #[test]
+    fn an_ultrasound_s_voice_ends_on_the_next_sample_s_first_byte() {
+        let heard = |pan: u8, first: i16| {
+            let mut module = module(&[cell(24, 1, 0, 0)], pan);
+            module.samples[0].loop_ = Loop::default();
+            module.samples[1].data[0] = first;
+            let mut player = Player::new(Song::new(module), 48_000);
+            let (mut left, mut right) = (vec![0.0; 48_000], vec![0.0; 48_000]);
+            player.render(&mut left, &mut right, None);
+            (left[1000] + right[1000], left[47_999] + right[47_999])
+        };
+        let (playing, after) = heard(7, -16_000);
+        assert!((after / playing + 2.0).abs() < 0.01, "{playing} {after}");
+        assert_eq!(heard(7, 0).1, 0.0);
+        // (Nor on a Sound Blaster.)
+        assert_eq!(heard(4, -16_000).1, 0.0);
     }
 
     /// When each of the first rows begins, in thousandths of a second.

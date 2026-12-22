@@ -30,7 +30,7 @@ pub(crate) struct Wave {
     /// The loop, in playable frames; `loop_end == 0` when there is none.
     pub loop_start: u32,
     pub loop_end: u32,
-    /// The loop is only the last value, over and over: see [`Prepared::rest`].
+    /// The loop is only one value, over and over: see [`Prepared::rest`].
     pub rests: bool,
 }
 
@@ -47,16 +47,16 @@ impl Wave {
         !self.right.is_empty()
     }
 
-    /// Has a sample without a loop go on at its last value instead of
-    /// ending: a loop of nothing else.
-    fn rest(&mut self) {
+    /// Has a sample without a loop go on at one value, or its last, instead
+    /// of ending: a loop of nothing else.
+    fn rest(&mut self, on: Option<i16>) {
         if self.loops() || self.is_empty() {
             return;
         }
         let end = GUARD_BEFORE + self.end as usize;
         for data in [&mut self.data, &mut self.right].into_iter().filter(|data| data.len() >= end) {
             data.truncate(end);
-            let last = data[end - 1];
+            let last = on.unwrap_or(data[end - 1]);
             data.extend(std::iter::repeat_n(last, REST as usize + GUARD_AFTER));
         }
         (self.loop_start, self.loop_end) = (self.end, self.end + REST);
@@ -325,13 +325,13 @@ impl Prepared {
         }
     }
 
-    /// Has the sample rest on its last value where it would end, as a Gravis
-    /// Ultrasound's voices do.
-    pub fn rest(&mut self) {
-        self.main.rest();
+    /// Has the sample rest where it would end, as a Gravis Ultrasound's voices
+    /// do: on a value, or its last.
+    pub fn rest(&mut self, on: Option<i16>) {
+        self.main.rest(on);
         if let Some(reversed) = &mut self.reversed {
-            reversed.whole.rest();
-            reversed.looped.rest();
+            reversed.whole.rest(on);
+            reversed.looped.rest(on);
         }
     }
 

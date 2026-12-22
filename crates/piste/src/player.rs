@@ -289,11 +289,26 @@ fn own_way(module: &Module) -> bool {
         || orpheus::made(module)
 }
 
-/// Whether a sample that has run out leaves its last value in the output until
-/// the next note. A Gravis Ultrasound adds in every voice, playing or not, and
-/// these programs leave theirs where they end.
-pub(crate) fn rests(module: &Module) -> bool {
-    ultratracker::made(module) || polytracker::made(module) || digitrakker::made(module)
+/// What a sample that has run out leaves in the output until the next note.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Rests {
+    Never,
+    /// Its last value.
+    OnLast,
+    /// The first of the sample after it in the card's memory.
+    OnNext,
+}
+
+/// A Gravis Ultrasound adds in every voice, playing or not, and some programs
+/// leave theirs where they end.
+pub(crate) fn rests(module: &Module) -> Rests {
+    if ultratracker::made(module) || polytracker::made(module) || digitrakker::made(module) {
+        Rests::OnLast
+    } else if multitracker::made(module) && multitracker::for_ultrasound(module) {
+        Rests::OnNext
+    } else {
+        Rests::Never
+    }
 }
 
 /// Whether any of a module's effects play samples backwards, so that its

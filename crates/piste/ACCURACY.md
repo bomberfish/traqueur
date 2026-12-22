@@ -481,15 +481,20 @@ only there are those heard. Nor does it say which version saved it: 1.00b and
 1.01b write the same number. Both programs' code was compared in part and
 only one difference seen, in when `EDx` is looked at.
 
+On an Ultrasound a sample that has run out leaves a step in the output until the
+channel's next note, as in UltraTracker below, but not at its own last value:
+MultiTracker lets the voice end one byte late, on the first of the sample after
+it in the card's memory. In songs with samples that start away from zero these
+are the loudest thing piste had wrong. Six where it matters most were recorded
+again: they went from a mean of 0.905 to 0.977, and one from 0.701 to 0.983.
+After the last sample is whatever the card's memory had before, which piste
+takes for nothing.
+
 What remains:
 
 - on an Ultrasound, where in a row its first round of effects falls. It
   depends on how fast the PC answered an interrupt, and can move a slide by one
   round;
-- in one Ultrasound recording, a drum that has run out leaves a step in the
-  output, about 40 ms long, which lowers that song's score to 0.704. It is
-  likely the byte after the sample, held by the card. piste does not do it;
-  whether a real card did is not known;
 - how far apart a real Ultrasound put the sides;
 - the Sound Blaster's eight-bit mixing, which piste does in full.
 
