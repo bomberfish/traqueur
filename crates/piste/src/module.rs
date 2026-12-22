@@ -372,6 +372,44 @@ impl Default for ChannelSetting {
     }
 }
 
+/// StarTrekker's synthetic instruments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StarTrekker {
+    /// One for each instrument that has one.
+    pub sounds: Vec<Option<AmSound>>,
+    /// Which of the samples is the first of the four waveforms: a sine, a
+    /// sawtooth, a pulse, and noise.
+    pub first_wave: usize,
+    /// Version 1.3's `Exy` runs a macro the user has loaded, which no song
+    /// holds, where earlier ones switch the filter.
+    pub macros: bool,
+}
+
+/// An "AM" sound: a short waveform with an envelope, a vibrato and a steady
+/// fall in pitch. Levels go to 256; stages are a level to reach and how far
+/// to move towards it on each tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AmSound {
+    /// The level a note begins at.
+    pub level: i16,
+    pub attack: (i16, i16),
+    pub second_attack: (i16, i16),
+    pub decay: (i16, i16),
+    /// Ticks to stay there before the release, less one.
+    pub sustain: i16,
+    /// How far to fall on each tick after that.
+    pub release: i16,
+    /// 0..=3.
+    pub wave: u8,
+    /// Added to the period on every tick.
+    pub fall: i16,
+    pub vibrato_depth: i16,
+    /// In degrees a tick.
+    pub vibrato_speed: i16,
+    /// Octaves to go down.
+    pub octave: u8,
+}
+
 /// How notes become pitch, where a format has its own rule rather than
 /// its rule family's.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -917,6 +955,9 @@ pub struct Module {
     pub farandole: Option<Box<Farandole>>,
     /// ...and an Imago Orpheus song.
     pub orpheus: Option<Box<Orpheus>>,
+    /// The sounds a StarTrekker song keeps in a second file, once they are
+    /// added ([`Module::add_companion`]).
+    pub startrekker: Option<Box<StarTrekker>>,
     /// Periods are clamped to the Amiga's range (ProTracker, S3M's flag).
     pub amiga_limits: bool,
     /// Music for the Amiga's own sound chip, which the player can imitate.
@@ -1016,6 +1057,7 @@ impl Module {
             xtracker: None,
             digitrakker: None,
             ultratracker: None,
+            startrekker: None,
             farandole: None,
             orpheus: None,
             amiga_limits: false,

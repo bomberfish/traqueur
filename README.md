@@ -17,9 +17,9 @@ parts of it are still changing.
 - Linux, Windows and the browser version get far less testing than macOS.
 - Settings, their file and piste's API can still change without notice.
 - Playback is closest to the original for ProTracker, FastTracker 2,
-  Impulse Tracker and Scream Tracker 3 files. Of the Amiga's older
-  trackers, SoundTracker's automatic volume slides and StarTrekker's
-  synthesised instruments are missing. [ACCURACY.md](crates/piste/ACCURACY.md) has the measurements.
+  Impulse Tracker and Scream Tracker 3 files. A StarTrekker song's
+  synthesised instruments are in a second file, `song.mod.nt`: keep it
+  beside the song, and in a browser choose both or their folder. [ACCURACY.md](crates/piste/ACCURACY.md) has the measurements.
 
 If a song sounds wrong, an issue naming the file and the tracker it was
 made in helps a great deal.

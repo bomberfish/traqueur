@@ -17,7 +17,7 @@ use super::effects::{decode, Fx};
 use super::voice::Voice;
 use super::{Amiga, Player};
 use crate::mixer::FRAC_BITS;
-use crate::module::{Cell, Format, Loop, Module, Pitch};
+use crate::module::{AmSound, Cell, Format, Loop, Module, Pitch};
 use crate::quirks::{Quirk, Quirks};
 use crate::song::Song;
 use crate::tables::PROTRACKER_FINETUNED;
@@ -156,6 +156,7 @@ fn older(module: &Module, quirks: Quirks) -> Option<Older> {
     let made = |name: &str| module.tracker.contains(name);
     match module.samples.len() {
         31 if made("Startrekker") || module.tracker == "NoiseTracker" => Some(Older::Noise),
+        35 if module.startrekker.is_some() => Some(Older::Noise),
         15 if made("Ultimate") => Some(Older::Ultimate),
         15 if made("oundtracker") || made("oundTracker") => Some(Older::Sound),
         _ => None,
@@ -219,6 +220,75 @@ pub(super) struct Registers {
     /// SoundTracker's slides run on their own period, which its arpeggio
     /// does not hear of.
     slid: i16,
+    am: Am,
+}
+
+/// StarTrekker's synthetic instrument on a channel.
+#[derive(Clone, Copy, Debug, Default)]
+struct Am {
+    on: bool,
+    /// The instrument last named, whatever it is.
+    instrument: usize,
+    level: i16,
+    /// 1 to 5 as the envelope goes; 0 for none.
+    stage: u8,
+    sustain: i16,
+    /// In degrees.
+    vibrato: i16,
+}
+
+/// 128 times the sine of each degree to the ninetieth, as StarTrekker has it.
+const DEGREES: [i16; 91] = [
+    0, 2, 4, 6, 8, 11, 13, 15, 17, 20, 22, 24, 26, 28, 30, 33, 35, 37, 39, 41, 43, 45, 47, 50, 52, 54, 56, 58, 60, 62, 63, 65,
+    67, 69, 71, 73, 75, 77, 78, 80, 82, 83, 85, 87, 88, 90, 92, 93, 95, 96, 98, 99, 100, 102, 103, 104, 106, 107, 108, 109, 110,
+    111, 113, 114, 115, 116, 116, 117, 118, 119, 120, 121, 121, 122, 123, 123, 124, 124, 125, 125, 126, 126, 126, 127, 127, 127,
+    127, 127, 127, 127, 128,
+];
+
+fn sine(degree: i16) -> i32 {
+    let (half, at) = (degree.rem_euclid(360) / 180, degree.rem_euclid(180) as usize);
+    // (The program's falling side has 64 where its rising one has 63.)
+    let value = if at == 150 { 64 } else { DEGREES[if at > 90 { 180 - at } else { at }] as i32 };
+    if half == 0 { value } else { -value }
+}
+
+impl Am {
+    /// A tick of the envelope. Gives whether the sound has ended.
+    fn step(&mut self, sound: &AmSound) -> bool {
+        let (target, by) = match self.stage {
+            1 => sound.attack,
+            2 => sound.second_attack,
+            3 => sound.decay,
+            4 => {
+                self.sustain = self.sustain.wrapping_sub(1);
+                if self.sustain < 0 {
+                    self.stage = 5;
+                }
+                return false;
+            }
+            _ => {
+                self.level = self.level.wrapping_sub(sound.release);
+                if self.level >= 0 {
+                    return false;
+                }
+                (self.on, self.level, self.stage) = (false, 0, 0);
+                return true;
+            }
+        };
+        let rises = self.level < target;
+        if self.level != target {
+            self.level = if rises { self.level.wrapping_add(by) } else { self.level.wrapping_sub(by) };
+            if if rises { self.level < target } else { self.level > target } {
+                return false;
+            }
+        }
+        self.level = target;
+        self.stage += 1;
+        if self.stage == 4 {
+            self.sustain = sound.sustain;
+        }
+        false
+    }
 }
 
 /// What lies past the period table in ProTracker's memory, where a high
@@ -279,6 +349,13 @@ fn wave(kind: u8, position: u8, falling: u8) -> i32 {
     }
 }
 
+/// The synthetic instrument a channel is on, if it is, and which sample the
+/// first waveform is.
+fn am_sound<'a>(song: &'a Song, am: &Am) -> Option<(&'a AmSound, usize)> {
+    let more = song.module.startrekker.as_ref().filter(|_| am.on)?;
+    Some((more.sounds.get(am.instrument)?.as_ref()?, more.first_wave))
+}
+
 impl Player {
     /// A row's first tick in one of the older trackers. Only the effects on
     /// the song and the volume are seen to here, and the period is written
@@ -301,18 +378,35 @@ impl Player {
             r.length = if looped && start > 0 { end } else { song.sample_frames(index) };
             state.volume = sample.volume as i32;
             (state.instrument, state.sample) = (index + 1, index);
+            let sound = song.module.startrekker.as_ref().and_then(|more| more.sounds.get(index)?.as_ref());
+            let r = &mut state.protracker;
+            (r.am.on, r.am.instrument) = (sound.is_some(), index);
+            if let Some(sound) = sound {
+                r.volume = (sound.level as u16 >> 2) as i32 & 0xFF;
+            }
         }
         let r = &mut state.protracker;
         let mut started = false;
-        if let Some(note) = r.note {
-            let period = table(0, note);
-            if noise && r.length == 0 {
+        // (A StarTrekker song may have a note its table does not: it plays
+        // whatever period is written.)
+        let odd = (song.module.startrekker.is_some() && (1..=120).contains(&cell.note) && r.note.is_none())
+            .then(|| (856.0 * ((49.0 - cell.note as f64) / 12.0).exp2()).round() as i16);
+        if let Some(period) = r.note.map(|note| table(0, note)).or(odd) {
+            if noise && !r.am.on && r.length == 0 {
                 // An empty sample turns the channel off.
                 self.voices[channel].active = false;
                 self.voices[channel].block = None;
             } else if noise && matches!(r.command, 3 | 5) {
                 r.wanted = if r.period == period { 0 } else { period };
                 r.upwards = r.period > period;
+            } else if let Some((sound, first)) = am_sound(song, &r.am) {
+                // (A glide goes for the note as it is, octaves and all.)
+                let wave = Block { sample: Some(first + sound.wave as usize), start: 0, length: crate::load::WAVE as u32 };
+                (r.am.level, r.am.stage, r.am.vibrato) = (sound.level, 1, 0);
+                r.period = (period as u16).checked_shl(sound.octave as u32).unwrap_or(0) as i16;
+                (r.vibrato_position, r.sample, r.looped) = (0, wave.sample, wave);
+                self.protracker_start(song, channel, wave.start, wave.length);
+                started = true;
             } else {
                 (r.period, r.slid, r.vibrato_position) = (period, period, 0);
                 let (start, length) = (r.start, r.length);
@@ -337,6 +431,7 @@ impl Player {
             _ if older == Older::Ultimate => Fx::None,
             0xB => Fx::Jump(parameter),
             0xD => Fx::Break(0),
+            0xE if song.module.startrekker.as_ref().is_some_and(|more| more.macros) => Fx::None,
             0xE => Fx::LedFilter(parameter & 1 == 0),
             0xF if noise => Fx::Speed(parameter.clamp(1, 31)),
             0xF if parameter & 15 != 0 => Fx::Speed(parameter & 15),
@@ -356,10 +451,52 @@ impl Player {
         if any {
             self.protracker_song_effect(song, channel);
         }
+        self.startrekker_tick(song, channel);
+    }
+
+    /// What StarTrekker does for a synthetic instrument at the end of every
+    /// tick.
+    fn startrekker_tick(&mut self, song: &Song, channel: usize) {
+        // (Which noise it is goes by the place in the song.)
+        let ticks = (self.order * 64 + self.row) * self.speed as usize + self.tick as usize;
+        let state = &mut self.channels[channel];
+        let r = &mut state.protracker;
+        let Some((sound, first)) = am_sound(song, &r.am).filter(|_| r.am.stage != 0) else { return };
+        let ended = r.am.step(sound);
+        state.volume = ((r.am.level as u16 >> 2) as i32 & 127).min(64);
+        r.period = r.period.wrapping_add(sound.fall);
+        // (The product's low word is what it goes by.)
+        let sway = (sound.vibrato_depth as i32 * sine(r.am.vibrato)) as i16 >> 7;
+        let period = r.period.wrapping_add(sway);
+        r.am.vibrato = r.am.vibrato.wrapping_add(sound.vibrato_speed);
+        if r.am.vibrato >= 360 {
+            r.am.vibrato -= 360;
+        }
+        self.protracker_write(channel, period);
+        self.channels[channel].unwritten = false;
+        let voice = &mut self.voices[channel];
+        if ended {
+            voice.active = false;
+            voice.block = None;
+            return;
+        }
+        // New noise takes the old's place under the voice.
+        let noise = Some(first + 3);
+        let start = (ticks % crate::load::NOISES * crate::load::WAVE) as u32;
+        if let Some(block) = voice.block.as_mut().filter(|block| block.sample == noise) {
+            let into = voice.cursor.position.saturating_sub((block.start as u64) << FRAC_BITS);
+            voice.cursor.position = ((start as u64) << FRAC_BITS) + into;
+            block.start = start;
+        }
+        for next in [&mut voice.next_block, &mut self.channels[channel].protracker.looped] {
+            if next.sample == noise {
+                next.start = start;
+            }
+        }
     }
 
     /// Any other tick in one of the older trackers.
-    fn older_tick(&mut self, channel: usize, older: Older) {
+    fn older_tick(&mut self, song: &Song, channel: usize, older: Older) {
         let tick = self.tick;
         let r = self.registers(channel);
         let parameter = r.parameter;
@@ -391,6 +528,11 @@ impl Player {
                 (5, _) => self.protracker_glide(channel),
                 (6, _) => self.protracker_vibrato(channel),
                 _ => self.protracker_period(channel),
+            }
+            // StarTrekker writes the pitch with nowhere to glide to, too.
+            let r = self.registers(channel);
+            if matches!(r.command, 3 | 5) && r.wanted == 0 && song.module.tracker.contains("Startrekker") {
+                self.protracker_period(channel);
             }
             let r = self.registers(channel);
             if matches!(r.command, 5 | 6 | 0xA) {
@@ -503,7 +645,8 @@ impl Player {
     /// Any other tick of a row, or the first of one of its repeats.
     pub(super) fn protracker_tick(&mut self, song: &Song, channel: usize) {
         if let Some(older) = older(&song.module, self.quirks) {
-            return self.older_tick(channel, older);
+            self.older_tick(song, channel, older);
+            return self.startrekker_tick(song, channel);
         }
         self.protracker_invert(song, channel);
         let tick = self.tick;
@@ -997,6 +1140,59 @@ mod tests {
         // A depth alone stops it turning, where ProTracker keeps the speed.
         let ticks = older_ticks("Startrekker", 31, &[cell(61, 1, 4, 0x44), cell(0, 0, 4, 0x04)], 12);
         assert!(ticks[7..].iter().all(|tick| tick.0 == ticks[7].0));
+    }
+
+    #[test]
+    fn startrekker_writes_the_pitch_with_nowhere_to_glide_to() {
+        let cells = [cell(61, 1, 4, 0x4F), cell(0, 0, 3, 1)];
+        let (noise, star) = (older_ticks("NoiseTracker", 31, &cells, 8), older_ticks("Startrekker", 31, &cells, 8));
+        assert_ne!(noise[7].0, 428);
+        assert_eq!((star[6].0, star[7].0), (star[5].0, 428));
+    }
+
+    /// A StarTrekker song whose instrument 3 is synthetic, and its cells.
+    fn synth_player(sound: &[(usize, i16)], cells: &[Cell]) -> Player {
+        let mut module = song_of(cells);
+        module.tracker = "Startrekker".into();
+        let mut more = vec![0; 24 + 120 * 32];
+        more[..16].copy_from_slice(b"ST1.3 ModuleINFO");
+        more[24 + 360..][..2].copy_from_slice(b"AM");
+        for &(at, value) in sound {
+            more[24 + 360 + at..][..2].copy_from_slice(&value.to_be_bytes());
+        }
+        assert!(!module.add_companion(b"something else"));
+        assert!(module.wants_companion() && module.add_companion(&more) && !module.wants_companion());
+        Player::new(Song::new(module), 48_000)
+    }
+
+    #[test]
+    fn startrekker_s_synth_follows_its_envelope() {
+        // Up from 64 to 128 by 32, down to 100 by 100, two more ticks there,
+        // then away by 60; an octave down, and falling.
+        let sound =
+            [(6, 64), (8, 128), (10, 32), (12, 128), (14, 1), (16, 100), (18, 100), (20, 0), (24, 60), (26, 1), (28, 3), (34, 1)];
+        let mut player = synth_player(&sound, &[cell(61, 3, 0, 0), Cell::default()]);
+        let ticks: Vec<(i32, i32, bool)> = (0..9)
+            .map(|_| {
+                player.skip_tick();
+                (player.channels[0].period / 4, player.channels[0].volume, player.voices[0].active)
+            })
+            .collect();
+        let expected = [24, 32, 32, 25, 25, 10, 0, 0, 0];
+        assert_eq!(ticks.iter().map(|tick| tick.1).collect::<Vec<_>>(), expected);
+        assert_eq!(ticks.iter().map(|tick| tick.0).take(3).collect::<Vec<_>>(), [859, 862, 865]);
+        assert_eq!(ticks.iter().filter(|tick| tick.2).count(), 6);
+    }
+
+    #[test]
+    fn startrekker_s_synth_glides_to_the_note_as_written() {
+        let sound = [(6, 255), (8, 255), (10, 1), (12, 255), (14, 1), (16, 255), (18, 1), (20, 99), (34, 1)];
+        let mut player = synth_player(&sound, &[cell(61, 3, 0, 0), cell(61, 0, 3, 0x40)]);
+        for _ in 0..12 {
+            player.skip_tick();
+        }
+        // From 856 towards 428, not towards the 856 it plays at.
+        assert_eq!(player.channels[0].period / 4, 856 - 5 * 0x40);
     }
 
     #[test]

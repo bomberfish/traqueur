@@ -260,10 +260,20 @@ pub fn duplicates(paths: &[PathBuf]) -> Vec<PathBuf> {
     copies
 }
 
+/// A file's song, with the sounds it keeps in another file beside it, if it
+/// does.
+fn song(path: &Path, data: &[u8]) -> Result<Arc<Song>, piste::LoadError> {
+    let mut module = piste::load::load(data)?;
+    if module.wants_companion() {
+        companions(path).any(|more| read(&more).is_ok_and(|more| module.add_companion(&more)));
+    }
+    Ok(Song::new(module))
+}
+
 /// Loads a module from disk.
 pub fn load(path: &Path, generation: u64) -> Result<Loaded, String> {
     let data = read(path).map_err(|error| format!("could not read file: {error}"))?;
-    let song = Song::load(&data).map_err(|error| error.to_string())?;
+    let song = song(path, &data).map_err(|error| error.to_string())?;
     let module = &song.module;
     let file_name = path
         .file_name()
@@ -315,7 +325,7 @@ pub struct Probe {
 /// Reads a module to describe it in the playlist.
 pub fn probe(path: &Path) -> Option<Probe> {
     let data = read(path).ok()?;
-    let song = Song::load(&data).ok()?;
+    let song = song(path, &data).ok()?;
     Some(Probe {
         title: sanitize(&song.module.title),
         format: short_format(&song.module),
@@ -367,8 +377,29 @@ pub fn is_module(path: &Path) -> bool {
     // Amiga-style names put the format first: `mod.spacedebris`.
     let suffix = path.extension().map(|ext| ext.to_string_lossy().to_ascii_lowercase());
     let prefix = name.split('.').next().unwrap_or("").to_string();
+    // (`mod.name.nt` is one's second file.)
+    if suffix.as_ref().is_some_and(|suffix| piste::load::COMPANIONS.contains(&suffix.as_str())) {
+        return false;
+    }
     suffix.is_some_and(|suffix| EXTENSIONS.contains(&suffix.as_str()))
         || (name.contains('.') && EXTENSIONS.contains(&prefix.as_str()))
+}
+
+/// Whether a file is named like the second file of a song, which has some of
+/// its sounds: `name.mod.nt`.
+pub fn is_companion(path: &Path) -> bool {
+    path.extension().is_some_and(|suffix| piste::load::COMPANIONS.iter().any(|other| suffix == *other))
+        && is_module(&path.with_extension(""))
+}
+
+/// The names such files of a song may have.
+pub fn companions(path: &Path) -> impl Iterator<Item = PathBuf> {
+    piste::load::COMPANIONS.iter().map(move |suffix| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".");
+        name.push(suffix);
+        name.into()
+    })
 }
 
 /// How many folders down from the one opened modules are looked for.
@@ -403,11 +434,15 @@ pub fn collect_modules(paths: &[PathBuf]) -> Vec<PathBuf> {
         if path.is_dir() {
             walk(path, 0, &mut out);
         } else if path.is_file() || is_held(path) {
-            // Explicitly chosen files are always tried, whatever their name.
-            out.push(path.clone());
+            // Explicitly chosen files are always tried, whatever their name,
+            // but for one that goes with a song chosen too.
+            if !(is_companion(path) && paths.contains(&path.with_extension(""))) {
+                out.push(path.clone());
+            }
         } else {
-            // A folder from a browser: only modules were held from it.
-            out.extend(held_under(path));
+            // A folder from a browser: only modules were held from it, and
+            // what goes with them.
+            out.extend(held_under(path).into_iter().filter(|path| !is_companion(path)));
         }
     }
     out

@@ -11,6 +11,7 @@ pub mod ice;
 pub mod okt;
 pub mod pt36;
 pub mod sfx;
+mod startrekker;
 mod chunk;
 mod common;
 pub mod composer669;
@@ -40,6 +41,8 @@ pub mod s3m;
 pub mod xm;
 
 pub use reader::{LoadError, Result};
+pub use startrekker::COMPANIONS;
+pub(crate) use startrekker::{NOISES, WAVE};
 
 use crate::module::{Cell, Format, Module, ORDER_SKIP, Pattern};
 use crate::quirks::{Quirk, Quirks};

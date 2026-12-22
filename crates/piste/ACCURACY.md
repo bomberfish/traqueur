@@ -407,6 +407,41 @@ What the comparison does not cover:
 - one channel modulating the next, in SoundTracker III to VI (effects 3 to B),
   which piste does not play.
 
+### StarTrekker
+
+StarTrekker 1.2 and 1.3 have synthetic instruments, which they save beside the
+song in a file of their own: `song.mod` has a `song.mod.nt`. Each is one of four
+waveforms with an envelope, a vibrato, and a pitch that falls steadily.
+
+Version 1.3 was unpacked in a 68000 emulator, and its own routines run on 34 of
+Modland's songs with such a file, for 6000 ticks (two minutes) each. On every
+tick each channel's period, volume and waveform were compared with piste's: 32
+songs are the same throughout, 437,000 ticks of synthetic sound among them. The
+other two differ only where the sound chip is left on a word just past the end
+of the song, silent in piste, which the emulator holds nothing real for. So are
+libxmp's five test songs, but for the same word in one.
+
+A replay routine for such songs that is passed around differs from the program:
+
+- it starts a synthetic note over where the program glides to it, and the
+  program glides to the note as written, whatever octave the sound is in. None
+  of the 34 songs does this;
+- it mirrors half a sine for the vibrato. The program's whole one has 64 at
+  150 degrees where it has 63 at 30.
+
+The program also writes a channel's pitch again on a glide with nowhere to go,
+which NoiseTracker does not. And in 1.3 `Exy` no longer switches the filter: it
+runs a macro the user has loaded, which songs do not hold.
+
+What remains:
+
+- noise is made anew on each tick from where the screen's beam happens to be, so
+  piste's is as noisy but not the same;
+- songs with eight channels play without these instruments, as do songs whose
+  second file is missing;
+- 1.2 was read only in part: its synthesiser is the same code as 1.3's, but its
+  songs were run in 1.3.
+
 ### MultiTracker
 
 MultiTracker 1.01b was played on both cards it had drivers for, with songs

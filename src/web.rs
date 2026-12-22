@@ -65,10 +65,18 @@ fn hold(path: PathBuf, size: f64, source: Source) {
     SOURCES.with_borrow_mut(|sources| sources.insert(path, source));
 }
 
-/// Reads a held file, which can then be loaded for as long as what is
-/// returned lives. `None` for a file the browser will not give up (changed
-/// or gone since it was chosen).
-pub async fn fetch(path: &Path) -> Option<Arc<[u8]>> {
+/// Reads a held file, and what goes with it, which can then be loaded for as
+/// long as what is returned lives. `None` for a file the browser will not
+/// give up (changed or gone since it was chosen).
+pub async fn fetch(path: &Path) -> Option<Vec<Arc<[u8]>>> {
+    let mut lent = vec![fetch_one(path).await?];
+    for more in track::companions(path) {
+        lent.extend(fetch_one(&more).await);
+    }
+    Some(lent)
+}
+
+async fn fetch_one(path: &Path) -> Option<Arc<[u8]>> {
     if let Some(bytes) = track::lent(path) {
         return Some(bytes);
     }
@@ -96,16 +104,19 @@ fn listed(files: Option<FileList>) -> Vec<web_sys::File> {
 /// Takes the files of a chooser or a drop and passes on the paths they are
 /// held under.
 fn take_files(files: Option<FileList>) {
-    let paths: Vec<PathBuf> = listed(files)
-        .into_iter()
-        .map(|file| {
-            let name = file.name();
-            let name = Path::new(&name).file_name().map_or_else(|| "module".into(), |name| name.to_os_string());
-            let path = new_place().join(name);
-            hold(path.clone(), file.size(), Source::File(file));
-            path
-        })
-        .collect();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    // Songs first, for what goes with one to be put beside it.
+    let (more, songs): (Vec<_>, Vec<_>) =
+        listed(files).into_iter().partition(|file| track::is_companion(Path::new(&file.name())));
+    for file in songs.into_iter().chain(more) {
+        let name = file.name();
+        let name = Path::new(&name).file_name().map_or_else(|| "module".into(), |name| name.to_os_string());
+        let song = Path::new(&name).with_extension("");
+        let song = paths.iter().find(|path| track::is_companion(Path::new(&name)) && path.file_name() == Some(song.as_os_str()));
+        let path = song.map_or_else(|| new_place().join(&name), |song| song.with_file_name(&name));
+        hold(path.clone(), file.size(), Source::File(file));
+        paths.push(path);
+    }
     if !paths.is_empty() {
         send(paths);
     }
@@ -133,7 +144,7 @@ fn take_folder(files: Option<FileList>) {
             continue;
         }
         let path = place.join(&relative);
-        if track::is_module(&path) {
+        if track::is_module(&path) || track::is_companion(&path) {
             hold(path, file.size(), Source::File(file));
         }
     }
@@ -165,7 +176,7 @@ async fn walk(directory: FileSystemDirectoryHandle, path: PathBuf) {
                 if depth < track::MAX_DEPTH {
                     left.push((entry.unchecked_into(), path, depth + 1));
                 }
-            } else if track::is_module(&path) {
+            } else if track::is_module(&path) || track::is_companion(&path) {
                 let handle: FileSystemFileHandle = entry.unchecked_into();
                 // For its size; the contents stay where they are.
                 let Ok(file) = JsFuture::from(handle.get_file()).await else { continue };
