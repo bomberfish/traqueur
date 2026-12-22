@@ -169,6 +169,43 @@ ProTracker's order logic, taken from its clone's source), all 200 XMs, all
 Scream Tracker takes whatever lies in memory after the pattern for a row;
 piste plays an empty one.
 
+## Against the original programs
+
+Ports can be wrong in the same way as piste, so the trackers themselves are
+run too, on songs picked at random from Modland's folders for each. The DOS
+ones play in DOSBox-X, which records its emulated sound card; piste is
+rendered at the rate the tracker mixes at, and compared in half-second
+windows over about the first half minute.
+
+| Program | Songs | Mean correlation |
+|---|---|---|
+| FastTracker 2.09, Sound Blaster 16 at 44,000 Hz | 13 | 0.990 to 1.000 |
+| Impulse Tracker 2.14, Sound Blaster 16 at 45,454 Hz | 11 | 0.962 to 1.000 |
+| Scream Tracker 3.21, Gravis Ultrasound | 7 | 0.851 to 0.996 |
+
+ft2play and it2play were checked the same way on a few of the songs, and
+score the same as piste. One more Impulse Tracker song made no sound in the
+emulator. Scream Tracker on a Sound Blaster is not settled: five songs score
+0.35 to 0.58, and it is not known yet whether the emulation, the comparison
+or piste is at fault.
+
+The Amiga's trackers before ProTracker are followed from their own programs:
+NoiseTracker 1.2 and 2.0, SoundTracker 2.1, III and VI, and Ultimate
+Soundtracker 1.21. The playing routines of NoiseTracker 2.0 and SoundTracker
+2.1 are run in a 68000 emulator, and the pitch and volume they give the sound
+chip compared with piste's on each tick. Of 50 songs, 48 agree on every tick
+of their first minute (39 did before piste had these trackers' rules). The
+other two use effects that mean something else in the version that made them.
+What the comparison does not cover:
+
+- songs of Ultimate Soundtracker, which are played from a reading of its code
+  alone;
+- which part of a sample loops, likewise;
+- NoiseTracker 1.x, whose vibrato is twice as deep. Its files cannot be told
+  from 2.0's, whose rules they get;
+- the automatic volume slides and channel modulation of SoundTracker III to
+  VI, which piste does not play.
+
 ## Against libopenmpt
 
 Where no original player can be run, libopenmpt is the reference. Each

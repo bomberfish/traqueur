@@ -515,6 +515,8 @@ fn load_signed(data: &[u8]) -> Result<Module> {
     // a speed: they hold slow "tempos", and never a speed and a tempo on
     // one row.
     let mut slow_tempos = false;
+    // What NoiseTracker does not have.
+    let mut beyond_noisetracker = false;
     let mut surely_cia = false;
     let (mut speed_on_row, mut tempo_on_row) = (false, false);
     seek_lenient(&mut reader, signature.pattern_offset);
@@ -536,6 +538,13 @@ fn load_signed(data: &[u8]) -> Result<Module> {
             if index % read_channels == 0 {
                 (speed_on_row, tempo_on_row) = (false, false);
             }
+            beyond_noisetracker |= match cell.effect {
+                7..=9 => true,
+                0x0D => cell.param != 0,
+                0x0E => cell.param > 1,
+                0x0F => cell.param > 0x1F,
+                _ => false,
+            };
             if cell.effect == 15 && cell.param >= 32 {
                 tempo_on_row = true;
                 slow_tempos |= cell.param < 100;
@@ -611,6 +620,17 @@ fn load_signed(data: &[u8]) -> Result<Module> {
         "Mod's Grave"
     } else if is_mk && restart_byte == 0x7F && !only_amiga_notes {
         "Scream Tracker"
+    } else if is_mk
+        && restart_byte != 0
+        && (restart_byte as usize) < song_length
+        && only_amiga_notes
+        && !has_zero_loop_length
+        && !beyond_noisetracker
+        && headers.iter().all(|header| header.finetune == 0)
+    {
+        // ProTracker always leaves 127 for the restart position, which
+        // NoiseTracker brought in.
+        "NoiseTracker"
     } else {
         signature.tracker
     }
@@ -1034,6 +1054,11 @@ fn load_soundtracker(data: &[u8]) -> Result<Module> {
                     0x0E if (param > 1 || version < Soundtracker::StIX) && auto_slides_used => auto_slide = true,
                     // Only the low nibble counts.
                     0x0F => param &= 0x0F,
+                    // The third to the sixth had its arpeggio and slides
+                    // twice more, there to modulate the next channel too;
+                    // the others none of these.
+                    3..=0x0B if version == Soundtracker::StIII => effect = (effect - 3) / 3,
+                    3..=0x0A => (effect, param) = (0, 0),
                     _ => {}
                 }
                 if auto_slide {
@@ -1066,7 +1091,15 @@ fn load_soundtracker(data: &[u8]) -> Result<Module> {
     let mut samples = Vec::with_capacity(15);
     seek_lenient(&mut reader, HEADER_BYTES + pattern_count * PATTERN_BYTES);
     for (header, shape) in headers.iter().zip(shapes.iter_mut()) {
-        // Soundtracker never plays what comes before a loop's start.
+        // Soundtracker never plays what comes before a loop's start, nor
+        // what comes after its end. One from the very start it does not
+        // loop at all: the whole sample goes round.
+        let stored = shape.length;
+        if shape.looped && shape.loop_start > 0 {
+            shape.length = shape.length.min(shape.loop_end);
+        } else if shape.looped {
+            shape.loop_end = shape.length;
+        }
         let skipped = shape.loop_start.min(shape.length);
         let next = reader.pos() + skipped as usize;
         seek_lenient(&mut reader, next);
@@ -1076,6 +1109,7 @@ fn load_soundtracker(data: &[u8]) -> Result<Module> {
         let length = shape.length as usize;
         let sample_data = if length == 0 { Vec::new() } else { Pcm::default().decode(reader.bytes_lenient(length), length).0 };
         shape.sanitize();
+        seek_lenient(&mut reader, next - skipped as usize + stored as usize);
         samples.push(header.sample(*shape, sample_data, 0));
     }
 
@@ -1524,6 +1558,37 @@ mod tests {
         file[471] = 200;
         // (709379 * 125 / 50) / ((240 - 200) * 122) = 363.4
         assert_eq!(load(&file).unwrap().initial_tempo, 363);
+    }
+
+    #[test]
+    fn soundtracker_loops_a_whole_sample_or_only_its_loop() {
+        // (The start in bytes, the lengths in words.)
+        let load_with = |start: u16| {
+            let mut file = soundtracker();
+            file[20 + 22..20 + 30].copy_from_slice(&header("", 64, 0, 64, start, 16)[22..]);
+            let sample = load(&file).unwrap().samples[0].clone();
+            (sample.data.len(), sample.loop_.start, sample.loop_.end)
+        };
+        assert_eq!(load_with(0), (128, 0, 128));
+        assert_eq!(load_with(40), (32, 0, 32));
+    }
+
+    #[test]
+    fn noisetracker_is_told_by_its_restart_position() {
+        let mut file = protracker();
+        let length = file[950];
+        assert!(length > 1);
+        file[951] = 127;
+        assert_eq!(load(&file).unwrap().tracker, "ProTracker or compatible");
+        for slot in 0..31 {
+            file[20 + slot * 30 + 24] = 0;
+        }
+        for raw in file[1084..].as_chunks_mut::<4>().0.iter_mut().take(256 * 2) {
+            raw[2] &= 0xF0;
+            raw[3] = 0;
+        }
+        file[951] = 1;
+        assert_eq!(load(&file).unwrap().tracker, "NoiseTracker");
     }
 
     #[test]

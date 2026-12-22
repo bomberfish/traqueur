@@ -13,7 +13,7 @@
 //! delay the row is counted as done once more: a row broken to beside a delay
 //! is passed over, and a loop beside one counts on every repeat.
 
-use super::effects::decode;
+use super::effects::{decode, Fx};
 use super::voice::Voice;
 use super::{Amiga, Player};
 use crate::mixer::FRAC_BITS;
@@ -26,7 +26,8 @@ const ROWS: usize = 64;
 
 /// Whether the song goes from row to row as ProTracker does.
 pub(super) fn orders(module: &Module, quirks: Quirks) -> bool {
-    module.format == Format::Mod
+    older(module, quirks).is_some()
+        || module.format == Format::Mod
         && matches!(module.type_name.as_str(), "mod" | "mo3")
         && module.tracker.starts_with("ProTracker")
         && quirks.has(Quirk::DelayBreakSkipsRow)
@@ -127,6 +128,46 @@ pub(super) fn exactly(module: &Module, quirks: Quirks) -> bool {
         .all(|quirk| quirks.has(quirk))
 }
 
+/// The trackers before ProTracker, whose replayers it grew out of. They
+/// differ from it, and from each other, in what they write and when. (From
+/// the programs themselves: NoiseTracker 1.2 and 2.0, SoundTracker 2.1,
+/// III and VI, and Ultimate Soundtracker 1.21.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Older {
+    /// NoiseTracker 2.0, and Startrekker after it.
+    Noise,
+    /// SoundTracker, from the second on.
+    Sound,
+    /// Ultimate Soundtracker.
+    Ultimate,
+}
+
+/// Which of the older trackers made the song, if one did.
+fn older(module: &Module, quirks: Quirks) -> Option<Older> {
+    let fits = module.format == Format::Mod
+        && module.type_name == "mod"
+        && module.pitch == Pitch::Family
+        && module.channels == 4
+        && module.amiga_limits
+        && quirks.has(Quirk::SampleSwap);
+    if !fits {
+        return None;
+    }
+    let made = |name: &str| module.tracker.contains(name);
+    match module.samples.len() {
+        31 if made("Startrekker") || module.tracker == "NoiseTracker" => Some(Older::Noise),
+        15 if made("Ultimate") => Some(Older::Ultimate),
+        15 if made("oundtracker") || made("oundTracker") => Some(Older::Sound),
+        _ => None,
+    }
+}
+
+/// Whether the song is played from the replayers' registers here, rather
+/// than by the rules all formats share.
+pub(super) fn by_register(module: &Module, quirks: Quirks) -> bool {
+    exactly(module, quirks) || older(module, quirks).is_some()
+}
+
 /// A stretch of sample for the sound chip to play, in frames; of silence,
 /// with no sample.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -175,6 +216,9 @@ pub(super) struct Registers {
     invert_speed: u8,
     invert_count: u8,
     invert_at: u32,
+    /// SoundTracker's slides run on their own period, which its arpeggio
+    /// does not hear of.
+    slid: i16,
 }
 
 /// What lies past the period table in ProTracker's memory, where a high
@@ -196,6 +240,11 @@ fn table(finetune: u8, index: usize) -> i16 {
 /// (36, the 0, at the latest).
 fn find(finetune: u8, period: i16) -> usize {
     (0..36).find(|&index| period >= table(finetune, index)).unwrap_or(36)
+}
+
+/// The one table the older trackers have, with nothing but zeros after it.
+fn plain(index: usize) -> i16 {
+    PROTRACKER_FINETUNED[0].get(index).map_or(0, |&period| period as i16)
 }
 
 /// The sine all its waves are read from.
@@ -220,12 +269,168 @@ fn wave(kind: u8, position: u8, falling: u8) -> i32 {
 }
 
 impl Player {
+    /// A row's first tick in one of the older trackers. Only the effects on
+    /// the song and the volume are seen to here, and the period is written
+    /// for a new note alone.
+    fn older_row(&mut self, song: &Song, channel: usize, cell: Cell, older: Older) {
+        let noise = older == Older::Noise;
+        let state = &mut self.channels[channel];
+        state.cell = cell;
+        let r = &mut state.protracker;
+        r.note = (49..=84).contains(&cell.note).then(|| cell.note as usize - 49);
+        (r.command, r.parameter) = (cell.effect & 15, cell.param);
+        if let Some(index) = (cell.instrument as usize).checked_sub(1).filter(|&index| index < song.module.samples.len()) {
+            let sample = &song.module.samples[index];
+            let Loop { start, end, .. } = sample.loop_;
+            let looped = sample.loop_.is_active();
+            r.sample = Some(index);
+            r.start = 0;
+            r.volume = sample.volume as i32;
+            r.looped = if looped { Block { sample: Some(index), start, length: end - start } } else { Block::SILENCE };
+            r.length = if looped && start > 0 { end } else { song.sample_frames(index) };
+            state.volume = sample.volume as i32;
+            (state.instrument, state.sample) = (index + 1, index);
+        }
+        let r = &mut state.protracker;
+        let mut started = false;
+        if let Some(note) = r.note {
+            let period = table(0, note);
+            if noise && r.length == 0 {
+                // An empty sample turns the channel off.
+                self.voices[channel].active = false;
+                self.voices[channel].block = None;
+            } else if noise && matches!(r.command, 3 | 5) {
+                r.wanted = if r.period == period { 0 } else { period };
+                r.upwards = r.period > period;
+            } else {
+                (r.period, r.slid, r.vibrato_position) = (period, period, 0);
+                let (start, length) = (r.start, r.length);
+                self.protracker_write(channel, period);
+                self.protracker_start(song, channel, start, length);
+                started = true;
+            }
+        } else if older == Older::Ultimate {
+            // It slides from the row's own note, there or not.
+            r.slid = 0;
+        }
+        // NoiseTracker tells the chip of the loop on every row. SoundTracker
+        // leaves it to go round what it was started on, unless what comes
+        // next is silence.
+        if noise || started || self.registers(channel).looped == Block::SILENCE {
+            self.protracker_loop(song, channel);
+        }
+
+        let r = self.registers(channel);
+        let (command, parameter) = (r.command, r.parameter);
+        let fx = match command {
+            _ if older == Older::Ultimate => Fx::None,
+            0xB => Fx::Jump(parameter),
+            0xD => Fx::Break(0),
+            0xE => Fx::LedFilter(parameter & 1 == 0),
+            0xF if noise => Fx::Speed(parameter.clamp(1, 31)),
+            0xF if parameter & 15 != 0 => Fx::Speed(parameter & 15),
+            0xC => {
+                let volume = parameter.min(64) as i32;
+                // (SoundTracker's own idea of the volume stays as it was.)
+                if noise {
+                    r.volume = volume;
+                }
+                self.channels[channel].volume = volume;
+                Fx::None
+            }
+            _ => Fx::None,
+        };
+        let any = fx != Fx::None;
+        self.channels[channel].fx = fx;
+        if any {
+            self.protracker_song_effect(song, channel);
+        }
+    }
+
+    /// Any other tick in one of the older trackers.
+    fn older_tick(&mut self, channel: usize, older: Older) {
+        let tick = self.tick;
+        let r = self.registers(channel);
+        let parameter = r.parameter;
+        if older == Older::Noise {
+            match (r.command, parameter) {
+                (0, 1..) if tick % 3 != 0 => {
+                    let up = if tick % 3 == 1 { parameter >> 4 } else { parameter & 15 };
+                    let period = plain(find(0, r.period) + up as usize);
+                    self.protracker_write(channel, period);
+                }
+                (1 | 2, _) => {
+                    let by = if r.command == 1 { -(parameter as i16) } else { parameter as i16 };
+                    r.period = if by < 0 { (r.period + by).max(113) } else { (r.period + by).min(856) };
+                    self.protracker_period(channel);
+                }
+                (3, _) => {
+                    if parameter != 0 {
+                        r.glide_speed = parameter;
+                    }
+                    self.protracker_glide(channel);
+                }
+                (4, _) => {
+                    // (The whole parameter is remembered, not each half.)
+                    if parameter != 0 {
+                        r.vibrato = parameter;
+                    }
+                    self.protracker_vibrato(channel);
+                }
+                (5, _) => self.protracker_glide(channel),
+                (6, _) => self.protracker_vibrato(channel),
+                _ => self.protracker_period(channel),
+            }
+            let r = self.registers(channel);
+            if matches!(r.command, 5 | 6 | 0xA) {
+                r.volume_slide();
+                self.protracker_volume(channel);
+            }
+            return;
+        }
+        // SoundTracker leaves alone what has no parameter: the last pitch of
+        // an arpeggio stays.
+        if parameter == 0 {
+            return;
+        }
+        match r.command {
+            0 => {
+                let up = match tick {
+                    1 | 4 => parameter >> 4,
+                    2 | 5 => parameter & 15,
+                    3 => 0,
+                    _ => return,
+                };
+                let period = plain(find(0, r.period) + up as usize);
+                self.protracker_write(channel, period);
+            }
+            1 | 2 => {
+                let by = if r.command == 1 { -(parameter as i16) } else { parameter as i16 };
+                r.slid = match older {
+                    Older::Ultimate => r.slid.wrapping_add(by),
+                    _ if by < 0 => (r.slid + by).max(113),
+                    _ => (r.slid + by).min(856),
+                };
+                let period = r.slid;
+                self.protracker_write(channel, period);
+            }
+            0xA => {
+                r.volume_slide();
+                self.protracker_volume(channel);
+            }
+            _ => {}
+        }
+    }
+
     fn registers(&mut self, channel: usize) -> &mut Registers {
         &mut self.channels[channel].protracker
     }
 
     /// Takes a channel's cell at the start of a row.
     pub(super) fn protracker_row(&mut self, song: &Song, channel: usize, cell: Cell) {
+        if let Some(older) = older(&song.module, self.quirks) {
+            return self.older_row(song, channel, cell, older);
+        }
         let state = &mut self.channels[channel];
         state.cell = cell;
         state.fx = decode(Format::Mod, cell.effect, cell.param);
@@ -286,6 +491,9 @@ impl Player {
 
     /// Any other tick of a row, or the first of one of its repeats.
     pub(super) fn protracker_tick(&mut self, song: &Song, channel: usize) {
+        if let Some(older) = older(&song.module, self.quirks) {
+            return self.older_tick(channel, older);
+        }
         self.protracker_invert(song, channel);
         let tick = self.tick;
         let r = self.registers(channel);
@@ -620,6 +828,12 @@ mod tests {
     /// A player on ProTracker's own four-channel song of one pattern, whose
     /// first channel is `cells`; sample 1 is looped, sample 2 is not.
     fn player(cells: &[Cell]) -> Player {
+        let player = Player::new(Song::new(song_of(cells)), 48_000);
+        assert!(exactly(&player.song.module, player.quirks));
+        player
+    }
+
+    fn song_of(cells: &[Cell]) -> Module {
         let mut module = Module::new(Format::Mod);
         module.type_name = "mod".into();
         module.tracker = "ProTracker".into();
@@ -638,9 +852,7 @@ mod tests {
         }
         module.patterns = vec![Pattern { rows: 64, cells: rows, ..Pattern::default() }];
         module.orders = vec![0];
-        let player = Player::new(Song::new(module), 48_000);
-        assert!(exactly(&player.song.module, player.quirks));
-        player
+        module
     }
 
     fn cell(note: u8, instrument: u8, effect: u8, param: u8) -> Cell {
@@ -739,5 +951,70 @@ mod tests {
         assert_eq!((*sample, data[at], data[at + 1]), (0, (-1 - (8000 >> 8)) << 8, 8000));
         player.seek(0, 0);
         assert!(player.inverted.is_empty());
+    }
+
+    /// The same song from an older tracker, with that many samples.
+    fn older_player(tracker: &str, samples: usize, cells: &[Cell]) -> Player {
+        let mut module = song_of(cells);
+        module.tracker = tracker.into();
+        module.samples.truncate(samples);
+        let player = Player::new(Song::new(module), 48_000);
+        assert!(older(&player.song.module, player.quirks).is_some());
+        player
+    }
+
+    fn older_ticks(tracker: &str, samples: usize, cells: &[Cell], ticks: usize) -> Vec<(i32, i32)> {
+        let mut player = older_player(tracker, samples, cells);
+        (0..ticks)
+            .map(|_| {
+                player.skip_tick();
+                (player.channels[0].period / 4, player.channels[0].volume)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn noisetracker_writes_no_period_on_a_row_s_first_tick() {
+        // ProTracker puts the pitch back at once on a row with no effect.
+        let ticks = older_ticks("NoiseTracker", 31, &[cell(61, 1, 4, 0x4F), cell(0, 0, 0, 0)], 8);
+        assert_ne!(ticks[5].0, 428);
+        assert_eq!((ticks[6].0, ticks[7].0), (ticks[5].0, 428));
+    }
+
+    #[test]
+    fn noisetracker_remembers_a_vibrato_whole() {
+        // A depth alone stops it turning, where ProTracker keeps the speed.
+        let ticks = older_ticks("Startrekker", 31, &[cell(61, 1, 4, 0x44), cell(0, 0, 4, 0x04)], 12);
+        assert!(ticks[7..].iter().all(|tick| tick.0 == ticks[7].0));
+    }
+
+    #[test]
+    fn noisetracker_turns_the_channel_off_for_an_empty_sample() {
+        let mut player = older_player("NoiseTracker", 31, &[cell(61, 1, 0, 0), cell(61, 3, 0, 0)]);
+        for _ in 0..7 {
+            player.skip_tick();
+        }
+        assert!(!player.voices[0].active);
+    }
+
+    #[test]
+    fn soundtracker_s_arpeggio_stops_where_it_is() {
+        let periods: Vec<i32> =
+            older_ticks("SoundTracker 2.0 / 2.1 / 2.2", 15, &[cell(61, 1, 0, 0x47), cell(0, 0, 0, 0)], 9).iter().map(|tick| tick.0).collect();
+        assert_eq!(periods, [428, 339, 285, 428, 339, 285, 285, 285, 285]);
+    }
+
+    #[test]
+    fn soundtracker_slides_from_the_sample_s_volume() {
+        // Past a volume command, which only the chip hears of.
+        let ticks = older_ticks("Master Soundtracker 1.0", 15, &[cell(61, 1, 0xC, 10), cell(0, 0, 0xA, 1)], 8);
+        assert_eq!((ticks[5].1, ticks[6].1, ticks[7].1), (10, 10, 63));
+    }
+
+    #[test]
+    fn ultimate_soundtracker_bends_from_the_row_s_own_note() {
+        let ticks = older_ticks("Ultimate Soundtracker 1.0-1.21", 15, &[cell(61, 1, 2, 2), cell(0, 0, 2, 2)], 8);
+        // With no note there it counts from nothing.
+        assert_eq!((ticks[5].0, ticks[7].0), (438, 113));
     }
 }
