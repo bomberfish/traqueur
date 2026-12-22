@@ -330,6 +330,20 @@ impl Player {
             // The last note's own panning gives way to the channel's.
             let new = if number != 0 { self.sample_number(module, number, note) } else { 0 };
             let state = &mut self.channels[channel];
+            if exactly(module)
+                && glide
+                && instruments
+                && number != 0
+                && !module.compatible_gxx
+                && state.sounding_instrument == number
+                && state.sample_number == new
+            {
+                // The one that started the note is named again: whatever
+                // took its place since ("old effects") stays.
+                state.volume = module.samples.get(new.wrapping_sub(1)).map_or(0, |sample| sample.volume as i32);
+                state.instrument = number;
+                number = 0;
+            }
             state.glide_changes = !playing
                 || instruments
                     && number != 0
@@ -367,6 +381,7 @@ impl Player {
                 }
                 if instruments && self.channels[channel].glide_changes {
                     self.start_instrument(module, channel, number);
+                    self.voices[channel].level_instrument = None;
                 }
             }
             if forgotten {
@@ -490,7 +505,11 @@ impl Player {
         let state = &self.channels[channel];
         let number = if number > module.instruments.len() { 0 } else { number };
         // With no instrument named, the one in use still counts.
-        let instrument = if number != 0 { number } else { state.instrument };
+        let instrument = match number {
+            0 if exactly(module) => state.seen_instrument,
+            0 => state.instrument,
+            number => number,
+        };
         let mut sample = state.sample_number;
         if let Some(definition) = module.instruments.get(instrument.wrapping_sub(1)) {
             sample = definition.keymap[note as usize - 1].1 as usize;
@@ -498,6 +517,12 @@ impl Player {
                 // Nothing will play, so nothing gives way.
                 return;
             }
+        }
+
+        if exactly(module) {
+            let action = self.voices[channel].new_note_action;
+            self.part_with(song, channel, action);
+            return self.check_duplicates_exactly(song, channel, instrument, sample, note);
         }
 
         // Each earlier note is judged by its own instrument's check,
@@ -536,7 +561,7 @@ impl Player {
                 DuplicateAction::Fade => voice.fading = true,
             }
         }
-        if silence_channel && !exactly(module) {
+        if silence_channel {
             // The cut reaches the channel's own volume, which the new note
             // inherits unless its instrument number or volume column sets it.
             self.channels[channel].volume = 0;
@@ -544,6 +569,39 @@ impl Player {
 
         let action = self.voices[channel].new_note_action;
         self.part_with(song, channel, action);
+    }
+
+    /// The new note's instrument looks over the notes its channel has let
+    /// go, the last one included: those of the same instrument that are the
+    /// same by its check, and would act alike, get its action. One that has
+    /// had it answers to a cut from then on, whatever its instrument says.
+    fn check_duplicates_exactly(&mut self, song: &Song, channel: usize, instrument: usize, sample: usize, note: u8) {
+        let module = &song.module;
+        let Some(definition) = module.instruments.get(instrument.wrapping_sub(1)) else { return };
+        let first = self.channels.len();
+        for voice in self.voices.iter_mut().skip(first) {
+            if !voice.active || voice.dying || voice.channel != channel || voice.known_as.1 != instrument {
+                continue;
+            }
+            let same = match definition.duplicate_check {
+                DuplicateCheck::Off => false,
+                DuplicateCheck::Note => voice.known_as.0 == note,
+                DuplicateCheck::Sample => voice.sample + 1 == sample,
+                DuplicateCheck::Instrument => true,
+            };
+            let theirs = module.instruments.get(voice.instrument.wrapping_sub(1));
+            let theirs = theirs.map_or(DuplicateAction::Cut, |theirs| theirs.duplicate_action);
+            let theirs = if voice.checked { DuplicateAction::Cut } else { theirs };
+            if !same || theirs != definition.duplicate_action {
+                continue;
+            }
+            voice.checked = true;
+            match definition.duplicate_action {
+                DuplicateAction::Cut => voice.dying = true,
+                DuplicateAction::Off => voice.release(song, module),
+                DuplicateAction::Fade => voice.fading = true,
+            }
+        }
     }
 
     /// Moves the channel's sounding note into the background, to end as
@@ -571,6 +629,8 @@ impl Player {
             voice.period = state.period;
             voice.arpeggio = 0;
             voice.volume = state.left_volume;
+            voice.known_as = (state.sounding_note, state.sounding_instrument);
+            voice.checked = false;
             voice.dying |= state.left_volume == 0 || state.channel_volume == 0;
         } else if state.volume == 0 {
             voice.dying = true;
@@ -837,7 +897,9 @@ impl Player {
         state.pattern_note = note;
         state.note = play;
         state.waiting_instrument = 0;
-        state.panbrello_hold = 0;
+        if !(glide && exactly(module)) || state.glide_changes {
+            state.panbrello_hold = 0;
+        }
         let (c5_speed, finetune) = (state.c5_speed, state.finetune);
         let fallback = Sample::default();
         let period = self.note_period(module, play, data.unwrap_or(&fallback), c5_speed, finetune);
@@ -1016,7 +1078,7 @@ impl Player {
             on = on.saturating_sub(1);
             off = off.saturating_sub(1);
         }
-        let held = self.voices[channel].active;
+        let held = if exactly(&song.module) { self.sounding(channel) } else { self.voices[channel].active };
         let state = &mut self.channels[channel];
         // The top bit says a tremor is running, the next that it is in
         // its sounding half; the rest counts the half down.
@@ -1436,12 +1498,15 @@ impl Player {
 
     /// Settles a glide's direction as its row starts. One already where it
     /// is going does not run on this row, whatever else moves the pitch.
-    pub(super) fn aim_glide(&mut self, channel: usize) {
+    pub(super) fn aim_glide(&mut self, channel: usize, exactly: bool) {
         let state = &mut self.channels[channel];
         let glides = matches!(state.fx, Fx::TonePorta(_) | Fx::TonePortaVol(_)) || state.cell.vol_cmd == VolCmd::TonePorta;
         state.glide_runs = false;
         if glides && state.has_target && state.mem_tone_porta != 0 && state.period != state.target_period {
-            state.glide_up = state.period > state.target_period;
+            // (`Jxy` keeps its notes where the direction was, which then
+            // reads as down: up, the first step is past the end already.)
+            let forgets = matches!(state.fx, Fx::Arpeggio(_)) && exactly;
+            state.glide_up = state.period > state.target_period && !forgets;
             state.glide_runs = true;
         }
     }
@@ -1484,6 +1549,7 @@ impl Player {
         voice.panning_envelope_on = definition.panning_envelope.enabled;
         voice.pitch_envelope_on = definition.pitch_envelope.enabled;
         voice.new_note_action = definition.new_note_action;
+        state.panbrello_hold = 0;
         voice.key_off = false;
         voice.was_key_off = false;
         voice.fading = false;

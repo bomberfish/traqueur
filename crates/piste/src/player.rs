@@ -4025,6 +4025,43 @@ mod tests {
     }
 
     #[test]
+    fn impulse_tracker_arpeggio_makes_a_volume_column_glide_up_land_at_once() {
+        // g1 up an octave: with J00 beside it, there on its first step;
+        // on its own, still on the way.
+        let after_a_step = |arpeggio: bool| {
+            let glide = Cell { note: 73, vol_cmd: VolCmd::TonePorta, vol: 1, ..Cell::default() };
+            let glide = if arpeggio { Cell { effect: 10, param: 0x37, ..glide } } else { glide };
+            let mut player = Player::new(Song::new(module(Format::It, vec![note(61), glide])), 48_000);
+            run(&mut player, 8);
+            !player.channels[0].has_target
+        };
+        assert!(after_a_step(true));
+        assert!(!after_a_step(false));
+    }
+
+    #[test]
+    fn impulse_tracker_vibrato_stays_out_of_the_pitch_once_a_glide_is_there() {
+        // A volume-column vibrato beside a glide to the note that sounds.
+        let start = Cell { effect: 8, param: 0x88, ..note(61) };
+        let glide = Cell { note: 61, vol_cmd: VolCmd::VibratoDepth, vol: 4, effect: 7, param: 0x10, ..Cell::default() };
+        let mut player = Player::new(Song::new(module(Format::It, vec![start, glide])), 48_000);
+        run(&mut player, 1);
+        let period = player.channels[0].period;
+        run(&mut player, 11);
+        assert_eq!(player.channels[0].period, period);
+    }
+
+    #[test]
+    fn impulse_tracker_panning_slides_end_a_held_panbrello() {
+        // Y88, then P01: what the panbrello last added is dropped.
+        let mut player = Player::new(Song::new(module(Format::It, vec![Cell { effect: 25, param: 0x88, ..note(61) }, effect(16, 0x01)])), 48_000);
+        run(&mut player, 6);
+        assert_ne!(player.channels[0].panbrello_hold, 0);
+        run(&mut player, 2);
+        assert_eq!(player.channels[0].panbrello_hold, 0);
+    }
+
+    #[test]
     fn digibooster_glides_on_the_first_tick_and_slides_at_speed_one() {
         // G20 to C-6: one step on the row's first tick with the setting.
         let glide = |first_tick_glide: bool| {

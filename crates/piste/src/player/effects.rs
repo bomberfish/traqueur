@@ -671,6 +671,10 @@ impl Player {
                 let step = slide(p, true, true, false);
                 if step != 0 {
                     state.pan = state.pan_base.take().unwrap_or(state.pan);
+                    if super::impulse::exactly(module) {
+                        // Set anew, what a panbrello left is gone.
+                        state.panbrello_hold = 0;
+                    }
                 }
                 state.pan = (super::impulse::whole_pan(state.pan) - step * 4).clamp(0, 255);
             }
@@ -859,7 +863,7 @@ impl Player {
         }
         if format == Format::It {
             self.panbrello_offset(channel);
-            self.aim_glide(channel);
+            self.aim_glide(channel, super::impulse::exactly(module));
         }
         if let Fx::Arpeggio(parameter) = fx {
             if module.arpeggio != Arpeggio::Family {
@@ -1045,7 +1049,7 @@ impl Player {
             if tick == delay {
                 self.trigger(song, channel);
                 if format == Format::It {
-                    self.aim_glide(channel);
+                    self.aim_glide(channel, super::impulse::exactly(module));
                 }
                 // To Impulse Tracker the delayed tick is the cell's first:
                 // a volume-column vibrato starts on it.
@@ -1123,6 +1127,13 @@ impl Player {
 
         let slides = match fx {
             Fx::PortaUp(p) | Fx::PortaDown(p) => p != 0 && p < 0xE0,
+            // (Only where the glide takes a step on this tick.)
+            Fx::TonePorta(_) if format == Format::It && super::impulse::exactly(module) => {
+                self.channels[channel].has_target && self.channels[channel].glide_runs
+            }
+            Fx::TonePortaVol(_) if format == Format::It && super::impulse::exactly(module) => {
+                self.channels[channel].has_target && self.channels[channel].slide_runs
+            }
             Fx::TonePorta(_) | Fx::TonePortaVol(_) => self.channels[channel].has_target,
             _ => false,
         };
@@ -1179,6 +1190,9 @@ impl Player {
                 let step = if scream { -slide(p, false, true, false) * 4 } else { slide(p, false, false, false) };
                 if p & 15 == 0 || p >> 4 == 0 {
                     state.pan = state.pan_base.take().unwrap_or(state.pan);
+                    if super::impulse::exactly(module) {
+                        state.panbrello_hold = 0;
+                    }
                 }
                 state.pan = (if format == Format::It { super::impulse::whole_pan(state.pan) } else { state.pan } + step).clamp(0, 255);
             }

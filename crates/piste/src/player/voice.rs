@@ -158,6 +158,10 @@ pub(super) struct Voice {
     /// not `instrument`: Impulse Tracker works a note's level out as it
     /// starts.
     pub level_instrument: Option<usize>,
+    /// Impulse Tracker, for a note let go: the note and instrument number
+    /// it goes by in duplicate checks, and whether one has dealt with it.
+    pub known_as: (u8, usize),
+    pub checked: bool,
     /// The level the mixer last worked out, 0 to 128 as Impulse Tracker
     /// counts it, before any muting: macros can send it (`u`).
     pub final_volume: u8,

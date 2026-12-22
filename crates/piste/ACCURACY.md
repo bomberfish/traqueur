@@ -63,10 +63,10 @@ for songs OpenMPT did not make: those follow OpenMPT.)
 Songs Impulse Tracker saved are checked against it2play likewise, with
 linear and Amiga slides, "old effects", "compatible Gxx", envelopes,
 automatic vibrato and new-note actions. For each effect alone every tick
-agrees, but for a stray one among the Amiga slides, and so it does in most
-songs of all of them mixed, new-note actions included; the rest are above
-94%, but for one song of notes and instruments alone under "old effects"
-(60%).
+agrees, but for a stray one among the Amiga slides. So it does in nearly
+every song of all of them mixed, with instruments and new-note actions:
+of 240 across those settings about ten differ anywhere, the worst agreeing
+for 87% of its length.
 
 st3play itself is corrected in one place: for notes above 65535 Hz it
 works out the pitch in signed arithmetic that overflows, and some of them
