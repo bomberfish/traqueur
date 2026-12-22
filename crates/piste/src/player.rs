@@ -14,6 +14,7 @@ mod fasttracker;
 mod impulse;
 mod protracker;
 mod screamtracker;
+mod screamtracker2;
 mod synth;
 pub(crate) mod multitracker;
 mod ultrasound;
@@ -201,6 +202,8 @@ struct Channel {
     st3: screamtracker::State,
     /// ...and MultiTracker in its own.
     multi: multitracker::State,
+    /// ...and Scream Tracker 2.
+    st2: screamtracker2::State,
     /// ...which a vibrato or a tone portamento takes up from its second
     /// tick, the first still playing the arpeggio's.
     st3_restore_due: bool,
@@ -347,6 +350,8 @@ pub struct Player {
     protracker_flow: protracker::Flow,
     /// MultiTracker's time, for its songs.
     multi: multitracker::Clock,
+    /// Scream Tracker 2's place in one of its own.
+    st2: screamtracker2::Clock,
     /// Samples ProTracker's `EFx` has changed, as they now are.
     inverted: Vec<(usize, Vec<i16>)>,
     /// Where the row after this one is, as things stand.
@@ -553,6 +558,7 @@ impl Player {
             scream_flow: Default::default(),
             protracker_flow: Default::default(),
             multi: Default::default(),
+            st2: Default::default(),
             inverted: Vec::new(),
             next_order: 0,
             next_row: 0,
@@ -897,6 +903,7 @@ impl Player {
             scream_flow: self.scream_flow.clone(),
             protracker_flow: self.protracker_flow.clone(),
             multi: self.multi.clone(),
+            st2: self.st2.clone(),
             inverted: self.inverted.clone(),
             next_order: self.next_order,
             next_row: self.next_row,
@@ -997,6 +1004,7 @@ impl Player {
         self.scream_flow = Default::default();
         self.protracker_flow = Default::default();
         self.multi = multitracker::Clock::new(module);
+        self.st2 = screamtracker2::Clock::new(module);
         self.tick_carry = 0.0;
         self.broke = false;
         self.next_start_row = 0;
@@ -1336,6 +1344,9 @@ impl Player {
         if multitracker::made(module) {
             return self.multi_tick(&song);
         }
+        if screamtracker2::made(module) {
+            return self.st2_tick(&song);
+        }
         self.scream_random = ((self.scream_random as u32 * 0xCDEF) >> 16).wrapping_add(0x1727) as u16;
         if !self.row_started {
             let last = (self.order, self.row, self.pattern);
@@ -1620,6 +1631,9 @@ impl Player {
         }
         if multitracker::made(module) {
             return self.multi_next();
+        }
+        if screamtracker2::made(module) {
+            return self.st2_next();
         }
         if protracker::orders(module, self.quirks) {
             return self.protracker_next(module);
@@ -2833,14 +2847,18 @@ impl Player {
             let frequency = self.frequency(module, period, voice.c5_speed) * self.pitch_factor;
             let step = (frequency / self.rate as f64).clamp(0.0, 1024.0);
             let scream = module.format == Format::S3m && module.pitch == Pitch::Family && self.quirks.has(Quirk::St3PeriodLimits);
-            let multi = voice.foreground && voice.channel < self.channels.len() && multitracker::made(module);
+            let own = voice.foreground && voice.channel < self.channels.len();
+            let (multi, st2) = (own && multitracker::made(module), own && screamtracker2::made(module));
             voice.cursor.increment = if voice.halted.is_some() {
                 0
             } else if multi {
                 self.multi_increment(song, &voice)
-            } else if voice.dying && !voice.foreground && (fasttracker::own(module) || multitracker::made(module)) {
+            } else if st2 {
+                self.st2_increment(song, &voice)
+            } else if voice.dying && !voice.foreground && (fasttracker::own(module) || multitracker::made(module) || screamtracker2::made(module)) {
                 // FastTracker 2 lets a note it has stopped fade out at the
-                // pitch it had. (MultiTracker's are given no other.)
+                // pitch it had. (MultiTracker's and Scream Tracker 2's are
+                // given no other.)
                 voice.cursor.increment
             } else if let (true, Some(mix_rate)) = (scream && period >= 1.0 && self.pitch_factor == 1.0, module.mix_rate) {
                 // Scream Tracker's from a frequency in whole hertz, its
@@ -2929,6 +2947,8 @@ impl Player {
                 self.channels[voice.channel].st3.heard as f32 / 64.0
             } else if multi {
                 self.multi_level(voice.channel)
+            } else if st2 {
+                self.st2_level(voice.channel)
             } else {
                 level
             };

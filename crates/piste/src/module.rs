@@ -663,6 +663,8 @@ pub struct Module {
     /// tempo byte. Its high nibble is the ticks per row, and the whole of
     /// it sets the length of a tick, which seldom makes a whole tempo.
     pub st2_tempo: bool,
+    /// ...and the byte it starts with.
+    pub st2_first_tempo: u8,
     /// Scream Tracker 3 swings vibratos twice as wide, as its version 2 did.
     pub st2_vibrato: bool,
     /// Periods are clamped to the Amiga's range (ProTracker, S3M's flag).
@@ -758,6 +760,7 @@ impl Module {
             one_loop_at_a_time: false,
             period_limits: None,
             st2_tempo: false,
+            st2_first_tempo: 0,
             st2_vibrato: false,
             amiga_limits: false,
             amiga: false,

@@ -4,7 +4,8 @@
 //! Scream Tracker 2 times its ticks from a "tempo" byte that also holds
 //! the speed. The speed effect keeps that byte whole, and the module says
 //! so ([`Module::st2_tempo`]): the player works out the tempo, which is
-//! seldom a whole one.
+//! seldom a whole one. Versions 2.2 and 2.3 are played by rules of their
+//! own, so their effects are kept as they are in the file.
 
 use crate::load::common::{Cmd, Event, Grid, MAX_PADDING, Retry, Rules, read_sample, trim_orders};
 use crate::tables::st2_tempo;
@@ -97,6 +98,17 @@ impl PatternState {
     }
 }
 
+/// An effect as versions 2.2 and 2.3 know it, by its letter's number. Tone
+/// portamento with a volume slide, their `O`, is Scream Tracker 3's `L`.
+fn own_effect(command: u8, param: u8) -> (u8, u8) {
+    match command {
+        1..=11 => (command, param),
+        15 => (12, param),
+        // The rest can be entered but do nothing.
+        _ => (0, 0),
+    }
+}
+
 /// The tracker name: any printable text.
 fn valid_tracker_name(name: &[u8]) -> bool {
     name.iter().all(|byte| (0x20..0x7F).contains(byte))
@@ -123,6 +135,7 @@ fn new_module(title: &[u8], tempo: u8, global_volume: Option<u8>) -> Module {
     module.channels = CHANNELS;
     module.channel_settings = vec![ChannelSetting::default(); CHANNELS];
     let tempo = if tempo == 0 { 0x60 } else { tempo };
+    module.st2_first_tempo = tempo;
     module.set_initial_tempo(st2_tempo(tempo) as f64 / 10_000.0);
     module.st2_tempo = true;
     module.initial_speed = if tempo >> 4 == 0 { 6 } else { (tempo >> 4) as u32 };
@@ -208,9 +221,14 @@ pub fn load(data: &[u8]) -> Result<Module> {
     };
     module.orders = orders;
 
+    // Versions 2.2 and 2.3 have their own way with everything. It mixes at
+    // what its setup calls the speed of a 12 MHz AT, unless told otherwise.
+    let own = minor >= 21;
+    module.mix_rate = own.then_some(15_909);
     let rules = Rules::new(Format::S3m);
     for _ in 0..pattern_count {
         let mut grid = Grid::new(ROWS, CHANNELS);
+        let mut plain = vec![(0, 0); ROWS * CHANNELS];
         let mut state = PatternState::new(minor);
         for row in 0..ROWS {
             for channel in 0..CHANNELS {
@@ -244,11 +262,23 @@ pub fn load(data: &[u8]) -> Result<Module> {
                 if volume <= 64 {
                     event.set_volume(volume);
                 }
-                state.convert(event, vol_cmd & 0x0F, info, row);
+                if own {
+                    plain[row * CHANNELS + channel] = own_effect(vol_cmd & 0x0F, info);
+                } else {
+                    state.convert(event, vol_cmd & 0x0F, info, row);
+                }
             }
         }
-        state.end_pattern(&mut grid);
-        module.patterns.push(grid.pattern(&rules));
+        if !own {
+            state.end_pattern(&mut grid);
+        }
+        let mut pattern = grid.pattern(&rules);
+        if own {
+            for (cell, effect) in pattern.cells.iter_mut().zip(plain) {
+                (cell.effect, cell.param) = effect;
+            }
+        }
+        module.patterns.push(pattern);
     }
 
     let mut padding = MAX_PADDING;
@@ -498,15 +528,16 @@ mod tests {
         let cells = &module.patterns[0].cells;
         let cell = cells[0];
         assert_eq!((cell.note, cell.instrument, cell.vol_cmd, cell.vol), (49, 1, VolCmd::Volume, 32));
-        assert_eq!((cell.effect, cell.param), (4, 0x03));
-        // The jump waits for the break.
-        assert!(cells[1].is_empty());
+        // Effects are as in the file: the player knows what they do.
+        assert_eq!((cell.effect, cell.param), (4, 0x23));
+        assert_eq!((cells[1].effect, cells[1].param), (2, 3));
         assert_eq!(cells[2].note, NOTE_CUT);
         // The tempo byte 0x45, whole: speed 4 and the tempo it stands for.
         assert_eq!((cells[4].effect, cells[4].param), (1, 0x45));
         assert_eq!((cells[5].note, cells[5].vol_cmd, cells[5].vol), (37, VolCmd::Volume, 0));
         assert_eq!((cells[5].effect, cells[5].param), (0, 0));
-        assert_eq!((cells[8].effect, cells[8].param), (2, 3));
+        assert_eq!((cells[8].effect, cells[8].param), (3, 0));
+        assert_eq!(module.mix_rate, Some(15_909));
 
         let sample = &module.samples[0];
         assert_eq!(sample.name, "kick.smp");
@@ -514,6 +545,19 @@ mod tests {
         assert_eq!((sample.volume, sample.c5_speed), (40, 8448));
         assert_eq!(sample.loop_, Loop { kind: LoopKind::Forward, start: 2, end: 6 });
         assert!(module.samples[1].data.is_empty());
+    }
+
+    #[test]
+    fn effects_from_before_2_2_are_worked_out_here() {
+        let mut file = stm();
+        file[31] = 20;
+        let module = load(&file).unwrap();
+        assert_eq!(module.mix_rate, None);
+        let cells = &module.patterns[0].cells;
+        assert_eq!((cells[0].effect, cells[0].param), (4, 0x03));
+        // The jump waits for the break.
+        assert!(cells[1].is_empty());
+        assert_eq!((cells[8].effect, cells[8].param), (2, 3));
     }
 
     fn stx() -> Vec<u8> {

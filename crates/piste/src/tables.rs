@@ -530,16 +530,20 @@ pub(crate) fn hertz_note(key: i32, c5_speed: u32) -> i32 {
 /// length of a tick, counted in frames at the tracker's highest mixing
 /// rate, depends on both nibbles.
 pub(crate) fn st2_tempo(byte: u8) -> u32 {
+    const MIXING_RATE: u32 = 23863;
+    let (numerator, denominator) = (MIXING_RATE as i64 * 5 * 10_000, st2_tick(byte, MIXING_RATE) as i64 * 2);
+    ((numerator + denominator / 2) / denominator) as u32
+}
+
+/// How many frames a tick of it is, at a mixing rate.
+pub(crate) fn st2_tick(byte: u8, rate: u32) -> u32 {
     const FACTOR: [i64; 16] = [140, 50, 25, 15, 10, 7, 6, 4, 3, 3, 2, 2, 2, 2, 1, 1];
-    const MIXING_RATE: i64 = 23863;
     let divisor = 50 - ((FACTOR[(byte >> 4) as usize] * (byte & 0x0F) as i64) >> 4);
     // Below zero the divisor is read unsigned, a huge number: no frames,
     // which the tracker's sixteen-bit arithmetic wraps round to 65536.
     // (No byte makes the divisor zero.)
-    let per_tick = if divisor > 0 { MIXING_RATE / divisor } else { 0 };
-    let per_tick = if per_tick <= 0 { per_tick + 65536 } else { per_tick };
-    let (numerator, denominator) = (MIXING_RATE * 5 * 10_000, per_tick * 2);
-    ((numerator + denominator / 2) / denominator) as u32
+    let frames = if divisor > 0 { rate as i64 / divisor } else { 0 };
+    if frames == 0 { 65536 } else { frames as u32 }
 }
 
 /// Portamento amounts for IT's volume-column `Gx`.

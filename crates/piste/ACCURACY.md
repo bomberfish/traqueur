@@ -188,6 +188,7 @@ windows over about the first half minute.
 | Scream Tracker 3.03, Gravis Ultrasound | 2 | 0.912 and 0.963 |
 | MultiTracker 1.01b, Sound Blaster Pro at 20,000 Hz | 19 | 0.793 to 0.982 |
 | MultiTracker 1.01b, Gravis Ultrasound | 15 | 0.570 to 0.978 |
+| Scream Tracker 2.3, Sound Blaster at 15,909 Hz | 24 | 0.695 to 0.976 |
 
 FastTracker 2.09 is also compared sample by sample, with the emulator's mixer
 set to its 44,000 Hz and the emulator's own filters undone. That explains the
@@ -381,6 +382,41 @@ What remains:
   sounds pitched beyond what the card can play;
 - how far apart a real Ultrasound put the sides;
 - the Sound Blaster's eight-bit mixing, which piste does in full.
+
+### Scream Tracker 2
+
+Scream Tracker 2.3 was played the same way: 16 songs from Modland from their
+start, and eight (four of them the same) from further in, where piste had
+changed most. (The lowest score is a song that opens with eight seconds of
+silence.) The program is packed, so its code was read in memory, beside
+2.21's and 2.24's. The mean went from 0.416 to 0.939. What it does, all heard:
+
+- A slide with `E` or `F` lasts only while its rows do. On the second tick of
+  the next row with neither, the pitch goes back to the note's. A `G` that is
+  broken off jumps to its note.
+- An arpeggio plays the lower digit's note before the upper's, and where one
+  would be a B it finds the word after its table: a note near 600 Hz. That is
+  a fault, but it is in songs people made with it (Modland has several).
+- `G` and `H` with no value use the last; `K` slides the volume and has no
+  vibrato. Tremor starts with its silence.
+- An instrument with no note starts its sample over. After a cut, a note
+  needs an instrument to be heard. `C` always goes to the top of a pattern.
+- A tempo takes effect from the row's second tick, and a loop starts again
+  exactly at its start.
+
+The file does not say whether 2.2 or 2.3 saved it: both write 2.21. piste
+plays them all as 2.3, the last. By their code, 2.21 and 2.24 differ in a
+tick (2% shorter), vibrato (twice as deep), slides (they last), and values of
+0 (nothing), and 2.21 has no arpeggio. This has only been read. Older files,
+from versions before 2.2, play as they did before and have not been compared.
+
+What remains:
+
+- 2.3 has another fault, heard and left out: a note cut on channel 3 starts
+  channel 2's sample again. None of 60 songs has a cut, and 2.2 does not do it;
+- its mixing, whose steps are coarse enough to hear in quiet songs;
+- the rate it mixed at, which depended on its owner's settings. piste takes
+  what 2.3 starts with.
 
 ### Future Composer
 

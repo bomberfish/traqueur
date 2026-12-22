@@ -321,6 +321,9 @@ impl Player {
         if super::multitracker::made(module) {
             return self.multi_row(song, channel, cell);
         }
+        if super::screamtracker2::made(module) {
+            return self.st2_row(song, channel, cell);
+        }
         if super::protracker::by_register(module, quirks) {
             return self.protracker_row(song, channel, cell);
         }
