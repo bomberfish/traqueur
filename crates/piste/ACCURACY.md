@@ -12,7 +12,7 @@ score at least 0.02 higher.
 
 | Format | Reference | Files | piste closer | Tied | libopenmpt closer |
 |---|---|---|---|---|---|
-| MOD | pt2-clone (ProTracker 2.3D), A1200 Paula emulation | 31 | 30 | 1 | 0 |
+| MOD | pt2-clone (ProTracker 2.3D), A1200 Paula emulation | 41 | 38 | 3 | 0 |
 | XM | ft2play (FastTracker 2.09) | 78 | 38 | 40 | 0 |
 | IT | it2play (Impulse Tracker 2.15, SB16 or SB16 MMX driver) | 165 | 86 | 79 | 0 |
 | S3M | st3play (Scream Tracker 3.21) | 25 | 20 | 4 | 1 |
@@ -22,6 +22,7 @@ the same files (1 is the same wave):
 
 | Format | piste | libopenmpt 0.8.7 |
 |---|---|---|
+| MOD | 0.993 | 0.521 |
 | XM | 1.000 | 0.942 |
 | IT | 0.982 | 0.802 |
 | S3M | 0.781 | 0.358 |
@@ -106,23 +107,18 @@ How each format is scored:
 
 - **MOD** is scored on waveform correlation, so it must match sample for
   sample.
-  - 29 of the 31 files score 0.95 or more with piste, against 2 with
-    libopenmpt. libopenmpt keeps a PC clock, not the Amiga's, and drifts
-    out of step within seconds.
-  - A second set of 34 files, OpenMPT's ProTracker tests and Aminet
-    songs, was scored the same way. piste is closer on 32 and tied on
-    two, where both players score 0.99 or more; 31 of the 34 score 0.95
-    or more with piste, against 2 with libopenmpt.
-    The clone renders them with 128 KB samples, as piste plays them.
-  - The ProTracker behaviour this covers includes per-channel finetune,
-    its vibrato table worked in whole periods, glide targets that stick,
-    sample offsets that stack, arpeggios that wrap into the next
-    finetune's table, delayed notes that never play but still set the
-    period, and a loop from the sample's start playing the whole sample
-    first.
-  - 17 more files were left out: test files the clone cannot read,
-    His Master's NoiseTracker files (it reads their finetune its own way),
-    and ModPlug's packed samples, which ProTracker cannot decode.
+  - All 41 files score 0.95 or more with piste, 34 of them 0.99 or more,
+    against 4 and 2 with libopenmpt (with its own Amiga emulation on).
+    libopenmpt keeps a PC clock, not the Amiga's, and drifts out of step
+    within seconds.
+  - The clone renders them with 128 KB samples, as piste plays them, and
+    with its VBlank timing where piste finds a song needs it.
+  - One line of the clone is corrected for this. When the period changes it
+    keeps how far it was through a sample as a fraction, where the chip
+    counts clocks; next to the longest period, which some arpeggios reach,
+    that puts it milliseconds out.
+  - Three more files were left out: ModPlug's packed samples, eight channels
+    under a four-channel signature, and notes ProTracker does not have.
 - **XM, IT and S3M** are scored on sixth-octave spectra, because those
   players mix at their sound cards' own rates.
 
@@ -156,6 +152,13 @@ against the SB16 driver and with it against SB16 MMX, which ramps.
 Row orders match FastTracker 2, Scream Tracker 3 and Impulse Tracker
 on every file not made with ModPlug Tracker or OpenMPT. An order that names a pattern the file lacks plays 64
 empty rows, as it did in all three.
+
+ProTracker's own songs are played by a port of its replayer, and checked
+against the clone's writes to the sound chip: the period and volume of each
+channel on every tick. In 200 random songs mixing every effect of a channel's
+all agree, and so do 40 of the 41 real files over their first minute. The other
+has notes below ProTracker's lowest, so another tracker made it, and piste
+does not hold it to ProTracker's range.
 
 The order is checked with random songs as well: patterns strewn with jumps,
 breaks (to rows that do not exist, too), pattern loops, row delays, speeds

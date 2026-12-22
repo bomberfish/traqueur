@@ -25,6 +25,7 @@ use std::f64::consts::PI;
 use std::sync::OnceLock;
 
 use crate::mixer::{Cursor, FRAC_BITS};
+use crate::player::Block;
 use crate::wave::{GUARD_BEFORE, Wave};
 
 /// Which machine's output stage to imitate.
@@ -272,6 +273,68 @@ impl Channel {
         produced
     }
 
+    /// The next value fetched is a new note's, and sounds at once.
+    pub fn restart(&mut self) {
+        self.started = false;
+    }
+
+    /// As [`render`](Self::render), of a block of sample and then another
+    /// over and over, as the chip itself plays: at the end of each it takes
+    /// up what it was last told to go on to. `data` gives a sample's values.
+    pub fn render_blocks<'a>(
+        &mut self,
+        data: impl Fn(usize) -> &'a [i16],
+        block: &mut Block,
+        next: Block,
+        cursor: &mut Cursor,
+        level: f32,
+        out: &mut [f32],
+    ) {
+        let table = phases();
+        let one = 1u64 << FRAC_BITS;
+        let of = |block: &Block| block.sample.map_or(&[][..], &data);
+        let mut values = of(block);
+        let mut limit = block.end();
+        let fetch = |values: &[i16], position: u64| -> f32 {
+            values.get((position >> FRAC_BITS) as usize + GUARD_BEFORE).copied().unwrap_or(0) as f32
+        };
+        if !self.started {
+            self.started = true;
+            self.increment = cursor.increment;
+            self.step_to(fetch(values, cursor.position) * level, 0.0, table);
+        }
+        for slot in out.iter_mut() {
+            *slot = self.hold + self.ring[self.at];
+            self.ring[self.at] = 0.0;
+            self.at = (self.at + 1) % RING;
+            let start = cursor.position;
+            let mut end = start + self.increment;
+            let mut boundary = ((start >> FRAC_BITS) + 1) << FRAC_BITS;
+            let mut fetched = None;
+            while boundary <= end && self.increment > 0 {
+                let ago = (end - boundary) as f64 / self.increment as f64;
+                if boundary >= limit {
+                    // On to the next block, by as much as is left over.
+                    *block = next;
+                    let from = (next.start as u64) << FRAC_BITS;
+                    end = end - boundary + from;
+                    boundary = from;
+                    values = of(block);
+                    limit = block.end();
+                }
+                self.step_to(fetch(values, boundary) * level, ago, table);
+                fetched = Some(boundary);
+                boundary += one;
+            }
+            cursor.position = end;
+            if let Some(last) = fetched.filter(|_| cursor.increment != self.increment) {
+                let since = (end - last) as u128 * cursor.increment as u128 / self.increment as u128;
+                cursor.position = last + since as u64;
+                self.increment = cursor.increment;
+            }
+        }
+    }
+
     /// Steps the held value to `value`, `ago` output samples back.
     fn step_to(&mut self, value: f32, ago: f64, phases: &[[f32; SPAN]]) {
         let size = self.hold - value;
@@ -288,6 +351,17 @@ impl Channel {
         for (slot, value) in self.ring.iter_mut().zip(tail) {
             *slot += size * value;
         }
+    }
+}
+
+/// Moves `frames` on through a block and those after it without playing.
+pub(crate) fn pass_over(block: &mut Block, next: Block, cursor: &mut Cursor, frames: u64) {
+    let position = cursor.position + cursor.increment * frames;
+    cursor.position = position;
+    if position >= block.end() {
+        let start = (next.start as u64) << FRAC_BITS;
+        cursor.position = start + (position - block.end()) % (next.end() - start).max(1);
+        *block = next;
     }
 }
 

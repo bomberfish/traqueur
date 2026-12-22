@@ -177,6 +177,10 @@ pub(super) struct Voice {
     pub paula: crate::paula::Channel,
     /// Its place in the stereo field, kept while its level is zero.
     pub paula_pan: (f32, f32),
+    /// ProTracker's own songs: the block of sample the chip is on, and the
+    /// one it goes on to at its end, over and over.
+    pub block: Option<super::protracker::Block>,
+    pub next_block: super::protracker::Block,
     /// ProTracker: the sample to take over when this one's loop ends.
     pub swap: Option<usize>,
     /// Frames to go until it does, when that falls in this chunk.
@@ -237,6 +241,12 @@ pub(super) struct Voice {
 }
 
 impl Voice {
+    /// Past its sample's end, going round the silence ProTracker leaves the
+    /// chip on.
+    pub fn resting(&self) -> bool {
+        self.block.is_some_and(|block| block.sample.is_none())
+    }
+
     /// Silences the note for good: Impulse Tracker's cut is a fade that
     /// is over at once.
     pub fn cut(&mut self) {

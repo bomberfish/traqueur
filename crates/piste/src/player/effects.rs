@@ -317,8 +317,12 @@ impl Player {
         if super::screamtracker::made(module) {
             return self.scream_row(song, channel, cell);
         }
+        if super::protracker::exactly(module, quirks) {
+            return self.protracker_row(song, channel, cell);
+        }
         let cell = if format == Format::It { self.impulse_cell(module, channel, cell) } else { cell };
         let state = &mut self.channels[channel];
+        state.after_blank = (state.cell.note, state.cell.effect, state.cell.param) == (0, 0, 0);
         state.cell = cell;
         state.tremolo_bent &= matches!(state.fx, Fx::Tremolo(_));
         state.vibrato_delta = 0;
@@ -1005,6 +1009,9 @@ impl Player {
         if super::screamtracker::made(&song.module) {
             return self.scream_first_tick(song, channel);
         }
+        if super::protracker::exactly(&song.module, self.quirks) {
+            return self.protracker_tick(song, channel);
+        }
         let state = &mut self.channels[channel];
         if state.delay != 0 {
             return;
@@ -1025,6 +1032,9 @@ impl Player {
     pub(super) fn channel_tick(&mut self, song: &Song, channel: usize) {
         if super::screamtracker::made(&song.module) {
             return self.scream_tick(song, channel);
+        }
+        if super::protracker::exactly(&song.module, self.quirks) {
+            return self.protracker_tick(song, channel);
         }
         let state = &mut self.channels[channel];
         if std::mem::take(&mut state.st3_restore_due) {

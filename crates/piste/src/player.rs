@@ -110,9 +110,17 @@ struct Channel {
     /// ProTracker: an offset reached past the sample's end, which cuts it
     /// to a word, silent until an instrument number comes.
     offset_gone: bool,
+    /// ProTracker's own registers, for its own songs.
+    protracker: protracker::Registers,
     /// ProTracker: the period an unplayed delayed note left, not yet
     /// written out to the sounding note.
     latent_period: Option<i32>,
+    /// ProTracker: nothing writes the period out on this tick, so the
+    /// voice stays at the pitch it was last given, vibrato and all.
+    unwritten: bool,
+    /// ProTracker: the row before had no note and no effect, for which it
+    /// writes the period out at the start of this one.
+    after_blank: bool,
     /// Scream Tracker: the AdLib note on this channel was keyed off.
     adlib_off: bool,
     /// His Master's NoiseTracker: where the mega arpeggio is in its
@@ -313,6 +321,8 @@ pub struct Player {
     scream_flow: screamtracker::Flow,
     /// The same for one that plays as ProTracker does.
     protracker_flow: protracker::Flow,
+    /// Samples ProTracker's `EFx` has changed, as they now are.
+    inverted: Vec<(usize, Vec<i16>)>,
     /// Where the row after this one is, as things stand.
     next_order: usize,
     next_row: usize,
@@ -443,6 +453,7 @@ fn protracker_period(key: i32, finetune: i8, own: bool) -> i32 {
 }
 
 pub(crate) use impulse::heard_with_mmx;
+pub(crate) use protracker::Block;
 
 /// Whether the song's own tracker plays an order naming a pattern the file
 /// lacks as an empty one. (OpenMPT and ModPlug Tracker pass over it.)
@@ -457,13 +468,15 @@ impl Player {
     /// period waits for one that does.
     fn protracker_latent_period(&mut self, channel: usize, first: bool) {
         let state = &mut self.channels[channel];
-        let Some(period) = state.latent_period else { return };
         let (effect, param) = (state.cell.effect, state.cell.param);
         let writes = effect != 0xE
             && if first { !matches!(effect, 0x9 | 0xB | 0xC | 0xD | 0xF) } else { effect != 0 || param != 0 };
+        let slides = first && effect == 0xE && matches!(param >> 4, 1 | 2);
+        state.unwritten = !(writes || slides || (first && state.after_blank));
         if writes {
-            state.period = period;
-            state.latent_period = None;
+            if let Some(period) = state.latent_period.take() {
+                state.period = period;
+            }
         }
     }
 
@@ -501,6 +514,7 @@ impl Player {
             loop_jump: None,
             scream_flow: Default::default(),
             protracker_flow: Default::default(),
+            inverted: Vec::new(),
             next_order: 0,
             next_row: 0,
             broke: false,
@@ -645,7 +659,7 @@ impl Player {
 
     /// Voices sounding now.
     pub fn active_voices(&self) -> usize {
-        self.voices.iter().filter(|voice| voice.active && !voice.gains.is_silent()).count()
+        self.voices.iter().filter(|voice| voice.active && !voice.resting() && !voice.gains.is_silent()).count()
     }
 
     /// A channel's current left and right level, 0.0..=1.0.
@@ -657,7 +671,7 @@ impl Player {
     /// AdLib chip's.)
     pub fn voices_sounding(&self) -> impl Iterator<Item = Sounding> + '_ {
         let rate = self.rate as f64 / (1u64 << FRAC_BITS) as f64;
-        self.voices.iter().filter(|voice| voice.active && !voice.dying).filter_map(move |voice| {
+        self.voices.iter().filter(|voice| voice.active && !voice.dying && !voice.resting()).filter_map(move |voice| {
             let level = voice.gains.target_left.abs() + voice.gains.target_right.abs();
             (level > 0.0 && voice.cursor.increment > 0).then_some(Sounding {
                 channel: voice.channel,
@@ -767,6 +781,7 @@ impl Player {
         self.pending_tempo = None;
         self.led_filter = false;
         self.mmx = impulse::heard_with_mmx(module);
+        self.inverted.clear();
         self.tick = 0;
         self.pattern_delay = 0;
         self.fine_delay = 0;
@@ -974,8 +989,9 @@ impl Player {
                 continue;
             };
             let wave = prepared.wave(voice.in_sustain, voice.layout);
+            let blocks = voice.block.filter(|_| paula);
             // A silent voice still moves, but need not be mixed.
-            if voice.gains.is_silent() {
+            if voice.gains.is_silent() && blocks.is_none() {
                 // Impulse Tracker's foreground notes run on to the end of
                 // the tick, where the next tick finds them (the position
                 // matters if the channel takes the sample up again).
@@ -1013,7 +1029,20 @@ impl Player {
                 if level > 0.0 {
                     voice.paula_pan = (voice.gains.target_left / level, voice.gains.target_right / level);
                 }
-                let produced = voice.paula.render(wave, &mut voice.cursor, level, scratch);
+                let produced = match blocks {
+                    Some(mut block) => {
+                        let inverted = &self.inverted;
+                        let data = |sample: usize| match inverted.iter().find(|(index, _)| *index == sample) {
+                            Some((_, data)) => data.as_slice(),
+                            None => song.waves.get(sample).map_or(&[][..], |prepared| prepared.main.data.as_slice()),
+                        };
+                        voice.paula.render_blocks(data, &mut block, voice.next_block, &mut voice.cursor, level, scratch);
+                        voice.block = Some(block);
+                        voice.sample = block.sample.unwrap_or(voice.sample);
+                        count
+                    }
+                    None => voice.paula.render(wave, &mut voice.cursor, level, scratch),
+                };
                 let mut pan = mixer::Gains {
                     left: voice.paula_pan.0,
                     right: voice.paula_pan.1,
@@ -1056,7 +1085,13 @@ impl Player {
     /// Moves every voice on without mixing, for seeking.
     fn advance_voices(&mut self, frames: u64) {
         let song = self.song.clone();
+        let paula = self.amiga != Amiga::Off && song.module.amiga;
         for voice in self.voices.iter_mut().filter(|voice| voice.active) {
+            if let Some(block) = voice.block.as_mut().filter(|_| paula) {
+                crate::paula::pass_over(block, voice.next_block, &mut voice.cursor, frames);
+                voice.sample = block.sample.unwrap_or(voice.sample);
+                continue;
+            }
             let Some(prepared) = song.waves.get(voice.sample) else {
                 voice.active = false;
                 continue;
@@ -2286,6 +2321,8 @@ impl Player {
                 state.level = [0.0; 2];
                 continue;
             }
+            let unwritten = std::mem::take(&mut state.unwritten) && !voice.fresh;
+            let last = (voice.period, voice.arpeggio);
             voice.period = if state.vibrato_split != 0 {
                 let first = effects::bend(state.period, -state.vibrato_split, rule);
                 effects::bend(first, state.vibrato_split - state.vibrato_delta, rule)
@@ -2307,6 +2344,9 @@ impl Player {
                     module.type_name == "mod",
                 );
                 voice.arpeggio = 0;
+            }
+            if unwritten {
+                (voice.period, voice.arpeggio) = last;
             }
             if voice.arpeggio != 0 && module.format == Format::S3m && module.pitch == Pitch::Family {
                 // Scream Tracker plays the note so many above the channel's
