@@ -188,7 +188,7 @@ windows over about the first half minute.
 | Scream Tracker 3.01, Sound Blaster Pro | 6 | 0.972 to 0.994 |
 | Scream Tracker 3.03, Gravis Ultrasound | 2 | 0.976 and 0.997 |
 | MultiTracker 1.01b, Sound Blaster Pro at 20,000 Hz | 19 | 0.793 to 0.982 |
-| MultiTracker 1.01b, Gravis Ultrasound | 26 | 0.704 to 0.997 |
+| MultiTracker 1.01b, Gravis Ultrasound | 68 | 0.766 to 0.997 |
 | Scream Tracker 2.3, Sound Blaster at 15,909 Hz | 24 | 0.695 to 0.976 |
 | X-Tracker 1.03, Gravis Ultrasound | 23 | 0.837 to 0.998 |
 | PolyTracker 2.03, Gravis Ultrasound | 25 | 0.854 to 0.997 |
@@ -488,13 +488,16 @@ it in the card's memory. In songs with samples that start away from zero these
 are the loudest thing piste had wrong. Six where it matters most were recorded
 again: they went from a mean of 0.905 to 0.978, and one from 0.701 to 0.983.
 After the last sample is whatever the card's memory had before, which piste
-takes for nothing.
+takes for nothing. All 68 songs tried on the card were recorded again: the mean
+went from 0.954 to 0.965, and none is worse.
 
 What remains:
 
 - on an Ultrasound, where in a row its first round of effects falls. It
   depends on how fast the PC answered an interrupt, and can move a slide by one
   round;
+- why two of the 68 songs score 0.766 and 0.858, when the rest are above 0.91.
+  Both keep time with the recording to within a few frames throughout;
 - how far apart a real Ultrasound put the sides;
 - the Sound Blaster's eight-bit mixing, which piste does in full.
 
