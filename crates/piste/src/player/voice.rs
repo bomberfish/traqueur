@@ -187,6 +187,10 @@ pub(super) struct Voice {
     /// Frames until what the tick has for it happens: until then a new note
     /// is silent, and one that is ending goes on as it was (PolyTracker).
     pub wait: u32,
+    /// The pitch the card is yet to be told of, if any (as the cursor's
+    /// increment), and the frames until it is.
+    pub coming: Option<u64>,
+    pub turn: u32,
     /// Playing the sample's sustain layout.
     pub in_sustain: bool,
     /// Which way it plays the sample.
@@ -271,6 +275,25 @@ impl Voice {
         }
         self.wait = self.wait.saturating_sub(frames as u32);
         true
+    }
+
+    /// Keeps to the pitch it had, for some frames more.
+    pub fn turn_after(&mut self, frames: u32, before: u64) {
+        if frames > 0 && before != self.cursor.increment {
+            (self.coming, self.turn) = (Some(self.cursor.increment), frames);
+            self.cursor.increment = before;
+        }
+    }
+
+    /// Counts off some frames of that, which is no shorter unless over.
+    #[inline]
+    pub fn turn_for(&mut self, frames: usize) {
+        if self.turn == 0 {
+            if let Some(increment) = self.coming.take() {
+                self.cursor.increment = increment;
+            }
+        }
+        self.turn = self.turn.saturating_sub(frames as u32);
     }
 
     /// Past its sample's end, going round the silence ProTracker leaves the

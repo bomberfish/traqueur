@@ -191,7 +191,7 @@ windows over about the first half minute.
 | MultiTracker 1.01b, Gravis Ultrasound | 26 | 0.704 to 0.997 |
 | Scream Tracker 2.3, Sound Blaster at 15,909 Hz | 24 | 0.695 to 0.976 |
 | X-Tracker 1.03, Gravis Ultrasound | 23 | 0.837 to 0.998 |
-| PolyTracker 2.03, Gravis Ultrasound | 25 | 0.469 to 0.920 |
+| PolyTracker 2.03, Gravis Ultrasound | 25 | 0.854 to 0.997 |
 | Composer 669 1.3, Sound Blaster Pro at 21,739 Hz | 26 | 0.863 to 0.996 |
 | DigiTrakker 3.2, Gravis Ultrasound | 53 | 0.588 to 0.999 |
 | UltraTracker 1.5, Gravis Ultrasound | 15 | 0.880 to 0.980 |
@@ -579,12 +579,23 @@ PolyTracker 2.03, which saved all 101 of Modland's songs, plays on a Gravis
 Ultrasound only. Its player was read in full from memory, and 26 songs picked
 at random were recorded from their start for 48 seconds, with four small ones
 that go through its rarer effects. (One of the 26 is left out: it has 3 MB of
-samples, and the card held 1.) The mean went from 0.413 to 0.677. That is lower
-than for other trackers, for a reason that is known: its ticks start on the
-PC's timer, 150 times a second, and where the first falls is chance. The same
-recordings average 0.777 when each is given the start that suits it best, out
-of 22 tried; piste always takes the middle. The notes keep step to the end of
-every one either way. The small songs average 0.96 to 0.99, from 0.36 to 0.66.
+samples, and the card held 1.) The mean went from 0.413 to 0.677, and stayed
+there, it seemed by chance: the ticks start on the PC's timer, 150 times a
+second. But that was the emulator, which ended volume ramps only on the next
+thousandth of a second. Recorded again with its mixing sample-accurate, the
+songs average 0.960, and show three things that had been hidden:
+
+- where the first tick falls is not chance: the count starts anew with the
+  song, and the first tick is played with one step of the timer already in it.
+  All nine songs tried, but for two that hardly mind, fit best there;
+- to start a note takes its ramp, a frame of the card's more, and 30 millionths
+  of a second;
+- a voice that goes on changes its pitch when its channel's turn comes, after
+  the notes started before it. An arpeggio on a short loop goes out of step
+  otherwise: that song went from 0.838 to 0.926.
+
+The small songs were not recorded again. They averaged 0.96 to 0.99, from 0.36
+to 0.66.
 
 Heard in the small songs, as well as read:
 
@@ -612,11 +623,6 @@ too.
 
 What remains:
 
-- how long a start takes beside its ramp. piste takes 60 millionths of a
-  second, from the number of times the card is addressed; it is an estimate.
-  The recordings cannot tell: in DOSBox-X a ramp ends on the next thousandth of
-  a second, so there two notes started together are 1.000 ms apart at any
-  speed of PC. With that copied, they match the small song exactly;
 - a stopped voice holds its last value, as a step in the output. piste ends it;
 - sounds a card with less memory would have had to leave out.
 

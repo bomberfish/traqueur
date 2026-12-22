@@ -1396,6 +1396,7 @@ impl Player {
         let paula = self.amiga != Amiga::Off && song.module.amiga;
         let scratch = &mut self.scratch[..count];
         for voice in self.voices.iter_mut().filter(|voice| voice.active) {
+            voice.turn_for(count);
             let held = voice.wait_for(count).then_some(voice.gains);
             if held.is_some() && !voice.dying {
                 continue;
@@ -1521,6 +1522,7 @@ impl Player {
         let song = self.song.clone();
         let paula = self.amiga != Amiga::Off && song.module.amiga;
         for voice in self.voices.iter_mut().filter(|voice| voice.active) {
+            voice.turn_for(frames as usize);
             if voice.wait_for(frames as usize) && !voice.dying {
                 continue;
             }

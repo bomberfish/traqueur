@@ -44,10 +44,9 @@ const VOLUMES: [u8; 65] = [
 ];
 /// How much of that a ramp goes through in a frame of the card's, in 16ths.
 const RAMP: f32 = 63.0;
-/// What the PC takes to start a voice, in seconds, but for the ramp: about
-/// fifty visits to the card's ports, at what they took on an ISA bus. (An
-/// estimate: it is the one number here that is not in the code.)
-const START: f64 = 60e-6;
+/// What the PC takes to start a voice, in seconds, but for the ramp: some
+/// fifty visits to the card's ports. (Fitted to recordings.)
+const START: f64 = 30e-6;
 const LOUDEST: u8 = 64;
 const ROWS: usize = 64;
 
@@ -364,12 +363,16 @@ impl Player {
             }
         }
         self.poly.spent = 0.0;
+        // A voice that goes on changes its pitch when the card is told of its
+        // channel, after the notes of those before it.
+        let mut turns = Vec::with_capacity(self.channels.len());
         for channel in 0..self.channels.len() {
             self.poly_effect(song, channel);
+            turns.push(self.poly.spent as u32);
             self.poly_tell(song, channel);
         }
         self.poly.main_before = self.poly.main;
-        self.update_voices(song);
+        self.update_voices_by_turns(song, &turns);
         self.poly_wait();
 
         let step = pace(self.tempo).max(1);
@@ -392,8 +395,8 @@ impl Player {
     }
 
     pub(super) fn poly_reset(&mut self, module: &Module) {
-        // (So that ticks are as even as they come.)
-        self.poly = Clock { phase: pace(module.initial_tempo) / 2, ..Clock::default() };
+        // (The first tick is played with a step already counted.)
+        self.poly = Clock { phase: pace(module.initial_tempo), ..Clock::default() };
         for (state, setting) in self.channels.iter_mut().zip(&module.channel_settings) {
             let pan = setting.pan / 17;
             state.poly = State { pan, pan_before: pan, card_pan: pan, ..State::default() };
@@ -623,7 +626,8 @@ impl Player {
                 // is the last of them.
                 self.voices[channel].wait = self.poly.spent as u32;
                 let far = now.register.abs_diff(VOLUMES[0]) as f64 * 16.0 / RAMP as f64;
-                self.poly.spent += (far / self.poly_card_rate() + START) * self.rate as f64;
+                // (It is over in the frame after it gets there.)
+                self.poly.spent += ((far.ceil() + 1.0) / self.poly_card_rate() + START) * self.rate as f64;
                 let now = &mut self.channels[channel].poly;
                 now.card_volume = heard;
                 now.register = VOLUMES[heard as usize];
@@ -717,10 +721,25 @@ impl Player {
         voice.gains.slide(start, gains, (pace * far.signum() / 256.0).exp2(), (far.abs() / pace).ceil() as u32);
     }
 
+    /// Brings the voices up to date, each channel's pitch some frames into the
+    /// tick.
+    pub(super) fn update_voices_by_turns(&mut self, song: &Song, turns: &[u32]) {
+        let before: Vec<u64> = self.voices.iter_mut().map(|voice| {
+            voice.turn = 0;
+            voice.coming.take().unwrap_or(voice.cursor.increment)
+        }).collect();
+        self.update_voices(song);
+        for (voice, before) in self.voices.iter_mut().zip(before).take(turns.len()) {
+            if voice.active && voice.wait == 0 {
+                voice.turn_after(turns[voice.channel], before);
+            }
+        }
+    }
+
     /// Notes whether any voice waits for its turn.
     pub(super) fn poly_wait(&mut self) {
         // (Many notes at once can take longer than a tick.)
-        self.poly.waiting = self.voices.iter().any(|voice| voice.active && voice.wait > 0);
+        self.poly.waiting = self.voices.iter().any(|voice| voice.active && (voice.wait > 0 || voice.turn > 0));
     }
 
     /// How many of some frames there are before a waiting voice's turn.
@@ -728,8 +747,9 @@ impl Player {
         if !self.poly.waiting {
             return frames;
         }
-        let waits = self.voices.iter().filter(|voice| voice.active && voice.wait > 0).map(|voice| voice.wait as usize);
-        waits.min().map_or(frames, |wait| wait.min(frames))
+        let voices = self.voices.iter().filter(|voice| voice.active);
+        let waits = voices.flat_map(|voice| [voice.wait, voice.turn]).filter(|&wait| wait > 0);
+        waits.min().map_or(frames, |wait| frames.min(wait as usize))
     }
 
     /// How loud a channel is, 1 being the loudest.
@@ -803,6 +823,27 @@ mod tests {
 
     fn special(param: u8) -> Cell {
         cell(0, 0, letter(b'S'), param)
+    }
+
+    #[test]
+    fn a_pitch_changes_after_the_notes_before_it() {
+        // The second channel's arpeggio goes back to its first note as the
+        // first starts another.
+        let mut player = player(&[&[
+            &[cell(C4, 1, 0, 0), cell(C4, 1, letter(b'J'), 0x37)],
+            &[cell(C4, 1, 0, 0), cell(0, 0, letter(b'J'), 0x37)],
+        ]]);
+        for _ in 0..player.speed {
+            assert_ne!(player.skip_tick(), 0);
+        }
+        player.next_tick();
+        let voice = &mut player.voices[1];
+        let (now, turn) = (voice.cursor.increment, voice.turn);
+        assert!(turn > 0 && voice.coming.is_some_and(|coming| coming < now), "{now} {turn}");
+        voice.turn_for(turn as usize);
+        assert_eq!(voice.cursor.increment, now);
+        voice.turn_for(1);
+        assert!(voice.cursor.increment < now);
     }
 
     #[test]
