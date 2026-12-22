@@ -11,8 +11,8 @@
 use super::effects::{Fx, decode};
 use super::voice::{EnvelopeCursor, Voice};
 use super::{Player, recall};
-use crate::mixer::FRAC_BITS;
-use crate::module::{Cell, Envelope, Format, Instrument, Module, NOTE_OFF, VolCmd};
+use crate::mixer::{FRAC_BITS, Gains};
+use crate::module::{Cell, Envelope, Format, Instrument, Module, NOTE_OFF, PanLaw, VolCmd};
 use crate::quirks::{Quirk, Quirks};
 use crate::song::Song;
 use crate::tables::{fasttracker_amiga_period, fasttracker_period, modplug_waveform};
@@ -104,6 +104,13 @@ pub(super) struct State {
 /// than as OpenMPT or ModPlug Tracker, which made it, understood them.
 pub(super) fn exactly(module: &Module) -> bool {
     module.in_fasttracker() && !module.by_modplug() && !module.by_openmpt()
+}
+
+/// Whether FastTracker 2 itself saved the song, as far as the file shows:
+/// other trackers' XMs play by its rules too, but not by every last one.
+pub(super) fn own(module: &Module) -> bool {
+    let signed = || module.tracker.get(..11).is_some_and(|name| name.eq_ignore_ascii_case("FastTracker"));
+    exactly(module) && (module.type_name != "xm" || (module.pan_law == PanLaw::EqualPower && signed()))
 }
 
 /// Half a wave of FastTracker's vibrato and tremolo.
@@ -1410,7 +1417,10 @@ impl Player {
         match cell.vol_cmd {
             VolCmd::Volume => {
                 state.volume = (cell.vol as i32).min(64);
-                state.ft.quick = true;
+                // (FastTracker 2 spreads one delayed beside a key-off over
+                // the tick, unless the key-off cut the note.)
+                let released = !first && cell.note == NOTE_OFF && enveloped;
+                state.ft.quick |= !released || !own(module);
             }
             VolCmd::Panning => {
                 if exactly(module) && !first && !starts && cell.instrument == 0 {
@@ -1702,7 +1712,15 @@ impl Player {
         self.channels[channel].ft.held_pan = None;
         let state = &self.channels[channel];
         let old = &self.voices[channel];
+        // FastTracker 2's mixer has two voices for a channel, and a new note
+        // takes the one that is not sounding. A second start within a tick
+        // (a note with `R`) so takes back the first's: the note there is
+        // gone at once, and the new one sets out from its volume.
+        let again = own(&song.module) && old.active && old.fresh;
+        let still = |gains: Gains| Gains { target_left: gains.left, target_right: gains.right, ramp: 0, ..gains };
         let voice = Voice {
+            gains: if again { old.outgoing } else { Gains::default() },
+            outgoing: still(old.gains),
             active: sample.and_then(|sample| song.waves.get(sample)).is_some_and(|wave| !wave.main.is_empty()),
             foreground: true,
             channel,
@@ -1729,6 +1747,15 @@ impl Player {
             vibrato_step: old.vibrato_step,
             ..Voice::default()
         };
+        if again {
+            for other in &mut self.voices {
+                // (One stopped on an earlier tick aims for silence.)
+                let sounding = other.gains.target_left != 0.0 || other.gains.target_right != 0.0;
+                if other.active && other.dying && !other.foreground && other.channel == channel && sounding {
+                    other.active = false;
+                }
+            }
+        }
         self.displace(&song.module, channel);
         self.voices[channel] = voice;
     }
@@ -2133,13 +2160,15 @@ fn slide_volume(state: &mut super::Channel, parameter: u8, first: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::module::{Loop, LoopKind, PanLaw, Pattern, Sample};
+    use crate::module::{Loop, LoopKind, Pattern, Sample};
     use crate::player::Amiga;
 
     /// A one-channel XM song: instrument 1 plays a looped sine (sample 1)
     /// on every key, down a single pattern of `cells`.
     fn song(cells: Vec<Cell>) -> Module {
         let mut module = Module::new(Format::Xm);
+        module.tracker = "FastTracker v2.00".into();
+        module.pan_law = PanLaw::EqualPower;
         module.channels = 1;
         module.channel_settings = vec![Default::default()];
         module.use_instruments = true;
@@ -2279,6 +2308,117 @@ mod tests {
         module.quirks.unset(Quirk::ArpeggioCountsDown);
         let mut other = player(module);
         assert_eq!(periods(&mut other, 6), vec![base, x, y, base, x, y]);
+    }
+
+    /// A module of one level part, at `level` out of 1, for each number.
+    fn levels(cells: Vec<Cell>, levels: &[f32]) -> Module {
+        let mut module = song(cells);
+        let (sample, instrument) = (module.samples[0].clone(), module.instruments[0].clone());
+        (module.samples, module.instruments) = (Vec::new(), Vec::new());
+        for (index, level) in levels.iter().enumerate() {
+            module.samples.push(Sample { data: vec![(level * 32767.0) as i16; 64], ..sample.clone() });
+            let mut instrument = instrument.clone();
+            instrument.keymap.iter_mut().for_each(|key| key.1 = index as u8 + 1);
+            module.instruments.push(instrument);
+        }
+        module
+    }
+
+    /// The left side's sample after each of `frames` more.
+    fn after(player: &mut Player, frames: &[usize]) -> Vec<f32> {
+        let mut at = |frames: usize| {
+            let (mut left, mut right) = (vec![0.0; frames], vec![0.0; frames]);
+            player.render(&mut left, &mut right, None);
+            left[frames - 1]
+        };
+        frames.iter().map(|&frames| at(frames)).collect()
+    }
+
+    #[test]
+    fn a_note_started_twice_in_a_tick_sets_out_from_the_last_ones_volume() {
+        // Measured on FastTracker 2.09 at 44,000 Hz: from a level part at
+        // 64 to one the other way up at 16, with `R01`, the output leaps
+        // from 64 to -64 and is at -59.0, -37.2 and -15.6 after 20, 120 and
+        // 220 frames. Without the `R` it goes from 64 through 56.4 and 20.2.
+        let measure = |effect: u8| {
+            let mut module = levels(vec![cell(49, 1), Cell { effect, param: effect.min(1), ..cell(49, 2) }], &[0.75, -0.75]);
+            module.samples[1].volume = 16;
+            let mut player = Player::new(Song::new(module), 44_000);
+            player.set_amiga(Amiga::Off);
+            let full = after(&mut player, &[880 * 6])[0] / 64.0;
+            after(&mut player, &[20, 100, 100]).iter().map(|level| level / full).collect::<Vec<f32>>()
+        };
+        for (effect, real) in [(27, [-59.0, -37.2, -15.6]), (0, [56.4, 20.2, -15.5])] {
+            let levels = measure(effect);
+            let near = levels.iter().zip(real).all(|(level, real)| (level - real).abs() < 1.0);
+            assert!(near, "{effect}: {levels:?}, not {real:?}");
+        }
+    }
+
+    #[test]
+    fn a_stopped_note_fades_out_at_the_pitch_it_had() {
+        // As FastTracker 2.09 plays it: the automatic vibrato stops with
+        // the note.
+        let mut module = song(vec![cell(49, 1), cell(61, 1)]);
+        module.samples[0].vibrato = crate::module::AutoVibrato { depth: 15, rate: 40, ..Default::default() };
+        let old = |module: Module| {
+            let mut player = player(module);
+            peaks(&mut player, ROW);
+            let before = player.voices[0].cursor.increment;
+            peaks(&mut player, 10);
+            let voice = player.voices.iter().find(|voice| voice.active && voice.dying).unwrap();
+            (before, voice.cursor.increment)
+        };
+        let (before, fading) = old(module.clone());
+        assert_eq!(fading, before);
+        module.tracker = "ModPlug Tracker 1.0 - 1.16".into();
+        let (before, fading) = old(module);
+        assert_ne!(fading, before);
+    }
+
+    #[test]
+    fn a_volume_beside_a_delayed_key_off_comes_over_the_whole_tick() {
+        // In FastTracker 2.09 a volume of 32 beside `ED1` and a key-off,
+        // after one of 0, is near an eighth of the way after an eighth of
+        // the tick. (A quick change is there within 5 ms, a quarter.)
+        let zero = Cell { vol_cmd: VolCmd::Volume, vol: 0, ..Cell::default() };
+        let back = Cell { note: NOTE_OFF, vol_cmd: VolCmd::Volume, vol: 32, effect: 14, param: 0xD1, ..Cell::default() };
+        let mut module = levels(vec![cell(49, 1), zero, back], &[0.75]);
+        let point = |tick| crate::module::EnvelopePoint { tick, value: 64 };
+        module.instruments[0].volume_envelope =
+            Envelope { enabled: true, points: vec![point(0), point(1)], sustain: Some((1, 1)), ..Envelope::default() };
+        let mut player = player(module);
+        after(&mut player, &[ROW * 2 + 960]);
+        let levels = after(&mut player, &[120, 120, 720]);
+        for (level, share) in levels.iter().zip([0.125, 0.25, 1.0]) {
+            assert!((level / levels[2] - share).abs() < 0.02, "{levels:?}");
+        }
+    }
+
+    #[test]
+    fn an_envelope_loop_that_ends_before_it_starts_leaps_ahead() {
+        use crate::module::EnvelopePoint;
+        // Measured on a note held in FastTracker 2.09 (and 2.06): the
+        // volume goes up to point 1, then on from point 3.
+        let points = [(0, 48), (4, 64), (8, 44), (14, 8), (24, 22), (32, 8)];
+        let envelope = Envelope {
+            enabled: true,
+            points: points.into_iter().map(|(tick, value)| EnvelopePoint { tick, value }).collect(),
+            loop_: Some((3, 1)),
+            ..Envelope::default()
+        };
+        let mut state = Ft2Envelope::default();
+        state.restart();
+        let levels: Vec<i32> = (0..24).map(|_| state.step(&envelope, true) >> 8).collect();
+        assert_eq!(levels, [48, 52, 56, 60, 8, 9, 10, 12, 13, 14, 16, 17, 19, 20, 22, 20, 18, 16, 15, 13, 11, 9, 8, 8]);
+
+        // The loop lasts in a file FastTracker 2 saved, and no other.
+        let mut module = song(vec![cell(61, 1)]);
+        module.instruments[0].volume_envelope = envelope;
+        let kept = |module: &Module| Song::new(module.clone()).module.instruments[0].volume_envelope.loop_;
+        assert_eq!(kept(&module), Some((3, 1)));
+        module.tracker = "OpenMPT 1.17.02.53".into();
+        assert_eq!(kept(&module), None);
     }
 
     #[test]

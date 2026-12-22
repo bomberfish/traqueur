@@ -180,6 +180,15 @@ pub fn load(data: &[u8]) -> Result<Module> {
     let rest = r.bytes_lenient(r.remaining());
     origin.song_extensions(rest, rest.starts_with(b"XTPM") && instrument_count > 0);
     origin.apply(&mut module);
+    if origin.has(MAY_BE_FASTTRACKER) && origin.version == 0 {
+        // FastTracker 2 throws an empty pattern away as it loads the song,
+        // its length too, and plays 64 rows whatever the file says.
+        for pattern in &mut module.patterns {
+            if pattern.rows != DEFAULT_ROWS && pattern.cells.iter().all(Cell::is_empty) {
+                *pattern = Pattern { rows: DEFAULT_ROWS, cells: vec![Cell::default(); DEFAULT_ROWS * channels] };
+            }
+        }
+    }
 
     Ok(module)
 }
@@ -535,8 +544,8 @@ fn envelope(stored: &[u8], count: u8, flags: u8, sustain: u8, (loop_start, loop_
 
     let present = |index: u8| (index as usize) < points.len();
     let sustain = (flags & ENVELOPE_SUSTAIN != 0 && present(sustain)).then_some((sustain, sustain));
-    let loop_ =
-        (flags & ENVELOPE_LOOP != 0 && loop_start <= loop_end && present(loop_end)).then_some((loop_start, loop_end));
+    // (A loop may run backwards here: see `Envelope::loop_`.)
+    let loop_ = (flags & ENVELOPE_LOOP != 0 && present(loop_start) && present(loop_end)).then_some((loop_start, loop_end));
     Envelope {
         enabled: flags & ENVELOPE_ENABLED != 0 && !points.is_empty(),
         carry: false,
@@ -1385,7 +1394,7 @@ mod tests {
                 assert!(envelope.points.iter().all(|point| point.value <= 64));
                 assert!(!envelope.enabled || !envelope.points.is_empty());
                 for (first, last) in envelope.sustain.iter().chain(&envelope.loop_) {
-                    assert!(first <= last && (*last as usize) < envelope.points.len());
+                    assert!((*first.max(last) as usize) < envelope.points.len());
                 }
             }
         }
@@ -1477,7 +1486,7 @@ mod tests {
         assert!(lead.panning_envelope.enabled);
         assert_eq!(lead.panning_envelope.points, vec![point(0, 32), point(8, 16)]);
         assert_eq!(lead.panning_envelope.sustain, None);
-        assert_eq!(lead.panning_envelope.loop_, None);
+        assert_eq!(lead.panning_envelope.loop_, Some((1, 0)));
         assert!(lead.pitch_envelope.points.is_empty() && !lead.pitch_envelope.enabled);
 
         // File notes 1..=48 use the first sample and 49..=95 the second;
@@ -1775,6 +1784,24 @@ mod tests {
         file[38..58].copy_from_slice(tracker);
         file.extend(tail);
         file
+    }
+
+    /// Measured in FastTracker 2.04 and 2.09, with patterns of 8 and 100
+    /// rows stored empty in full and with a size of 0.
+    #[test]
+    fn fasttracker_plays_an_empty_pattern_as_64_rows() {
+        let rows = |title: &[u8; 20], cells: &[u8]| {
+            let mut file = song(0x0104, 2, &[0], 0, &[pattern(8, cells)], &[]);
+            file[17..37].copy_from_slice(title);
+            file[38..58].copy_from_slice(b"FastTracker v2.00   ");
+            load(&file).unwrap().patterns[0].rows
+        };
+        let title = b"plain title         ";
+        assert_eq!(rows(title, &[]), 64);
+        assert_eq!(rows(title, &[0x80; 16]), 64);
+        // One with a note keeps its length, and so does another tracker's.
+        assert_eq!(rows(title, &[0x81, 49]), 8);
+        assert_eq!(rows(b"plain\0title         ", &[]), 8);
     }
 
     #[test]

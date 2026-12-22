@@ -178,15 +178,17 @@ fn sanitise(module: &mut Module) {
         }
     }
 
+    let leaps = crate::player::fasttrackers_own(module);
     for instrument in &mut module.instruments {
-        sanitise_instrument(instrument);
+        sanitise_instrument(instrument, leaps);
     }
     if module.instruments.is_empty() {
         module.use_instruments = false;
     }
 }
 
-fn sanitise_instrument(instrument: &mut Instrument) {
+/// `leaps`: envelope loops may end before they start, as FastTracker 2 has them.
+fn sanitise_instrument(instrument: &mut Instrument, leaps: bool) {
     instrument.keymap.resize(120, (0, 0));
     // A sample number the file has no sample for stays as it is: to
     // Impulse Tracker that is a key with a (silent) sample, not a key with
@@ -200,11 +202,11 @@ fn sanitise_instrument(instrument: &mut Instrument) {
     for envelope in
         [&mut instrument.volume_envelope, &mut instrument.panning_envelope, &mut instrument.pitch_envelope]
     {
-        sanitise_envelope(envelope);
+        sanitise_envelope(envelope, leaps);
     }
 }
 
-fn sanitise_envelope(envelope: &mut Envelope) {
+fn sanitise_envelope(envelope: &mut Envelope, leaps: bool) {
     envelope.points.truncate(32);
     // Ticks must not run backwards.
     let mut last = 0;
@@ -218,7 +220,9 @@ fn sanitise_envelope(envelope: &mut Envelope) {
     }
     let count = envelope.points.len() as u8;
     let valid = |range: Option<(u8, u8)>| range.filter(|(start, end)| start <= end && *end < count);
-    envelope.loop_ = valid(envelope.loop_);
+    if !(leaps && envelope.loop_.is_some_and(|(start, end)| start.max(end) < count)) {
+        envelope.loop_ = valid(envelope.loop_);
+    }
     envelope.sustain = valid(envelope.sustain);
 }
 

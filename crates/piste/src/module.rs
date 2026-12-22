@@ -254,7 +254,8 @@ pub struct Envelope {
     /// IT: a pitch envelope that drives the filter cutoff instead.
     pub filter: bool,
     pub points: Vec<EnvelopePoint>,
-    /// Indices of the first and last point of the loop.
+    /// Indices of the first and last point of the loop. In FastTracker 2 the
+    /// last can come before the first, and the envelope leaps ahead there.
     pub loop_: Option<(u8, u8)>,
     /// Indices of the sustain loop's points; XM's single sustain point is
     /// both. Held until the key is released.

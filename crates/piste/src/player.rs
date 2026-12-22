@@ -483,6 +483,11 @@ pub(crate) fn plays_missing_patterns(module: &Module) -> bool {
     fasttracker::exactly(module) || impulse::exactly(module) || screamtracker::made(module)
 }
 
+/// Whether FastTracker 2 itself saved the song.
+pub(crate) fn fasttrackers_own(module: &Module) -> bool {
+    fasttracker::own(module)
+}
+
 impl Player {
     /// ProTracker writes the channel's period out on most ticks: not on
     /// an `E` command's, nor on a first tick's `9`, `B`, `C`, `D` or `F`, nor
@@ -2791,6 +2796,10 @@ impl Player {
             let scream = module.format == Format::S3m && module.pitch == Pitch::Family && self.quirks.has(Quirk::St3PeriodLimits);
             voice.cursor.increment = if voice.halted.is_some() {
                 0
+            } else if voice.dying && !voice.foreground && fasttracker::own(module) {
+                // FastTracker 2 lets a note it has stopped fade out at the
+                // pitch it had.
+                voice.cursor.increment
             } else if let (true, Some(mix_rate)) = (scream && period >= 1.0 && self.pitch_factor == 1.0, module.mix_rate) {
                 // Scream Tracker's from a frequency in whole hertz, its
                 // clock over a whole period, then in sixteenths of sixteen

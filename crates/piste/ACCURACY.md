@@ -187,6 +187,57 @@ windows over about the first half minute.
 | Scream Tracker 3.01, on the card each song was made for | 8 | 0.877 to 0.991 |
 | Scream Tracker 3.03, Gravis Ultrasound | 2 | 0.912 and 0.963 |
 
+FastTracker 2.09 is also compared sample by sample, with the emulator's mixer
+set to its 44,000 Hz and the emulator's own filters undone. That explains the
+two songs with a half-second window that scored low (0.78 and 0.92): in one the
+emulator's resampling had dulled some quiet hi-hats, and in the other a key
+typed to start the song had sounded a note over it. Recorded again without
+either, the 13 songs differ from piste by 0.15% to 0.48% of their level.
+
+Another 146 songs picked at random were then recorded for 45 seconds each. Of
+these, 22 had places where a sample was off by more than 6% of the song's level,
+three of them differing by about 2% overall. With the first three rules below,
+which piste lacked, those 22 differ by 0.15% to 0.62%, and no sample is off by
+more than 3%. Two others carry FastTracker's name but not its other marks, and
+piste plays them by other rules. The rest agreed already. ft2play has these
+rules, and all 157 of FastTracker's own songs agree with it over 100 seconds.
+
+- An envelope loop that ends before it starts leaps ahead.
+- A note that is stopped fades out at the pitch it had, its automatic vibrato
+  stopping with it.
+- A note started twice in a tick, as with `R01`, sets out from the volume of
+  the note before it, which is gone at once.
+- A volume beside a delayed key-off comes over the whole tick, if the
+  instrument has a volume envelope. (Found with a test song of libxmp's.)
+- A pattern with nothing in it plays as 64 rows, whatever length the file
+  gives. That was measured in 2.04 and 2.09 with songs made for it; no real song
+  at hand has such a pattern of another length. In an MO3 it keeps its length.
+
+Only songs FastTracker 2 seems to have saved itself get these rules, not other
+trackers' XMs.
+
+One difference is known and left: where a sample has both loop bits set,
+FastTracker 2 plays it back and forth, but blends the frame at the turn with
+the wrong neighbour. In the one song seen with it, that comes to 0.06%.
+
+FastTracker 2.03 to 2.06, 2.08 and 2.09 were disassembled and compared (2.07
+was not to be found, and 2.09a was not looked at closely). The code for effects,
+envelopes, key-offs, the volume column and pattern jumps is the same. What differs is
+how the Sound Blaster is mixed, measured on up to three songs and a few tests:
+
+| Version | Mixing |
+|---|---|
+| 2.08, 2.09 | volume changes are smoothed, as in piste |
+| 2.06 | volume changes are not smoothed; the tick length is piste's |
+| 2.05 | as 2.06, with a click on every tick, which the notes to 2.06 own up to |
+| 2.04 | not smoothed; panned in 16 even steps, so that the middle is a little to the right; ticks start on blocks of 16 frames |
+| 2.03 | not run |
+
+All six write the same version number and name into a song, and nothing else
+was found in the files that tells them apart, so piste plays every song as 2.09
+does. One song on 2.06 still differs from piste without smoothing by 6%, for no
+reason yet known.
+
 ft2play and it2play were checked the same way on a few of the songs, and score
 the same as piste. The two in patch 3
 were saved by later versions than plain 2.14: one makes no sound there, for no
