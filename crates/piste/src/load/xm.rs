@@ -1039,6 +1039,7 @@ impl Origin {
         if let Some(volume) = self.global_volume {
             module.global_volume = (volume.min(256) / 2) as u8;
         }
+        let signature = module.tracker.clone();
         if self.version >= mpt_version(1, 0x17, 0, 0) {
             module.tracker = format!(
                 "OpenMPT {:x}.{:02x}.{:02x}.{:02x}",
@@ -1056,6 +1057,10 @@ impl Origin {
                 _ => "ModPlug Tracker 1.0 - 1.16",
             }
             .to_string();
+        }
+        // (OpenMPT's later files name it themselves, with the version.)
+        if signature.starts_with("FastTracker") && module.tracker != signature {
+            module.signature = Some(signature);
         }
     }
 }
@@ -1782,6 +1787,7 @@ mod tests {
         // in the sample's reserved byte. Its own pan law and quirks.
         let module = load(&signed(b"plain title         ", fasttracker, 0, 5, &[])).unwrap();
         assert_eq!(module.pan_law, PanLaw::EqualPower);
+        assert_eq!(module.signature, None);
         assert_eq!(module.tracker, "FastTracker v2.00");
         assert_eq!(module.quirks, Quirks::of(Format::Xm));
 
@@ -1792,6 +1798,7 @@ mod tests {
         message.extend(b"hi");
         let module = load(&signed(b"plain\0title         ", fasttracker, 1, 0, &message)).unwrap();
         assert_eq!(module.tracker, "ModPlug Tracker 1.0 - 1.16");
+        assert_eq!(module.signature.as_deref(), Some("FastTracker v2.00"));
         assert_eq!(module.pan_law, PanLaw::Linear);
         assert!(module.quirks.has(Quirk::ModPlugLevels));
         assert!(!module.quirks.has(Quirk::DelayedNoteRetriggers));

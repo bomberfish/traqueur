@@ -552,6 +552,9 @@ pub struct Module {
     pub format_name: String,
     /// The program that saved the file, as far as it can be told.
     pub tracker: String,
+    /// The program the file names, where that is not the one that saved it:
+    /// ModPlug Tracker and early OpenMPT signed their XMs as FastTracker.
+    pub signature: Option<String>,
     pub title: String,
     pub message: String,
     pub channels: usize,
@@ -714,6 +717,7 @@ impl Module {
             .to_string(),
             format_name: String::new(),
             tracker: String::new(),
+            signature: None,
             title: String::new(),
             message: String::new(),
             channels: 0,
