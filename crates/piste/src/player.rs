@@ -235,6 +235,7 @@ pub(crate) fn plays_backwards(module: &Module) -> bool {
 
 /// A voice as it sounds at the moment, for working out what a song plays.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Sounding {
     /// The pattern channel it belongs to (past the last for an audition).
     pub channel: usize,
@@ -245,6 +246,19 @@ pub struct Sounding {
     pub rate: f64,
     /// Its gain, left and right together: for comparing voices.
     pub level: f32,
+    /// The note as the pattern wrote it (see [`Cell::note`]), 0 if none.
+    pub note: u8,
+    /// Index into the module's instruments, if it has any.
+    pub instrument: Option<usize>,
+    /// The note's own volume, tremolo included, 0.0..=1.0: before
+    /// envelopes and the channel's and song's volumes.
+    pub volume: f32,
+    /// The note's own panning, before envelopes and the stereo separation:
+    /// -1.0 is left, 0.0 the centre, 1.0 right.
+    pub pan: f32,
+    /// The pattern still controls it: false for a note left ringing by a
+    /// new-note action.
+    pub foreground: bool,
 }
 
 /// Plays a [`Song`].
@@ -503,6 +517,11 @@ impl Player {
         &self.song
     }
 
+    /// The output rate, in frames a second.
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+
     // ---- settings ---------------------------------------------------------
 
     /// Changes the output rate; takes effect from the next tick.
@@ -575,6 +594,16 @@ impl Player {
         self.row
     }
 
+    /// The tick within the row, from 0.
+    pub fn tick(&self) -> u32 {
+        self.tick
+    }
+
+    /// The song's global volume now, 0.0..=1.0.
+    pub fn global_volume(&self) -> f32 {
+        self.global_volume as f32 / 128.0
+    }
+
     /// Ticks per row.
     pub fn speed(&self) -> u32 {
         self.speed
@@ -616,8 +645,18 @@ impl Player {
                 sample: voice.sample,
                 rate: voice.cursor.increment as f64 * rate,
                 level,
+                note: voice.pattern_note,
+                instrument: voice.instrument.checked_sub(1),
+                volume: (voice.volume as f32 / 64.0).clamp(0.0, 1.0),
+                pan: ((voice.pan as f32 - 128.0) / 128.0).clamp(-1.0, 1.0),
+                foreground: voice.foreground,
             })
         })
+    }
+
+    /// The voice a channel's pattern controls, if it is sounding.
+    pub fn channel_voice(&self, channel: usize) -> Option<Sounding> {
+        self.voices_sounding().find(|voice| voice.channel == channel && voice.foreground)
     }
 
     /// Rows begun since the player started or last moved: a row played
@@ -769,7 +808,7 @@ impl Player {
         if module.format == Format::Xm {
             // A FastTracker channel's voice is the channel's for good.
             for voice in self.voices.iter_mut().take(module.channels) {
-                voice.prime_fasttracker();
+                voice.prime_fasttracker(module);
             }
         }
         self.order = order.min(module.orders.len().saturating_sub(1));
@@ -799,6 +838,39 @@ impl Player {
     }
 
     // ---- rendering ------------------------------------------------------------------
+
+    /// Fills `out` with interleaved stereo (left, right, left, ...), as most
+    /// audio interfaces take it, and returns the frames rendered. What lies
+    /// past the song's end is silence. Nothing is clipped: loud songs can
+    /// go beyond -1.0..=1.0.
+    pub fn render_interleaved(&mut self, out: &mut [f32]) -> usize {
+        self.render_pairs(out, |value| value)
+    }
+
+    /// [`render_interleaved`](Self::render_interleaved) in 16-bit samples,
+    /// clipped.
+    pub fn render_interleaved_i16(&mut self, out: &mut [i16]) -> usize {
+        self.render_pairs(out, |value| (value * 32768.0) as i16)
+    }
+
+    fn render_pairs<T: Default + Copy>(&mut self, out: &mut [T], convert: impl Fn(f32) -> T) -> usize {
+        const BLOCK: usize = 256;
+        let (mut left, mut right) = ([0.0; BLOCK], [0.0; BLOCK]);
+        out.fill(T::default());
+        let mut total = 0;
+        for block in out.chunks_mut(BLOCK * 2) {
+            let frames = block.len() / 2;
+            let done = self.render(&mut left[..frames], &mut right[..frames], None);
+            for (pair, (&left, &right)) in block.chunks_exact_mut(2).zip(left[..done].iter().zip(&right)) {
+                (pair[0], pair[1]) = (convert(left), convert(right));
+            }
+            total += done;
+            if done < frames {
+                break;
+            }
+        }
+        total
+    }
 
     /// Renders up to `left.len()` frames into `left` and `right`. With
     /// `taps`, also writes each channel's own mono signal: one plane of
@@ -2222,7 +2294,12 @@ impl Player {
             voice.c5_speed = state.c5_speed;
             voice.volume = if state.tremor_muted { 0 } else { (state.volume + state.tremolo_delta).clamp(0, 64) };
             voice.channel_volume = state.channel_volume;
-            voice.pan = state.pan + state.panbrello_delta;
+            if state.ft.held_pan.is_some()
+                && fasttracker::definition(module, voice.instrument).is_some_and(|instrument| instrument.panning_envelope.enabled)
+            {
+                state.ft.held_pan = None;
+            }
+            voice.pan = state.ft.held_pan.unwrap_or(state.pan) + state.panbrello_delta;
             if impulse {
                 voice.pan = (impulse::whole_pan(state.pan) + state.panbrello_delta).clamp(0, 256);
             }
@@ -2343,7 +2420,8 @@ impl Player {
             // goes for a FastTracker channel, whose faded note also plays
             // on unheard, for a later row to bring back.
             let lasting = module.format == Format::Xm && voice.foreground;
-            let fade = if (module.format == Format::It || lasting) && !voice.fading { 65536 } else { voice.fade };
+            let lasts = lasting && !fasttracker::exactly(module);
+            let fade = if (module.format == Format::It || lasts) && !voice.fading { 65536 } else { voice.fade };
             if fade <= 0 {
                 voice.fade = 0;
                 voice.dying |= !lasting;
@@ -2367,8 +2445,9 @@ impl Player {
             }
             // Automatic vibrato bends by a musical interval whichever way
             // the song counts its periods.
-            let vibrato = if impulse { 0.0 } else { voice.auto_vibrato(module.format, sample) };
-            if vibrato != 0.0 {
+            let source = voice.vibrato_sample.map_or(sample, |index| &module.samples[index]);
+            let vibrato = if impulse { 0.0 } else { voice.auto_vibrato(module.format, source) };
+            if vibrato != 0.0 || (module.format == Format::Xm && source.vibrato.depth != 0) {
                 // (FastTracker's is a plain addition to the period.)
                 period = if module.format == Format::Xm { period + vibrato } else { self.transpose(module, period, -vibrato / 64.0) };
                 // (And past its longest period FastTracker 2 stops the note.)
@@ -2739,6 +2818,30 @@ mod tests {
         module.patterns.push(Pattern { rows: cells.len(), cells });
         module.orders = vec![0];
         module
+    }
+
+    #[test]
+    fn interleaved_output_is_the_same_music() {
+        let song = Song::new(module(Format::It, vec![note(61); 4]));
+        let (left, produced) = render(&mut Player::new(song.clone(), 48_000), 30_000);
+        let mut pairs = vec![1.0; 60_001];
+        let mut player = Player::new(song.clone(), 48_000);
+        assert_eq!(player.render_interleaved(&mut pairs), produced);
+        assert!(produced > 0 && produced < 30_000);
+        assert!(left.iter().zip(pairs.chunks(2)).all(|(left, pair)| *left == pair[0]));
+        assert_eq!(pairs[60_000], 0.0);
+        let mut player = Player::new(song, 48_000);
+        player.render_interleaved_i16(&mut [0; 600]);
+        let voice = player.channel_voice(0).unwrap();
+        assert_eq!((voice.note, voice.sample, voice.volume, voice.pan), (61, 0, 1.0, 0.0));
+        assert!((voice.rate - 8363.0).abs() < 1.0 && player.channel_voice(1).is_none());
+    }
+
+    #[test]
+    fn songs_and_players_cross_threads() {
+        fn crosses<T: Send + Sync>() {}
+        crosses::<Arc<Song>>();
+        crosses::<Player>();
     }
 
     fn note(note: u8) -> Cell {

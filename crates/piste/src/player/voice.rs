@@ -225,6 +225,12 @@ pub(super) struct Voice {
     pub vibrato_depth: u32,
     /// Whether a FastTracker automatic vibrato has swept in all the way.
     pub vibrato_swept: bool,
+    /// FastTracker 2: how much the depth grows a tick, 0 when it has got
+    /// there. It is the channel's, and stands until an instrument number
+    /// starts the vibrato over.
+    pub vibrato_step: Option<u32>,
+    /// The sample whose automatic vibrato is in force, if not its own.
+    pub vibrato_sample: Option<usize>,
 
     /// Where the voice is in its instrument's scripts, if it has any.
     pub synth: super::synth::SynthVoice,
@@ -308,7 +314,19 @@ impl Voice {
                 // key is held.
                 // (Let go of halfway, FastTracker 2 takes the size of a
                 // step for the depth.)
-                let depth = if vibrato.sweep == 0 {
+                let depth = if let Some(step) = self.vibrato_step {
+                    if step == 0 {
+                        self.vibrato_depth
+                    } else if self.key_off {
+                        step
+                    } else {
+                        self.vibrato_depth += step;
+                        if self.vibrato_depth >> 8 > vibrato.depth as u32 {
+                            (self.vibrato_depth, self.vibrato_step) = (full, Some(0));
+                        }
+                        self.vibrato_depth
+                    }
+                } else if vibrato.sweep == 0 {
                     self.vibrato_depth = full;
                     full
                 } else if self.vibrato_swept {

@@ -4,16 +4,45 @@ A tracker module replayer in safe Rust: `#![forbid(unsafe_code)]`, no
 dependencies, runs anywhere Rust does (native and `wasm32`). It replaces
 libopenmpt in traqueur.
 
-```rust
-let song = piste::Song::load(&bytes)?;          // any supported format
+## Using it in an app
+
+Add the crate, by path or from git; the `export` feature (which brings the
+audio encoders and their licences) is off unless asked for.
+
+```rust,no_run
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let song = piste::Song::load(&std::fs::read("song.xm")?)?; // any supported format
 let mut player = piste::Player::new(song, 48_000);
-let (mut left, mut right) = (vec![0.0; 512], vec![0.0; 512]);
-player.render(&mut left, &mut right, None);       // or Some(taps) for per-channel signals
+player.set_repeat(true);
+
+// In the audio callback: interleaved stereo, f32 or i16.
+let mut buffer = [0.0f32; 1024];
+player.render_interleaved(&mut buffer);
+# Ok(()) }
 ```
+
+That is all it takes. piste opens no files or audio devices and starts no
+threads; a `Player` can be sent to the audio thread, and any number can
+share one `Song`. `examples/wav.rs` is a whole program: `cargo run --release
+--example wav song.xm song.wav`.
+
+The same API goes as deep as an app wants; traqueur has no other.
+
+| For | Use |
+| --- | --- |
+| Separate left and right, and each channel's own signal | `Player::render` with taps |
+| Where the song is, exact to the frame | `order`, `row`, `tick`, `rows_begun`, `frames_into_row` |
+| What is playing: notes, instruments, volume, panning, pitch | `channel_voice`, `voices_sounding`, `channel_level` |
+| Seeking, muting, speed, pitch, interpolation, Amiga sound | `seek_seconds`, `set_muted`, `set_tempo_factor`, ... |
+| Reading a song through without sound | `skip_tick` |
+| Everything in the file: patterns, samples, envelopes, quirks | `Song::module` |
+| Pattern text as a tracker shows it | `text::format_cell` |
+| Changing or building a song in memory | `load::load` or `Module::new`, then `Song::new` |
+| Trying an instrument | `play_note` |
 
 ## How it is built
 
-```
+```text
 bytes ─► load::unpack ─► load::<format> ─► Module ─► Song::new ─► Song ─► Player ─► f32 frames
          (PP20, XPK,     (one loader per   (one data   (checks       (shared,    (sequencer,
           MMCMP, UMX,     file format)      model)      invariants,   immutable)  effects,

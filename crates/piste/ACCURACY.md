@@ -54,11 +54,14 @@ round coarsely, and at extreme pitches, which fold over differently at its
 22 kHz. On AdLib channels every tick agrees.
 
 Songs FastTracker 2 saved are checked the same way against ft2play, with
-envelopes, automatic vibrato, row delays and both kinds of periods. Every
-tick agrees for each effect alone and for most songs of all of them mixed;
-the rest, down to 97%, are ticks where slides have run off the top of the
-range and the note is played at millions of samples a second. (This holds
-for songs OpenMPT did not make: those follow OpenMPT.)
+envelopes, automatic vibrato, row delays, delayed notes, missing
+instruments, notes past either end of the range and both kinds of periods.
+In the 288 random songs last run, each mixing many effects, every tick
+agrees in pitch, volume and panning. So it does in the real songs: of 61
+files that carry FastTracker's name, 56 agree throughout their first minute
+and a half, two
+have nothing to play, and the other three were made by OpenMPT or
+ModPlug Tracker, whose rules piste follows for them.
 
 Songs Impulse Tracker saved are checked against it2play likewise, with
 linear and Amiga slides, "old effects", "compatible Gxx", envelopes,

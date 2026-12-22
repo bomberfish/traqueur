@@ -5,6 +5,11 @@
 //! channel's own signal for oscilloscopes.
 #![forbid(unsafe_code)]
 
+/// The README's code, compiled with the tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct Readme;
+
 #[cfg(feature = "export")]
 pub mod export;
 pub mod load;
