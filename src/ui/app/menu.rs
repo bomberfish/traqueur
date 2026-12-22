@@ -369,20 +369,6 @@ impl Traqueur {
         items
     }
 
-    /// For the oscilloscopes, over `channel`'s where it is over one.
-    pub(super) fn scope_menu(&self, channel: Option<usize>) -> Vec<MenuItem> {
-        let mut items = channel.map_or_else(Vec::new, |channel| {
-            let mut items = self.channel_items(channel);
-            items.push(MenuItem::separator());
-            items
-        });
-        items.push(self.channel_colours_item());
-        items.push(
-            MenuItem::new("Hide Oscilloscopes", MenuCmd::Configure(|config| config.ui.scopes = false)).key("v"),
-        );
-        items
-    }
-
     fn channel_colours_item(&self) -> MenuItem {
         MenuItem::new(
             "Channel Colours",

@@ -115,20 +115,6 @@ impl Traqueur {
                         faded(t.border, 0.7),
                     ));
                     paint_trace(window, bounds, view, phase, 0.9, t.accent, glow);
-                    window.on_mouse_event({
-                        let entity = entity.clone();
-                        move |event: &MouseDownEvent, phase, window, cx| {
-                            if phase == DispatchPhase::Bubble
-                                && event.button == MouseButton::Right
-                                && hitbox.is_hovered(window)
-                            {
-                                entity.update(cx, |this, cx| {
-                                    let items = this.scope_menu(None);
-                                    this.open_menu(items, event.position, window, cx);
-                                });
-                            }
-                        }
-                    });
                     return;
                 }
 
@@ -239,13 +225,12 @@ impl Traqueur {
                         let column = ((event.position.x - bounds.left()) / cell_width).floor() as usize;
                         let row = ((event.position.y - bounds.top()) / cell_height).floor() as usize;
                         let channel = channels.get(row * columns + column.min(columns - 1)).copied();
-                        if event.button == MouseButton::Right {
-                            entity.update(cx, |this, cx| {
-                                let items = this.scope_menu(channel);
-                                this.open_menu(items, event.position, window, cx);
-                            });
-                        } else if let (Some(channel), MouseButton::Left) = (channel, event.button) {
-                            let solo = event.modifiers.alt || event.modifiers.platform;
+                        let solo = match event.button {
+                            MouseButton::Left => event.modifiers.alt || event.modifiers.platform,
+                            MouseButton::Right => true,
+                            _ => return,
+                        };
+                        if let Some(channel) = channel {
                             entity.update(cx, |this, cx| this.toggle_mute(channel, solo, cx));
                         }
                     }
