@@ -11,7 +11,6 @@ mod echo;
 mod effects;
 mod fasttracker;
 mod impulse;
-mod screamchannel;
 mod screamtracker;
 mod synth;
 mod ultrasound;
@@ -146,10 +145,8 @@ struct Channel {
     /// Scream Tracker: the channel's own period while an arpeggio plays
     /// over it, put back by a row with no effect.
     st3_original: Option<i32>,
-    /// Scream Tracker's own oscillator.
-    scream: screamtracker::State,
-    /// ...and all else it keeps for a sampled channel.
-    st3: screamchannel::State,
+    /// What Scream Tracker keeps for the channel, in a song it saved.
+    st3: screamtracker::State,
     /// ...which a vibrato or a tone portamento takes up from its second
     /// tick, the first still playing the arpeggio's.
     st3_restore_due: bool,
@@ -1669,7 +1666,6 @@ impl Player {
         state.retrigger_count = 0;
         state.tremor_count = 0;
         state.tremor_muted = false;
-        state.scream.position = 0;
         // (DigiBooster leaves the vibrato where it was.)
         if state.vibrato_wave < 4 && song.module.oscillator != crate::module::Oscillator::DigiBooster {
             state.vibrato_position = 0;
@@ -1766,6 +1762,13 @@ impl Player {
         for (index, state) in self.channels.iter().enumerate() {
             let Some(opl_channel) = module.channel_settings.get(index).and_then(|setting| setting.adlib) else { continue };
             let muted = self.muted.get(index).copied().unwrap_or(false);
+            if screamtracker::made(module) {
+                let opl_channel = opl_channel as usize;
+                let settings = adlib.instrument_of(opl_channel).and_then(|index| module.samples.get(index)).and_then(|sample| sample.adlib.as_ref());
+                let volume = if muted { 0 } else { state.volume.clamp(0, 63) as u8 };
+                adlib.flush(opl_channel, volume, settings);
+                continue;
+            }
             if muted {
                 adlib.volume_changed(opl_channel as usize);
             }
@@ -1864,7 +1867,6 @@ impl Player {
         state.period = period;
         state.target_period = target;
         state.volume = volume;
-        state.scream.volume = state.volume;
     }
 
     /// Frames until the first pending ProTracker sample swap falls due,
@@ -1949,7 +1951,6 @@ impl Player {
                 let sample = &module.samples[sample_index];
                 let state = &mut self.channels[channel];
                 state.volume = sample.volume as i32;
-                state.scream.volume = state.volume;
                 if self.quirks.has(Quirk::ChannelFinetune) && module.format == Format::Mod {
                     state.finetune = sample.finetune;
                 }
@@ -2073,7 +2074,6 @@ impl Player {
         match cell.vol_cmd {
             VolCmd::Volume => {
                 state.volume = (cell.vol as i32).min(64);
-                state.scream.volume = state.volume;
             }
             VolCmd::Panning => {
                 state.pan = (cell.vol as i32 * 4).min(255);
@@ -2098,7 +2098,6 @@ impl Player {
         let state = &mut self.channels[channel];
         if let Some(sample) = module.samples.get(state.sample).filter(|_| default_volume) {
             state.volume = sample.volume as i32;
-            state.scream.volume = state.volume;
         }
         let voice = &mut self.voices[channel];
         voice.reset_envelopes();
@@ -2425,7 +2424,7 @@ impl Player {
                 let level = (envelope * volume as i64 * (fade.max(0) as i64 / 2)) >> 18;
                 let level = (level * global) >> 7;
                 (level - 1).max(0) as f32 / 256.0
-            } else if voice.foreground && self.scream_channel(module, voice.channel) {
+            } else if voice.foreground && voice.channel < self.channels.len() && screamtracker::made(module) {
                 self.channels[voice.channel].st3.heard as f32 / 64.0
             } else {
                 level

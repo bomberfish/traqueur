@@ -314,7 +314,7 @@ impl Player {
         if format == Format::Xm {
             return self.fasttracker_row(song, channel, cell);
         }
-        if self.scream_channel(module, channel) {
+        if super::screamtracker::made(module) {
             return self.scream_row(song, channel, cell);
         }
         let cell = if format == Format::It { self.impulse_cell(module, channel, cell) } else { cell };
@@ -363,11 +363,6 @@ impl Player {
             }
         }
 
-        let own_scream = super::screamtracker::made(module);
-        if own_scream {
-            state.scream.row(cell.effect);
-        }
-
         // Each effect's own memory.
         let classic_no_memory = quirks.has(Quirk::NoSlideMemory);
         let fx = match fx {
@@ -379,10 +374,6 @@ impl Player {
             Fx::PortaUp(p) if !classic_no_memory => Fx::PortaUp(recall(&mut state.mem_porta_up, p)),
             Fx::PortaDown(p) if !classic_no_memory => Fx::PortaDown(recall(&mut state.mem_porta_down, p)),
             Fx::TonePorta(p) => Fx::TonePorta(recall(&mut state.mem_tone_porta, p)),
-            Fx::Vibrato(p) | Fx::FineVibrato(p) if own_scream => {
-                state.scream.vibrato_memory(p);
-                fx
-            }
             Fx::Vibrato(p) | Fx::FineVibrato(p) => {
                 if p >> 4 != 0 {
                     state.vibrato_speed = p >> 4;
@@ -975,7 +966,7 @@ impl Player {
     /// A row delay playing the row again: the first tick's effects, but no
     /// new note unless it was a delayed one, which waits for its tick again.
     pub(super) fn channel_again(&mut self, song: &Song, channel: usize) {
-        if self.scream_channel(&song.module, channel) {
+        if super::screamtracker::made(&song.module) {
             return self.scream_first_tick(song, channel);
         }
         let state = &mut self.channels[channel];
@@ -996,7 +987,7 @@ impl Player {
 
     /// What a channel's cell does on every tick after the first.
     pub(super) fn channel_tick(&mut self, song: &Song, channel: usize) {
-        if self.scream_channel(&song.module, channel) {
+        if super::screamtracker::made(&song.module) {
             return self.scream_tick(song, channel);
         }
         let state = &mut self.channels[channel];
@@ -1319,9 +1310,6 @@ impl Player {
         if module.format == Format::It {
             return self.vibrato_impulse(song, channel);
         }
-        if super::screamtracker::made(module) {
-            return self.vibrato_scream(channel, fine);
-        }
         if self.quirks.has(Quirk::ProTrackerOscillators) && !fine && module.oscillator == Oscillator::Family {
             let state = &mut self.channels[channel];
             let position = state.vibrato_position;
@@ -1351,9 +1339,6 @@ impl Player {
         let module = &song.module;
         if module.format == Format::It {
             return self.tremolo_impulse(song, channel);
-        }
-        if super::screamtracker::made(module) {
-            return self.tremolo_scream(channel);
         }
         if self.quirks.has(Quirk::ProTrackerOscillators) && module.oscillator == Oscillator::Family {
             let state = &mut self.channels[channel];

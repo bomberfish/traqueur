@@ -31,6 +31,8 @@ struct Channel {
     volume_due: bool,
     /// The last frequency worked out, kept through a period of nothing.
     hertz: u32,
+    /// A frequency is to be written out at the next update.
+    pitch_due: bool,
 }
 
 /// The OPL2 chip and Scream Tracker's driver for it.
@@ -116,22 +118,42 @@ impl Adlib {
     /// The tick's update: the channel's period (0 for nothing, which keys
     /// the note off) and volume, 0..=63, out to the chip.
     pub fn update(&mut self, channel: usize, period: u32, volume: u8, settings: Option<&[u8; 12]>) {
-        if !self.primed {
-            // The first update writes every channel out, those with no
-            // note yet at nothing: keyed on, at frequency zero.
-            self.primed = true;
-            for other in (0..9).filter(|&other| other != channel) {
-                if self.channels[other].retrigger == Retrigger::None && self.channels[other].hertz == 0 {
-                    self.write_note(other, 0x2000);
-                }
-            }
-        }
-        let mut state = self.channels[channel];
+        self.pitch(channel, period);
+        self.flush(channel, volume, settings);
+        self.channels[channel].volume_due = false;
+    }
+
+    /// Something was in the channel's cell, which brings the chip in.
+    pub fn touch(&mut self) {
+        self.used = true;
+    }
+
+    /// The channel's period is set, or set again: it goes to the chip at the
+    /// next update.
+    pub fn pitch(&mut self, channel: usize, period: u32) {
+        let state = &mut self.channels[channel];
+        state.pitch_due = true;
         if period == 0 {
             state.retrigger = Retrigger::Off;
         } else {
             state.hertz = PERIOD_CLOCK / period.min(0xFFFF);
         }
+    }
+
+    /// Writes out what has been set since the last update. (The volume, once
+    /// it has been set at all, goes out every time.)
+    pub fn flush(&mut self, channel: usize, volume: u8, settings: Option<&[u8; 12]>) {
+        if !self.primed {
+            // The first update writes every channel out, those with no
+            // note yet at nothing: keyed on, at frequency zero.
+            self.primed = true;
+            for other in 0..9 {
+                if !self.channels[other].pitch_due && self.channels[other].hertz == 0 {
+                    self.write_note(other, 0x2000);
+                }
+            }
+        }
+        let mut state = self.channels[channel];
         // Block and frequency number: the frequency doubled, halved until
         // it fits, the halvings the block.
         let mut hertz = state.hertz << 1;
@@ -141,15 +163,17 @@ impl Adlib {
             hertz >>= 1;
         }
         let note = ((block << 2 | 32) << 8) | ((hertz << 10) / 3125) as u16;
-        if state.retrigger != Retrigger::None {
-            self.write_note(channel, note & 0xDFFF);
-        }
-        if state.retrigger != Retrigger::Off {
-            self.write_note(channel, note);
+        if std::mem::take(&mut state.pitch_due) {
+            if state.retrigger != Retrigger::None {
+                self.write_note(channel, note & 0xDFFF);
+            }
+            if state.retrigger != Retrigger::Off {
+                self.write_note(channel, note);
+            }
         }
         state.retrigger = Retrigger::None;
 
-        if std::mem::take(&mut state.volume_due) {
+        if state.volume_due {
             if let (Some(settings), Some(_)) = (settings, state.instrument) {
                 let operator = OPERATORS[channel];
                 // In additive mode the modulator is heard too, and scaled.
