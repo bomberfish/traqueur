@@ -143,6 +143,8 @@ pub(super) struct Voice {
     /// On a Gravis Ultrasound, the whole sample the voice had reached as
     /// the last tick began.
     pub reached: u64,
+    /// The volume it was last set to there, 0 to 64.
+    pub volume_set: u8,
     /// Scream Tracker's note cut: the voice stands still until its pitch
     /// (period, vibrato and arpeggio) next changes from this.
     pub halted: Option<(i32, i32, i32)>,

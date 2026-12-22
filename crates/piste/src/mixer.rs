@@ -168,7 +168,8 @@ pub(crate) fn advance(wave: &Wave, cursor: &mut Cursor, frames: u64) -> bool {
     wrap(wave, &mut cursor.position)
 }
 
-/// Left and right gains of a voice, moving linearly towards targets.
+/// Left and right gains of a voice, moving towards targets: in even steps,
+/// or by an even ratio.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Gains {
     pub left: f32,
@@ -177,6 +178,9 @@ pub(crate) struct Gains {
     pub target_right: f32,
     /// Frames left until the targets are reached.
     pub ramp: u32,
+    /// What a frame of the ramp multiplies the gains by, or 0 for a ramp of
+    /// even steps.
+    pub ratio: f32,
 }
 
 impl Gains {
@@ -191,6 +195,7 @@ impl Gains {
         }
         self.target_left = left;
         self.target_right = right;
+        self.ratio = 0.0;
         if frames == 0 || (left == self.left && right == self.right) {
             self.left = left;
             self.right = right;
@@ -199,19 +204,57 @@ impl Gains {
             self.ramp = frames;
         }
     }
+
+    /// Goes from one pair of gains to another by an even ratio, which comes
+    /// near them in `frames`; they are then taken exactly.
+    pub fn slide(&mut self, from: (f32, f32), to: (f32, f32), ratio: f32, frames: u32) {
+        (self.left, self.right) = from;
+        (self.target_left, self.target_right) = to;
+        (self.ratio, self.ramp) = (ratio, frames);
+        if frames == 0 {
+            (self.left, self.right) = to;
+        }
+    }
+
+    /// What each frame of the ramp multiplies the gains by and adds to them.
+    fn step(&self) -> (f32, f32, f32) {
+        if self.ramp == 0 {
+            (1.0, 0.0, 0.0)
+        } else if self.ratio > 0.0 {
+            (self.ratio, 0.0, 0.0)
+        } else {
+            let steps = self.ramp as f32;
+            (1.0, (self.target_left - self.left) / steps, (self.target_right - self.right) / steps)
+        }
+    }
 }
 
 /// Adds `source` into the stereo output with `gains`, and its mono level
 /// into `tap` (the channel's own signal, for its oscilloscope).
 pub(crate) fn accumulate(source: &[f32], gains: &mut Gains, left: &mut [f32], right: &mut [f32], tap: Option<&mut [f32]>) {
+    // Even steps are by far the commoner ramp, and quicker without the
+    // multiplication.
+    if gains.ratio > 0.0 {
+        accumulate_ramped::<true>(source, gains, left, right, tap)
+    } else {
+        accumulate_ramped::<false>(source, gains, left, right, tap)
+    }
+}
+
+#[inline(always)]
+fn accumulate_ramped<const RATIO: bool>(
+    source: &[f32],
+    gains: &mut Gains,
+    left: &mut [f32],
+    right: &mut [f32],
+    tap: Option<&mut [f32]>,
+) {
     let frames = source.len().min(left.len()).min(right.len());
     let ramped = (gains.ramp as usize).min(frames);
     let mut tap = tap;
 
     if ramped > 0 {
-        let steps = gains.ramp as f32;
-        let step_left = (gains.target_left - gains.left) / steps;
-        let step_right = (gains.target_right - gains.right) / steps;
+        let (ratio, step_left, step_right) = gains.step();
         let (mut gain_left, mut gain_right) = (gains.left, gains.right);
         for index in 0..ramped {
             let sample = source[index];
@@ -220,8 +263,13 @@ pub(crate) fn accumulate(source: &[f32], gains: &mut Gains, left: &mut [f32], ri
             if let Some(tap) = tap.as_deref_mut() {
                 tap[index] += sample * (gain_left + gain_right) * 0.5;
             }
-            gain_left += step_left;
-            gain_right += step_right;
+            if RATIO {
+                gain_left *= ratio;
+                gain_right *= ratio;
+            } else {
+                gain_left += step_left;
+                gain_right += step_right;
+            }
         }
         gains.ramp -= ramped as u32;
         if gains.ramp == 0 {
@@ -266,9 +314,7 @@ pub(crate) fn accumulate_stereo(
 ) {
     let frames = source_left.len().min(source_right.len()).min(left.len()).min(right.len());
     let ramped = (gains.ramp as usize).min(frames);
-    let steps = gains.ramp.max(1) as f32;
-    let step_left = if ramped > 0 { (gains.target_left - gains.left) / steps } else { 0.0 };
-    let step_right = if ramped > 0 { (gains.target_right - gains.right) / steps } else { 0.0 };
+    let (ratio, step_left, step_right) = gains.step();
     let (mut gain_left, mut gain_right) = (gains.left, gains.right);
     let mut tap = tap;
     for index in 0..frames {
@@ -279,8 +325,8 @@ pub(crate) fn accumulate_stereo(
             tap[index] += (from_left + from_right) * 0.5;
         }
         if index < ramped {
-            gain_left += step_left;
-            gain_right += step_right;
+            gain_left = gain_left * ratio + step_left;
+            gain_right = gain_right * ratio + step_right;
         }
     }
     if ramped > 0 {
@@ -436,7 +482,7 @@ mod tests {
         assert_eq!(from_left[4], 1000.0);
         assert_eq!(from_right[4], -3000.0);
 
-        let mut gains = Gains { left: 1.0, right: 0.5, target_left: 1.0, target_right: 0.5, ramp: 0 };
+        let mut gains = Gains { left: 1.0, right: 0.5, target_left: 1.0, target_right: 0.5, ramp: 0, ratio: 0.0 };
         let (mut left, mut right, mut tap) = (vec![0.0; 8], vec![0.0; 8], vec![0.0; 8]);
         accumulate_stereo(&from_left, &from_right, &mut gains, &mut left, &mut right, Some(&mut tap));
         assert_eq!(left[4], 1000.0);

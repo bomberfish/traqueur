@@ -47,6 +47,19 @@ pub(super) fn gains(volume: u32, balance: u8) -> (f32, f32) {
     (side(PAN_OFFSETS[balance]), side(PAN_OFFSETS[15 - balance]))
 }
 
+/// A volume quieter than any, where the card leaves a voice it lets go.
+pub(super) const CLOSED: u8 = 0;
+
+/// How the card gets from one volume to another at `rate`: what each frame
+/// multiplies the gain by, and over how many frames. Its ramps go through
+/// the logarithmic volumes, 256 to a doubling, at 15 a frame of its own.
+pub(super) fn slide(card: Ultrasound, from: u8, to: u8, rate: u32) -> (f32, u32) {
+    let step = |volume: u8| (VOLUMES[volume.min(63) as usize] as i32) << 4;
+    let distance = step(to) - step(from);
+    let speed = 15.0 * 14.0 * 44_100.0 / (card.voices as f32 * rate as f32);
+    ((speed * distance.signum() as f32 / 256.0).exp2(), (distance.abs() as f32 / speed).ceil() as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,5 +86,16 @@ mod tests {
         let (left, right) = gains(48, 3);
         assert_eq!(gains(48, 12), (right, left));
         assert!(left > right);
+    }
+
+    #[test]
+    fn slides_land_on_the_volume_they_aim_for() {
+        let card = Ultrasound { voices: 16, stereo: true };
+        for (from, to) in [(1, 64), (64, 20), (30, 31)] {
+            let (ratio, frames) = slide(card, from, to, 48_000);
+            let landed = gains(from as u32, 0).0 * ratio.powi(frames as i32);
+            assert!((landed / gains(to as u32, 0).0 - 1.0).abs() < 0.1, "{from} to {to}: {landed}");
+        }
+        assert_eq!(slide(card, 40, 40, 48_000).1, 0);
     }
 }

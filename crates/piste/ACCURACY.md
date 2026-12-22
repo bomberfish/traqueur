@@ -35,8 +35,8 @@ which is not heard.
 A Scream Tracker song sounds the way its author's sound card played it,
 and the file says which card that was. Songs saved on a Gravis
 Ultrasound are compared with st3play's emulation of one, and piste gives
-them the card's own pitch steps, logarithmic volumes, 16 pan positions
-and tick timer, and its habit of restarting a held note that is panned.
+them the card's own pitch steps, logarithmic volumes and volume ramps, 16
+pan positions and tick timer, and its habit of restarting a held note that is panned.
 The rest are compared with st3play's Sound Blaster: there every channel
 is hard left or hard right, and panning commands do nothing. Two known
 differences from st3play are deliberate. It puts the left channels on

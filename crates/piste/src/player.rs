@@ -797,8 +797,14 @@ impl Player {
                 // Scream Tracker mixes the samples lower to make room for
                 // the chip.
                 let (left, right) = (&mut left[produced..produced + count], &mut right[produced..produced + count]);
+                // (An Ultrasound's loudest is 496 / 1024, whatever the song's
+                // own mixing volume.)
+                let room = match song.module.ultrasound {
+                    Some(_) => 2.0 / 3.0 * (496.0 / 1024.0) / (song.module.mix_volume.max(1) as f32 / 128.0),
+                    None => 2.0 / 3.0,
+                };
                 for value in left.iter_mut().chain(right.iter_mut()) {
-                    *value *= 2.0 / 3.0;
+                    *value *= room;
                 }
                 adlib.render(left, right);
             }
@@ -885,6 +891,7 @@ impl Player {
                     target_left: voice.paula_pan.0,
                     target_right: voice.paula_pan.1,
                     ramp: 0,
+                    ratio: 0.0,
                 };
                 mixer::accumulate(scratch, &mut pan, left, right, tap);
                 voice.gains.left = voice.gains.target_left;
@@ -2477,9 +2484,21 @@ impl Player {
                 };
                 voice.balance = Some(balance);
                 voice.reached = voice.cursor.position >> FRAC_BITS << FRAC_BITS;
-                let volume = (level * 64.0) as u32;
-                let gains = if silenced || stopped { (0.0, 0.0) } else { ultrasound::gains(volume, balance) };
-                (left, right) = (gains.0 * master / 32768.0, gains.1 * master / 32768.0);
+                let volume = if silenced || stopped { ultrasound::CLOSED } else { (level * 64.0) as u8 };
+                let gains = |volume: u8| {
+                    let gains = if volume == ultrasound::CLOSED { (0.0, 0.0) } else { ultrasound::gains(volume as u32, balance) };
+                    (gains.0 * master / 32768.0, gains.1 * master / 32768.0)
+                };
+                (left, right) = gains(volume);
+                // A note comes in from the quietest volumes.
+                let from = if voice.fresh { if volume == 1 { 2 } else { 1 } } else { voice.volume_set };
+                if self.ramping && from != volume {
+                    let (ratio, frames) = ultrasound::slide(card, from, volume, self.rate);
+                    let start = ultrasound::gains(from as u32, balance);
+                    let start = (start.0 * master / 32768.0, start.1 * master / 32768.0);
+                    voice.gains.slide(start, (left, right), ratio, frames);
+                }
+                voice.volume_set = volume;
             }
             let mut ramp = if voice.fresh { ramp_fresh } else { ramp_normal };
             // FastTracker: a change from one level to another, as an
