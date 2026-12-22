@@ -188,6 +188,19 @@ impl Traqueur {
                         cx.listener(|this, _, window, cx| this.on_toggle_shuffle(&ToggleShuffle, window, cx)),
                     ),
             )
+            .child(
+                self.icon_chip(Icon::Mix, None, self.cfg.config.playback.automix, t)
+                    .id("automix")
+                    .tooltip(tip(
+                        "automix",
+                        Some("m"),
+                        Some("mix each song into the next, in tempo and key (not while shuffling or repeating one song)"),
+                    ))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| this.on_toggle_automix(&ToggleAutomix, window, cx)),
+                    ),
+            )
             .child(self.sep(t))
             .child(self.render_volume(volume, t, cx))
             .child(self.sep(t))
@@ -586,6 +599,7 @@ impl Traqueur {
             ("up  down".into(), "volume"),
             ("r".into(), "repeat: off, all, one"),
             ("s".into(), "shuffle"),
+            ("m".into(), "automix"),
             ("[  ]".into(), "tempo"),
             ("-  =".into(), "pitch, in semitones"),
             ("backspace".into(), "reset tempo and pitch"),

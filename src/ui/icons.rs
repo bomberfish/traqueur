@@ -14,6 +14,8 @@ pub enum Icon {
     Next,
     Shuffle,
     Repeat,
+    /// One record sliding over another.
+    Mix,
     Volume,
     Folder,
     Plus,
@@ -42,7 +44,7 @@ pub enum Icon {
 }
 
 impl Icon {
-    pub const ALL: [Icon; 32] = [
+    pub const ALL: [Icon; 33] = [
         Icon::Dot,
         Icon::Play,
         Icon::Pause,
@@ -51,6 +53,7 @@ impl Icon {
         Icon::Next,
         Icon::Shuffle,
         Icon::Repeat,
+        Icon::Mix,
         Icon::Volume,
         Icon::Folder,
         Icon::Plus,
@@ -77,7 +80,8 @@ impl Icon {
         Icon::Expanded,
     ];
 
-    /// A square grid of cells; `#` is lit. Most icons are 7x7.
+    /// A grid of cells; `#` is lit. Most icons are 7x7, and only one is wider
+    /// than it is high.
     fn rows(self) -> &'static [&'static str] {
         match self {
             Icon::Dot => &[".......", ".......", "..###..", "..###..", "..###..", ".......", "......."],
@@ -88,6 +92,19 @@ impl Icon {
             Icon::Next => &["#.....#", "##....#", "####..#", "#####.#", "####..#", "##....#", "#.....#"],
             Icon::Shuffle => &[".....#.", "##..###", "..##.#.", "..##...", "..##.#.", "##..###", ".....#."],
             Icon::Repeat => &["....#..", "######.", "#...#..", "#.....#", "..#...#", ".######", "..#...."],
+            Icon::Mix => &[
+                "..............",
+                "..####.#####..",
+                ".#....#######.",
+                "#....#########",
+                "#....###...###",
+                "#....###...###",
+                "#....###...###",
+                "#....#########",
+                ".#....#######.",
+                "..####.#####..",
+                "..............",
+            ],
             Icon::Volume => &["...#...", "..##.#.", "####..#", "####..#", "####..#", "..##.#.", "...#..."],
             Icon::Folder => &[".......", "###....", "#######", "#.....#", "#.....#", "#######", "......."],
             Icon::Plus => &[".......", "...#...", "...#...", ".#####.", "...#...", "...#...", "......."],
@@ -167,10 +184,12 @@ pub fn paint_icon(kind: Icon, color: Hsla, bounds: Bounds<Pixels>, window: &mut 
     let box_device = (bounds.size.width.min(bounds.size.height) / px(1.)) * scale;
     let cell_device = (box_device / cells as f32).floor().max(1.0);
     let cell = px(cell_device / scale);
-    let glyph = cell * cells as f32;
+    let height = cell * cells as f32;
+    // (A wide one sticks out of the box a little on both sides.)
+    let width = cell * kind.rows()[0].len() as f32;
     let snap = |value: Pixels| px(((value / px(1.)) * scale).round() / scale);
-    let left = snap(bounds.left() + (bounds.size.width - glyph) / 2.0);
-    let top = snap(bounds.top() + (bounds.size.height - glyph) / 2.0);
+    let left = snap(bounds.left() + (bounds.size.width - width) / 2.0);
+    let top = snap(bounds.top() + (bounds.size.height - height) / 2.0);
     for (row, column, length) in kind.runs() {
         let origin = point(left + cell * column as f32, top + cell * row as f32);
         window.paint_quad(fill(Bounds::new(origin, size(cell * length as f32, cell)), color));
@@ -182,11 +201,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bitmaps_are_square_and_not_empty() {
+    fn bitmaps_are_even_and_not_empty() {
         for icon in Icon::ALL {
             let rows = icon.rows();
             for row in rows {
-                assert_eq!(row.len(), rows.len(), "{icon:?}");
+                assert_eq!(row.len(), rows[0].len(), "{icon:?}");
+                assert!(row.len() == rows.len() || icon == Icon::Mix, "{icon:?}");
                 assert!(row.bytes().all(|b| b == b'#' || b == b'.'), "{icon:?}");
             }
             assert!(!icon.runs().is_empty(), "{icon:?}");

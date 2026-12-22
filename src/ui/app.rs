@@ -57,6 +57,7 @@ actions!(
         VolumeDown,
         CycleRepeat,
         ToggleShuffle,
+        ToggleAutomix,
         OpenFiles,
         OpenFolder,
         ClearPlaylist,
@@ -177,6 +178,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", VolumeDown, root),
         KeyBinding::new("r", CycleRepeat, root),
         KeyBinding::new("s", ToggleShuffle, root),
+        KeyBinding::new("m", ToggleAutomix, root),
         KeyBinding::new(mod_key!("-o"), OpenFiles, root),
         KeyBinding::new(mod_key!("-shift-o"), OpenFolder, root),
         KeyBinding::new(mod_key!("-backspace"), ClearPlaylist, root),
@@ -1646,6 +1648,11 @@ impl Traqueur {
         self.config_changed(cx);
     }
 
+    fn on_toggle_automix(&mut self, _: &ToggleAutomix, _: &mut Window, cx: &mut Context<Self>) {
+        self.cfg.config.playback.automix = !self.cfg.config.playback.automix;
+        self.config_changed(cx);
+    }
+
     /// In a browser the page's own file chooser stands in; it has no
     /// notion of choosing a folder.
     #[cfg(target_family = "wasm")]
@@ -2140,6 +2147,7 @@ impl Render for Traqueur {
             .on_action(cx.listener(Self::on_volume_down))
             .on_action(cx.listener(Self::on_cycle_repeat))
             .on_action(cx.listener(Self::on_toggle_shuffle))
+            .on_action(cx.listener(Self::on_toggle_automix))
             .on_action(cx.listener(Self::on_open_files))
             .on_action(cx.listener(Self::on_open_folder))
             .on_action(cx.listener(Self::on_clear_playlist))

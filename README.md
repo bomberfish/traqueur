@@ -147,6 +147,7 @@ These keys work after a click in the playlist; elsewhere the arrows,
 | `↑` `↓` | volume |
 | `r` | repeat: off, playlist, song |
 | `s` | shuffle |
+| `m` | automix: mix each song into the next |
 | `1`…`0` | mute channels 1–10; `u` unmutes all |
 | `[` `]` | tempo; `-` `=` pitch; `backspace` resets both |
 | `v` | channel oscilloscopes |

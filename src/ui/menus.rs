@@ -94,6 +94,7 @@ pub fn set(cx: &mut App, video: bool) {
             MenuItem::separator(),
             MenuItem::action("Cycle Repeat", CycleRepeat),
             MenuItem::action("Shuffle", ToggleShuffle),
+            MenuItem::action("Automix", ToggleAutomix),
             MenuItem::separator(),
             MenuItem::action("Faster", TempoUp),
             MenuItem::action("Slower", TempoDown),
