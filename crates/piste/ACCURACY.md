@@ -62,7 +62,8 @@ for songs OpenMPT did not make: those follow OpenMPT.)
 
 Songs Impulse Tracker saved are checked against it2play likewise, with
 linear and Amiga slides, "old effects", "compatible Gxx", envelopes,
-automatic vibrato and new-note actions. For each effect alone every tick
+automatic vibrato, new-note actions and random volume and panning (its
+random numbers are the same every time, and so are piste's). For each effect alone every tick
 agrees, but for a stray one among the Amiga slides. So it does in nearly
 every song of all of them mixed, with instruments and new-note actions:
 of 240 across those settings about ten differ anywhere, the worst agreeing

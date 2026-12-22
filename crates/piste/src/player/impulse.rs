@@ -161,6 +161,21 @@ impl Player {
         // Where nothing sounds, a glide's note is a note like any other.
         let glide = glide && (playing || !exactly(module) || !self.quirks.has(Quirk::GlideNeedsNote));
         self.channels[channel].glide_changes = !playing;
+        let mut varies_already = std::mem::take(&mut self.channels[channel].varies);
+        let empty = cell.note == NOTE_NONE && cell.instrument == 0 && cell.vol_cmd == VolCmd::None && cell.effect == 0;
+        if varies_already && glide && playing {
+            // A glide in the effect column leaves the random part for a
+            // later row; one in the volume column only beside a note.
+            let state = &self.channels[channel];
+            let by_effect = matches!(fx, Fx::TonePorta(_) | Fx::TonePortaVol(_));
+            let same = cell.note == NOTE_NONE
+                && (number == 0 || state.sounding_note == state.asked_note && state.sounding_instrument == number);
+            let off = if cell.note == NOTE_NONE { state.written_note } else { cell.note } > NOTE_MAX;
+            if !by_effect && (same || off) {
+                self.vary(module, channel);
+                varies_already = false;
+            }
+        }
 
         if number != 0 {
             self.channels[channel].waiting_instrument = number;
@@ -279,6 +294,7 @@ impl Player {
                 self.channels[channel].instrument = named;
                 self.voices[channel].instrument = named;
                 self.voices[channel].level_instrument = None;
+                self.voices[channel].varied_volume = None;
             }
             let data = module.samples.get(self.channels[channel].sample);
             self.channels[channel].volume = data.map_or(0, |sample| sample.volume as i32);
@@ -382,6 +398,7 @@ impl Player {
                 if instruments && self.channels[channel].glide_changes {
                     self.start_instrument(module, channel, number);
                     self.voices[channel].level_instrument = None;
+                    self.voices[channel].varied_volume = None;
                 }
             }
             if forgotten {
@@ -469,6 +486,15 @@ impl Player {
             VolCmd::VibratoSpeed => state.vibrato_speed = cell.vol,
             _ => {}
         }
+        if empty || glide && playing {
+            state.varies |= varies_already;
+        } else if varies_already || std::mem::take(&mut state.varies) && cell.vol_cmd != VolCmd::Panning {
+            // (A panning in the volume column makes Impulse Tracker forget
+            // to vary what starts beside it, and draws no numbers.)
+            state.varies = false;
+            self.vary(module, channel);
+        }
+        let state = &mut self.channels[channel];
         if cell.instrument != 0 {
             state.seen_instrument = cell.instrument as usize;
         }
@@ -489,6 +515,28 @@ impl Player {
             };
         } else if cell.instrument != 0 && !module.compatible_gxx {
             state.sounding_note = raw;
+        }
+    }
+
+    /// The random part of a started instrument's volume and panning. Both
+    /// numbers are drawn, varied or not.
+    fn vary(&mut self, module: &Module, channel: usize) {
+        let state = &mut self.channels[channel];
+        let volume = impulse_random(&mut self.impulse_seed) as i8 as i32;
+        let pan = impulse_random(&mut self.impulse_seed) as i8 as i32;
+        let voice = &mut self.voices[channel];
+        let Some(definition) = module.instruments.get(voice.instrument.wrapping_sub(1)) else { return };
+        if definition.volume_swing != 0 {
+            // (Started over under "old effects", it varies what it was.)
+            let level = voice.level_instrument.map_or(Some(definition), |number| module.instruments.get(number.wrapping_sub(1)));
+            let own = module.samples.get(voice.sample).map_or(64, |sample| sample.global_volume as i32);
+            let own = voice.varied_volume.unwrap_or((own * level.map_or(128, |level| level.global_volume as i32)) >> 6);
+            let swing = ((volume * definition.volume_swing as i32) >> 6) + 1;
+            voice.varied_volume = Some((own + swing * own / 199).clamp(0, 128));
+        }
+        if definition.pan_swing != 0 && !state.surround {
+            state.restore_pan.get_or_insert((state.pan, state.surround));
+            state.pan = (whole_pan(state.pan) + ((pan * definition.pan_swing as i32) >> 7) * 4).clamp(0, 255);
         }
     }
 
@@ -950,7 +998,10 @@ impl Player {
                 // Random variation of volume and panning. Impulse Tracker
                 // draws both numbers for every note, varied or not, and
                 // rounds down.
-                if !self.quirks.has(Quirk::ModPlugOscillators) {
+                if exactly(module) {
+                    voice.varied_volume = None;
+                    state.varies = true;
+                } else if !self.quirks.has(Quirk::ModPlugOscillators) {
                     let volume = impulse_random(&mut self.impulse_seed) as i8 as i32;
                     let pan = impulse_random(&mut self.impulse_seed) as i8 as i32;
                     if definition.volume_swing != 0 {
@@ -1549,6 +1600,7 @@ impl Player {
         voice.panning_envelope_on = definition.panning_envelope.enabled;
         voice.pitch_envelope_on = definition.pitch_envelope.enabled;
         voice.new_note_action = definition.new_note_action;
+        state.varies = true;
         state.panbrello_hold = 0;
         voice.key_off = false;
         voice.was_key_off = false;

@@ -192,6 +192,9 @@ pub(super) struct Voice {
     pub pan: i32,
     pub pan_offset: i32,
     pub volume_swing: i32,
+    /// Impulse Tracker's: what it made of the sample's and instrument's
+    /// volumes, of 128.
+    pub varied_volume: Option<i32>,
     pub surround: bool,
     pub cutoff: u8,
     pub resonance: u8,

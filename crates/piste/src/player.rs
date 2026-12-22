@@ -152,6 +152,9 @@ struct Channel {
     glide_up: bool,
     /// ...and one runs on this row.
     glide_runs: bool,
+    /// Impulse Tracker: an instrument has started, and the next cell read
+    /// varies its volume and panning at random.
+    varies: bool,
     /// Impulse Tracker: the note that sounds as it is remembered, after a
     /// glide the one the instrument's keymap gave.
     sounding_note: u8,
@@ -2433,7 +2436,7 @@ impl Player {
             // (Impulse Tracker makes one whole number of the two volumes.)
             let own_volume = if impulse && level_instrument.is_some() {
                 let both = sample.global_volume as i32 * (instrument_volume * 128.0) as i32;
-                (both >> 6) as f32 / 128.0
+                voice.varied_volume.unwrap_or(both >> 6) as f32 / 128.0
             } else {
                 sample.global_volume as f32 / 64.0 * instrument_volume
             };
@@ -4059,6 +4062,32 @@ mod tests {
         assert_ne!(player.channels[0].panbrello_hold, 0);
         run(&mut player, 2);
         assert_eq!(player.channels[0].panbrello_hold, 0);
+    }
+
+    #[test]
+    fn impulse_tracker_forgets_to_vary_a_note_with_a_panning_beside_it() {
+        use crate::module::Instrument;
+        let play = |cell: Cell| {
+            let mut module = module(Format::It, vec![cell]);
+            module.use_instruments = true;
+            let mut instrument = Instrument { volume_swing: 100, pan_swing: 64, ..Instrument::default() };
+            for (key, entry) in instrument.keymap.iter_mut().enumerate() {
+                *entry = (key as u8 + 1, 1);
+            }
+            module.instruments = vec![instrument];
+            let mut player = Player::new(Song::new(module), 48_000);
+            let seed = player.impulse_seed;
+            run(&mut player, 1);
+            (player.impulse_seed != seed, player.voices[0].varied_volume.is_some(), player.channels[0].pan)
+        };
+        // Both numbers drawn and used; or, beside a panning, neither.
+        let (drawn, varied, _) = play(note(61));
+        assert!(drawn && varied);
+        assert_eq!(play(Cell { vol_cmd: VolCmd::Panning, vol: 16, ..note(61) }), (false, false, 64));
+        // `S8x` comes after them, and has the last word on the panning.
+        let (drawn, varied, pan) = play(Cell { effect: 19, param: 0x85, ..note(61) });
+        assert!(drawn && varied);
+        assert_eq!(pan, 84);
     }
 
     #[test]
