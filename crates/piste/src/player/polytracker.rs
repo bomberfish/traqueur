@@ -730,7 +730,7 @@ impl Player {
         }).collect();
         self.update_voices(song);
         for (voice, before) in self.voices.iter_mut().zip(before).take(turns.len()) {
-            if voice.active && voice.wait == 0 {
+            if voice.active && voice.wait == 0 && voice.late == 0 {
                 voice.turn_after(turns[voice.channel], before);
             }
         }

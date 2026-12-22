@@ -727,7 +727,9 @@ those, unless it says otherwise:
   40 millionths of a second for each note, and 7 to 11 for each channel without
   one. This is counted from the code, at a millionth for each word, as for
   X-Tracker. With it, the densest song went from 0.70 to 0.88 in a passage where
-  the timer's start made no difference.
+  the timer's start made no difference. A note that goes on changes its pitch in
+  the same turn, so arpeggios on short loops stay in step: of eight songs
+  recorded again, one went from 0.924 to 0.946 for it, and none got worse.
 
 Version 2.3 plays only whole ticks a second: 146 beats a minute are 58, not
 58.4. Files say whether they are from before 2.99, and those get this. In 2.3
@@ -742,9 +744,6 @@ What remains:
 - versions 2.99 to 3.2 write the same files, and all get 3.2's rules. By its
   notes, 3.1 changed `EDx` without a note, `EEx` beside other effects and the
   timer. These earlier versions were not run;
-- a pitch reaches the card a little later when other channels start notes, and
-  piste changes them all at once. Two arpeggios on short loops drift apart by
-  about 7 frames in a second and a half for want of it, as far as can be told;
 - `E8x` can also make a plain loop turn back on itself, or the reverse. piste
   only takes samples out of their loops, and back. None of the 61 songs needs
   more;

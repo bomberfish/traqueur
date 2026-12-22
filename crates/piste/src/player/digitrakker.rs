@@ -548,8 +548,9 @@ impl Player {
     pub(super) fn dt_tick(&mut self, song: &Song) -> u32 {
         let module = &song.module;
         let Some(own) = module.digitrakker.as_deref() else { return 0 };
+        let mut turns = Vec::new();
         let interrupts = if let Some(rest) = self.dt.rest.take() {
-            self.dt_tell(song);
+            turns = self.dt_tell(song);
             self.tick_heard = self.tick;
             self.tick += 1;
             if self.tick >= self.speed {
@@ -605,7 +606,8 @@ impl Player {
             self.dt.rest = Some(whole.max(2) - 1);
             1
         };
-        self.update_voices(song);
+        self.update_voices_by_turns(song, &turns);
+        self.poly_wait();
         let exact = interrupts as f64 / INTERRUPTS * self.rate as f64 / self.tempo_factor + self.dt.carry;
         let frames = exact.floor().max(1.0);
         self.dt.carry = exact - frames;
@@ -897,13 +899,16 @@ impl Player {
         }
     }
 
-    /// Tells the card where all channels have got to, and starts notes.
-    fn dt_tell(&mut self, song: &Song) {
+    /// Tells the card where all channels have got to, and starts notes. Gives
+    /// how many frames in each channel's turn was.
+    fn dt_tell(&mut self, song: &Song) -> Vec<u32> {
         let module = &song.module;
-        let Some(own) = module.digitrakker.as_deref() else { return };
+        let Some(own) = module.digitrakker.as_deref() else { return Vec::new() };
         let counted = CARD_RATES[card_voices(module) - FEWEST_VOICES];
         let mut words = 0;
+        let mut turns = Vec::with_capacity(self.channels.len());
         for channel in 0..self.dt_channels(own) {
+            turns.push((words as f64 * WORD * self.rate as f64) as u32);
             let state = &mut self.channels[channel];
             let now = &mut state.dt;
             let volume = channel_volume(now.level(self.dt.main));
@@ -935,6 +940,7 @@ impl Player {
             }
             self.channels[channel].dt.offset = 0;
         }
+        turns
     }
 
     /// Starts a channel's sample, so many frames late.
