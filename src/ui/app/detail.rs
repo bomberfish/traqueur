@@ -3,6 +3,7 @@
 
 use gpui::{Div, MouseButton};
 
+use super::menu::{MenuCmd, MenuItem};
 use super::*;
 use crate::ui::tip::{mod_key, tip};
 
@@ -54,7 +55,7 @@ impl Traqueur {
             (Some(track), DetailTab::Instruments) => {
                 self.render_names(&track.instruments, true, "instruments", t, cx).into_any_element()
             }
-            (Some(track), DetailTab::Message) => self.render_message(track, t).into_any_element(),
+            (Some(track), DetailTab::Message) => self.render_message(track, t, cx).into_any_element(),
         };
 
         div()
@@ -68,14 +69,6 @@ impl Traqueur {
     }
 
     fn render_info(&self, track: &Arc<TrackInfo>, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let row = |label: &'static str, value: String, t: &Theme| {
-            div()
-                .flex()
-                .gap(t.ch)
-                .min_h(t.row)
-                .child(div().flex_none().w(t.ch * 9.).text_color(t.fg_faint).child(label))
-                .child(div().flex_1().min_w_0().text_color(t.fg).child(value))
-        };
         let section = |title: &'static str, t: &Theme| {
             div()
                 .flex()
@@ -88,28 +81,52 @@ impl Traqueur {
                 .child(div().flex_1().h(px(1.)).bg(t.border))
         };
 
-        let mut info = div().id("info").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().p(t.pad);
-        info = info.child(row("title", track.display_title().to_string(), t));
-        info = info.child(row("format", track.format_long.clone(), t));
+        let mut facts: Vec<(&'static str, String)> =
+            vec![("title", track.display_title().to_string()), ("format", track.format_long.clone())];
         if !track.tracker.is_empty() {
-            info = info.child(row("tracker", track.tracker.clone(), t));
+            facts.push(("tracker", track.tracker.clone()));
         }
         // The tracker habits being imitated for this file, when any are.
         let quirks = track.song.module.quirks;
         if !quirks.is_empty() {
             let names: Vec<&str> = quirks.iter().map(|quirk| quirk.name()).collect();
             let shown = if self.cfg.config.audio.quirks { names.join(", ") } else { "off".to_string() };
-            info = info.child(row("quirks", shown, t));
+            facts.push(("quirks", shown));
         }
-        info = info
-            .child(row("file", track.file_name.clone(), t))
-            .child(row("size", size_text(track.file_size), t))
-            .child(row("length", format_time(self.duration()), t))
-            .child(row("channels", format!("{}", track.channels), t))
-            .child(row("orders", format!("{}", track.orders.len()), t))
-            .child(row("patterns", format!("{}", track.pattern_rows.len()), t))
-            .child(row("samples", format!("{}", track.samples.len()), t))
-            .child(row("instr", format!("{}", track.instruments.len()), t));
+        facts.extend([
+            ("file", track.file_name.clone()),
+            ("size", size_text(track.file_size)),
+            ("length", format_time(self.duration())),
+            ("channels", format!("{}", track.channels)),
+            ("orders", format!("{}", track.orders.len())),
+            ("patterns", format!("{}", track.pattern_rows.len())),
+            ("samples", format!("{}", track.samples.len())),
+            ("instr", format!("{}", track.instruments.len())),
+        ]);
+        let all: SharedString =
+            facts.iter().map(|(label, value)| format!("{label}: {value}")).collect::<Vec<_>>().join("\n").into();
+
+        let mut info = div().id("info").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().p(t.pad);
+        for (label, value) in facts {
+            let (copied, all) = (value.clone(), all.clone());
+            info = info.child(
+                div()
+                    .flex()
+                    .gap(t.ch)
+                    .min_h(t.row)
+                    .child(div().flex_none().w(t.ch * 9.).text_color(t.fg_faint).child(label))
+                    .child(div().flex_1().min_w_0().text_color(t.fg).child(value))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        Self::menu_on_right_click(cx, move |_| {
+                            vec![
+                                MenuItem::new(format!("Copy {label}"), MenuCmd::Copy(copied.clone(), label)),
+                                MenuItem::new("Copy All Info", MenuCmd::Copy(all.to_string(), "info")),
+                            ]
+                        }),
+                    ),
+            );
+        }
 
         // Tempo and pitch are per-session, not saved.
         let stepper = |label: &'static str,
@@ -248,6 +265,7 @@ impl Traqueur {
         }
         let visuals = self.visuals.borrow();
         let hover = t.bg_hover;
+        let all: SharedString = names.join("\n").into();
         let mut list = div().id(what).flex().flex_col().flex_1().min_h_0().overflow_y_scroll();
         for (index, name) in names.iter().enumerate() {
             let flash = if playable { visuals.flash.get(index).copied().unwrap_or(0.0) } else { 0.0 };
@@ -273,6 +291,20 @@ impl Traqueur {
                         .child(format!("{:02}", index + 1)),
                 )
                 .child(div().flex_1().min_w_0().truncate().whitespace_nowrap().text_color(name_color).child(name.clone()));
+            let (one, all) = (name.clone(), all.clone());
+            row = row.on_mouse_down(
+                MouseButton::Right,
+                Self::menu_on_right_click(cx, move |_| {
+                    let mut items = Vec::new();
+                    if playable {
+                        items.push(MenuItem::new("Play", MenuCmd::Audition(index)));
+                        items.push(MenuItem::separator());
+                    }
+                    items.push(MenuItem::new("Copy Name", MenuCmd::Copy(one.clone(), "name")));
+                    items.push(MenuItem::new("Copy All Names", MenuCmd::Copy(all.to_string(), "names")));
+                    items
+                }),
+            );
             if playable {
                 row = row
                     .cursor_pointer()
@@ -284,7 +316,12 @@ impl Traqueur {
         list.into_any_element()
     }
 
-    fn render_message(&self, track: &Arc<TrackInfo>, t: &Theme) -> impl IntoElement + use<> {
+    fn render_message(
+        &self,
+        track: &Arc<TrackInfo>,
+        t: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         if track.message.trim().is_empty() {
             return div()
                 .flex()
@@ -298,7 +335,21 @@ impl Traqueur {
                 .child("composers often write in the sample names")
                 .into_any_element();
         }
-        let mut text = div().id("message").flex().flex_col().flex_1().min_h_0().overflow_scroll().p(t.pad);
+        let message: SharedString = track.message.clone().into();
+        let mut text = div()
+            .id("message")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_scroll()
+            .p(t.pad)
+            .on_mouse_down(
+                MouseButton::Right,
+                Self::menu_on_right_click(cx, move |_| {
+                    vec![MenuItem::new("Copy Message", MenuCmd::Copy(message.to_string(), "message"))]
+                }),
+            );
         for line in track.message.lines() {
             // An empty div collapses, so blank lines carry a space.
             let line = if line.is_empty() { " ".to_string() } else { line.to_string() };

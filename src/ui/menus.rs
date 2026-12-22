@@ -37,8 +37,6 @@ pub fn set(cx: &mut App, video: bool) {
     }
     file.extend([
         MenuItem::action("Reveal Module", RevealFile),
-        MenuItem::separator(),
-        MenuItem::action("Clear Playlist", ClearPlaylist),
     ]);
 
     cx.set_menus([
@@ -55,6 +53,29 @@ pub fn set(cx: &mut App, video: bool) {
             MenuItem::action("Quit traqueur", Quit),
         ]),
         Menu::new("File").items(file),
+        Menu::new("Playlist").items([
+            MenuItem::action("Undo Remove", UndoRemove),
+            MenuItem::separator(),
+            MenuItem::action("Select All", SelectAll),
+            MenuItem::action("Play Next", PlayNext),
+            MenuItem::action("Move Up", MoveUp),
+            MenuItem::action("Move Down", MoveDown),
+            MenuItem::separator(),
+            // Not the delete key's own action: a menu would take that key
+            // from the rest of the window.
+            MenuItem::action("Remove Selected", RemoveFromPlaylist),
+            MenuItem::action("Remove Others", KeepSelected),
+            MenuItem::action("Remove Duplicates", RemoveDuplicates),
+            MenuItem::action("Remove Missing Files", RemoveMissing),
+            MenuItem::action("Clear Playlist", ClearPlaylist),
+            MenuItem::separator(),
+            MenuItem::action("Sort by Title", SortByTitle),
+            MenuItem::action("Sort by Filename", SortByFilename),
+            MenuItem::action("Sort by Format", SortByFormat),
+            MenuItem::action("Sort by Length", SortByLength),
+            MenuItem::action("Reverse Order", ReverseOrder),
+            MenuItem::action("Shuffle Order", ShuffleOrder),
+        ]),
         Menu::new("Playback").items([
             MenuItem::action("Play / Pause", PlayPause),
             MenuItem::action("Stop", Stop),

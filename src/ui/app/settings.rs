@@ -3,7 +3,7 @@
 use gpui::{Div, MouseButton};
 
 use super::*;
-use crate::config::{AUTOMIX_BARS, Config, ExportFormat};
+use crate::config::{AUTOMIX_BARS, Config, ContextMenus, ExportFormat};
 use crate::audio::{Amiga, Interpolation};
 use crate::ui::tip::tip;
 
@@ -101,6 +101,21 @@ impl Traqueur {
                 }),
             ));
         }
+
+        // Where there are menus of the system's own to choose.
+        let menus = crate::ui::native_menu::AVAILABLE.then(|| {
+            let mut menus = chips();
+            for (label, which) in [("platform", ContextMenus::Platform), ("gpui", ContextMenus::Gpui)] {
+                menus = menus.child(self.chip(label, config.ui.context_menus == which, t).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.cfg.config.ui.context_menus = which;
+                        this.config_changed(cx);
+                    }),
+                ));
+            }
+            line("menus", t).child(menus)
+        });
 
         let mut interpolation = chips();
         for mode in Interpolation::ALL {
@@ -396,6 +411,7 @@ impl Traqueur {
                         )),
                 ),
             )
+            .children(menus)
             .child(section("pattern", t))
             .child(line("columns", t).child(columns))
             .child(

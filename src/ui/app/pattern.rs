@@ -10,6 +10,7 @@ use gpui::{
 };
 
 use super::chrome::snap;
+use super::menu::{MenuCmd, MenuItem};
 use super::*;
 use piste::text::CELL_WIDTH;
 use crate::track::PatternData;
@@ -367,31 +368,52 @@ impl Traqueur {
                             return;
                         }
                         let position = event.position;
-                        if position.x < layout.body_left {
-                            return;
-                        }
                         let channel =
                             ((position.x - layout.body_left + layout.scroll) / layout.cell_width).floor();
-                        if channel < 0.0 || channel as usize >= channels {
-                            return;
-                        }
-                        let channel = channel as usize;
-                        if position.y < layout.body_top {
-                            let solo = event.button == MouseButton::Right
-                                || event.modifiers.alt
-                                || event.modifiers.platform;
-                            if solo || event.button == MouseButton::Left {
-                                entity.update(cx, |this, cx| this.toggle_mute(channel, solo, cx));
-                            }
-                        } else if event.button == MouseButton::Left && event.click_count == 2 {
+                        let channel = (position.x >= layout.body_left
+                            && channel >= 0.0
+                            && (channel as usize) < channels)
+                            .then_some(channel as usize);
+                        // The row under the pointer, as a place in the song.
+                        let pointed = || {
                             let glide = layout.row_height * layout.fraction;
                             let offset = ((position.y - layout.centre_top + glide) / layout.row_height)
                                 .floor() as i32;
-                            if let Some(found) = locate(&track, order, row, offset) {
-                                entity.update(cx, |this, cx| {
-                                    this.seek_order(found.order, found.row as i32, cx)
-                                });
+                            locate(&track, order, row, offset)
+                        };
+                        if position.y < layout.body_top {
+                            match (channel, event.button) {
+                                (Some(channel), MouseButton::Right) => entity.update(cx, |this, cx| {
+                                    let items = this.channel_items(channel);
+                                    this.open_menu(items, position, window, cx);
+                                }),
+                                (Some(channel), MouseButton::Left) => {
+                                    let solo = event.modifiers.alt || event.modifiers.platform;
+                                    entity.update(cx, |this, cx| this.toggle_mute(channel, solo, cx));
+                                }
+                                _ => {}
                             }
+                        } else if event.button == MouseButton::Right {
+                            let at = pointed().map(|found| (found.order, found.row as i32));
+                            entity.update(cx, |this, cx| {
+                                let mut items = Vec::new();
+                                if let Some((order, row)) = at {
+                                    items.push(MenuItem::new("Play from Here", MenuCmd::PlayFrom { order, row }));
+                                    items.push(MenuItem::separator());
+                                }
+                                if let Some(channel) = channel {
+                                    items.extend(this.channel_items(channel));
+                                    items.push(MenuItem::separator());
+                                }
+                                items.extend(this.pattern_menu());
+                                this.open_menu(items, position, window, cx);
+                            });
+                        } else if channel.is_some()
+                            && event.button == MouseButton::Left
+                            && event.click_count == 2
+                            && let Some(found) = pointed()
+                        {
+                            entity.update(cx, |this, cx| this.seek_order(found.order, found.row as i32, cx));
                         }
                     }
                 });
