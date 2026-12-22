@@ -11,6 +11,7 @@ mod echo;
 mod effects;
 mod fasttracker;
 mod impulse;
+mod screamchannel;
 mod screamtracker;
 mod synth;
 mod ultrasound;
@@ -147,6 +148,8 @@ struct Channel {
     st3_original: Option<i32>,
     /// Scream Tracker's own oscillator.
     scream: screamtracker::State,
+    /// ...and all else it keeps for a sampled channel.
+    st3: screamchannel::State,
     /// ...which a vibrato or a tone portamento takes up from its second
     /// tick, the first still playing the arpeggio's.
     st3_restore_due: bool,
@@ -290,6 +293,8 @@ pub struct Player {
     /// Song time in seconds: nominal, so unaffected by the tempo factor.
     seconds: f64,
     random: u32,
+    /// Scream Tracker's, which its random waves share.
+    scream_random: u16,
     /// Impulse Tracker's own random numbers, for IT files.
     impulse_seed: u32,
     audition: Option<usize>,
@@ -454,6 +459,7 @@ impl Player {
             row_frames: 0,
             seconds: 0.0,
             random: 0x1234_5678,
+            scream_random: 0,
             impulse_seed: crate::tables::IMPULSE_SEED,
             audition: None,
             echo: None,
@@ -960,6 +966,7 @@ impl Player {
         if std::mem::take(&mut self.row_done) {
             self.finish_row(module);
         }
+        self.scream_random = ((self.scream_random as u32 * 0xCDEF) >> 16).wrapping_add(0x1727) as u16;
         if !self.row_started {
             let last = (self.order, self.row, self.pattern);
             if !self.begin_row(module) {
@@ -1267,6 +1274,10 @@ impl Player {
             for channel in &mut self.channels {
                 channel.loop_row = 0;
             }
+        }
+        // (Scream Tracker's random numbers start over with each pattern.)
+        if self.broke || self.next_order != self.order {
+            self.scream_random = 0;
         }
         self.order = self.next_order;
         self.row = self.next_row;
@@ -2414,6 +2425,8 @@ impl Player {
                 let level = (envelope * volume as i64 * (fade.max(0) as i64 / 2)) >> 18;
                 let level = (level * global) >> 7;
                 (level - 1).max(0) as f32 / 256.0
+            } else if voice.foreground && self.scream_channel(module, voice.channel) {
+                self.channels[voice.channel].st3.heard as f32 / 64.0
             } else {
                 level
             };
@@ -4246,6 +4259,35 @@ mod tests {
         }
         assert_eq!(periods[..7], [0, 0, 0x61 / 4, 0xB4 / 4, 0xEB / 4, 0xFF / 4, 0xFF / 4]);
         assert_eq!(periods[12], 0);
+    }
+
+    #[test]
+    fn scream_tracker_channels_keep_what_effects_leave() {
+        let heard = |cells: Vec<Cell>| {
+            let mut scream = module(Format::S3m, cells);
+            scream.tracker = "Scream Tracker 3.20 - 3.21 (SB)".into();
+            let mut player = Player::new(Song::new(scream), 48_000);
+            let mut ticks = Vec::new();
+            for _ in 0..18 {
+                render(&mut player, 960);
+                let sounds = player.voices[0].active && !player.voices[0].dying && player.voices[0].halted.is_none();
+                ticks.push(if sounds { player.channels[0].st3.heard } else { 0 });
+            }
+            ticks
+        };
+        let volume = Cell { vol_cmd: VolCmd::Volume, vol: 64, ..Cell::default() };
+        // A global volume waits for the channel's own to be set.
+        let global = heard(vec![note(61), effect(22, 32), volume]);
+        assert_eq!((global[11], global[12]), (63, 31));
+        // A tremor's silence outlasts its row: on, off, and left there.
+        let tremor = heard(vec![note(61), effect(9, 0x04), Cell::default()]);
+        assert!(tremor[6..].contains(&0) && tremor[17] == tremor[11], "{tremor:?}");
+        // After a note-off a glide's note stays silent, with no instrument
+        // number to bring the sample back.
+        let off = Cell { note: NOTE_CUT, ..Cell::default() };
+        let glide = Cell { note: 63, effect: 7, param: 8, ..Cell::default() };
+        assert_eq!(heard(vec![note(61), off, Cell { vol_cmd: VolCmd::Volume, vol: 64, ..glide }])[12..], [0; 6]);
+        assert!(heard(vec![note(61), off, Cell { instrument: 1, ..glide }])[14] > 0);
     }
 
     #[test]

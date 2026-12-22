@@ -314,6 +314,9 @@ impl Player {
         if format == Format::Xm {
             return self.fasttracker_row(song, channel, cell);
         }
+        if self.scream_channel(module, channel) {
+            return self.scream_row(song, channel, cell);
+        }
         let cell = if format == Format::It { self.impulse_cell(module, channel, cell) } else { cell };
         let state = &mut self.channels[channel];
         state.cell = cell;
@@ -972,6 +975,9 @@ impl Player {
     /// A row delay playing the row again: the first tick's effects, but no
     /// new note unless it was a delayed one, which waits for its tick again.
     pub(super) fn channel_again(&mut self, song: &Song, channel: usize) {
+        if self.scream_channel(&song.module, channel) {
+            return self.scream_first_tick(song, channel);
+        }
         let state = &mut self.channels[channel];
         if state.delay != 0 {
             return;
@@ -990,6 +996,9 @@ impl Player {
 
     /// What a channel's cell does on every tick after the first.
     pub(super) fn channel_tick(&mut self, song: &Song, channel: usize) {
+        if self.scream_channel(&song.module, channel) {
+            return self.scream_tick(song, channel);
+        }
         let state = &mut self.channels[channel];
         if std::mem::take(&mut state.st3_restore_due) {
             if let Some(original) = state.st3_original.take() {
@@ -1149,14 +1158,8 @@ impl Player {
                 // and stops the note for good: a volume command after it
                 // has nothing to bring back.
                 if tick == (at as u32).max(1) {
-                    let sampled = module.channel_settings.get(channel).is_some_and(|setting| setting.adlib.is_none());
                     if format == Format::It {
                         self.voices[channel].cut();
-                    } else if super::screamtracker::made(module) && sampled {
-                        // Scream Tracker takes the note's speed away, not
-                        // its volume: only an effect that sets the pitch,
-                        // or a new note, brings back the sound.
-                        self.voices[channel].halted = Some((state.period, state.vibrato_delta, state.arpeggio_semitones));
                     } else {
                         state.volume = 0;
                     }

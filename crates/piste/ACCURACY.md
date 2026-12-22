@@ -44,6 +44,15 @@ the right for a Sound Blaster, and it reads the file's panning table by
 sound channel, where Scream Tracker's own files write it by pattern
 column.
 
+Few songs use every corner of an effect, so the songs Scream Tracker
+saved are also checked with random ones: a channel of random notes,
+volumes and parameters for each effect, and for all of them mixed, played
+by st3play and by piste and compared tick by tick. As an Ultrasound plays
+them, 99 to 100% of ticks agree; as a Sound Blaster does, 91 to 100%. The
+rest are at the faintest volumes, where the Sound Blaster's eight bits
+round coarsely, and at extreme pitches, which fold over differently at its
+22 kHz. AdLib channels have not been checked this way.
+
 st3play itself is corrected in one place: for notes above 65535 Hz it
 works out the pitch in signed arithmetic that overflows, and some of them
 race through their sample and fall silent. Scream Tracker divided

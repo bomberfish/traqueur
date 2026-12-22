@@ -19,8 +19,6 @@ pub(super) struct State {
     /// The volume the channel was last given, which a tremolo swings about
     /// and slides do not change.
     pub volume: i32,
-    /// The generator behind the random waves.
-    random: u16,
 }
 
 const RESTART: u8 = 128;
@@ -66,7 +64,7 @@ impl State {
     }
 
     /// The wave where it stands, 255 at its fullest, then moved on.
-    fn swing(&mut self, wave: u8, speed: u8) -> i32 {
+    pub fn swing(&mut self, wave: u8, speed: u8, random: u16) -> i32 {
         if self.position & RESTART != 0 {
             self.position = if wave & 4 != 0 { self.position & 127 } else { 0 };
         }
@@ -79,8 +77,7 @@ impl State {
         };
         let mut next = self.position;
         if wave & 3 == 3 {
-            self.random = ((self.random as u32 * 0xCDEF) >> 16).wrapping_add(0x1727) as u16;
-            next = next.wrapping_add(self.random as u8 & 0x1E);
+            next = next.wrapping_add(random as u8 & 0x1E);
         }
         self.position = next.wrapping_add(speed << 1) & 126;
         value
@@ -90,25 +87,27 @@ impl State {
 impl Player {
     /// `Hxy`, `Uxy` and `Kxy`: the pitch swings about the channel's own.
     pub(super) fn vibrato_scream(&mut self, channel: usize, fine: bool) {
+        let random = self.scream_random;
         let state = &mut self.channels[channel];
         let own = state.st3_original.unwrap_or(state.period);
         if own == 0 {
             return;
         }
         let (speed, depth) = (state.scream.vibrato >> 4, (state.scream.vibrato & 15) as i32);
-        let swing = state.scream.swing(state.vibrato_wave, speed) * depth;
+        let swing = state.scream.swing(state.vibrato_wave, speed, random) * depth;
         state.st3_original = Some(own);
         state.period = own + (swing >> if fine { 7 } else { 5 });
     }
 
     /// `Rxy`: the volume swings about the one the channel was given.
     pub(super) fn tremolo_scream(&mut self, channel: usize) {
+        let random = self.scream_random;
         let state = &mut self.channels[channel];
         let Fx::Tremolo(parameter) = state.fx else { return };
         if state.scream.volume <= 0 {
             return;
         }
-        let swing = state.scream.swing(state.tremolo_wave, parameter >> 4) * (parameter & 15) as i32;
+        let swing = state.scream.swing(state.tremolo_wave, parameter >> 4, random) * (parameter & 15) as i32;
         state.volume = (state.scream.volume + (swing >> 7)).clamp(0, 63);
     }
 }

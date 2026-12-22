@@ -293,6 +293,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
     module.channels = channels;
     module.orders = orders;
     module.amiga_limits = header.flags & 0x10 != 0;
+    module.st2_vibrato = header.flags & 1 != 0;
     module.fast_volume_slides = header.flags & 0x40 != 0 || header.cwtv == 0x1300;
     // Scream Tracker accepts neither speed 255 nor tempo 32 on loading,
     // though it plays both.

@@ -659,6 +659,8 @@ pub struct Module {
     /// tempo byte. Its high nibble is the ticks per row, and the whole of
     /// it sets the length of a tick, which seldom makes a whole tempo.
     pub st2_tempo: bool,
+    /// Scream Tracker 3 swings vibratos twice as wide, as its version 2 did.
+    pub st2_vibrato: bool,
     /// Periods are clamped to the Amiga's range (ProTracker, S3M's flag).
     pub amiga_limits: bool,
     /// Music for the Amiga's own sound chip, which the player can imitate.
@@ -738,6 +740,7 @@ impl Module {
             one_loop_at_a_time: false,
             period_limits: None,
             st2_tempo: false,
+            st2_vibrato: false,
             amiga_limits: false,
             amiga: false,
             pan_law: if format == Format::Xm { PanLaw::EqualPower } else { PanLaw::Linear },
