@@ -126,7 +126,29 @@ pub const ROOT_CONTEXT: &str = "Traqueur";
 pub const PLAYLIST_CONTEXT: &str = "Playlist";
 
 pub(crate) const TITLEBAR_HEIGHT: f32 = 26.;
-pub(crate) const TRAFFIC_LIGHTS_WIDTH: f32 = 70.;
+pub(crate) const TRAFFIC_LIGHTS_WIDTH: f32 = 74.;
+
+/// The narrowest the playlist, the details pane, and what lies between them.
+const SIDEBAR_MIN: f32 = 140.;
+const DETAIL_MIN: f32 = 200.;
+const CENTRE_MIN: f32 = 320.;
+
+/// How wide the playlist and the details pane (each `None` where hidden) are
+/// in a window `total` wide. In a narrow one both give way towards their
+/// narrowest, so the song between them keeps some room; the widths in the
+/// settings stay for when the window is wide again.
+fn pane_widths(total: f32, sidebar: Option<f32>, detail: Option<f32>) -> (f32, f32) {
+    let sidebar = sidebar.map_or(0.0, |width| width.clamp(SIDEBAR_MIN, 600.));
+    let detail = detail.map_or(0.0, |width| width.clamp(DETAIL_MIN, 700.));
+    let slack = [(sidebar - SIDEBAR_MIN).max(0.0), (detail - DETAIL_MIN).max(0.0)];
+    let spare = slack[0] + slack[1];
+    let excess = (sidebar + detail + CENTRE_MIN - total).clamp(0.0, spare);
+    if excess <= 0.0 {
+        return (sidebar, detail);
+    }
+    let share = excess / spare;
+    ((sidebar - slack[0] * share).round(), (detail - slack[1] * share).round())
+}
 
 pub fn bind_keys(cx: &mut App) {
     let root = Some(ROOT_CONTEXT);
@@ -1765,6 +1787,12 @@ impl Traqueur {
             .children(label)
     }
 
+    /// The "-" or "+" of a stepper: wider than its one character needs, to
+    /// be easier to hit.
+    pub(crate) fn step_chip(&self, sign: &'static str, t: &Theme) -> Div {
+        self.chip(sign, false, t).w(t.ch * 3.).px_0().justify_center()
+    }
+
     pub(crate) fn chip_base(&self, active: bool, t: &Theme) -> Div {
         let hover = t.bg_hover;
         div()
@@ -1880,14 +1908,19 @@ impl Render for Traqueur {
             window.focus(&self.focus, cx);
         }
         let mut main = div().flex().flex_1().min_h_0().w_full();
+        let (sidebar_width, detail_width) = pane_widths(
+            window.viewport_size().width / px(1.),
+            ui.sidebar.then_some(ui.sidebar_width),
+            ui.detail.then_some(ui.detail_width),
+        );
         self.refresh_panes(cx);
         if ui.sidebar {
-            let style = gpui::StyleRefinement::default().flex_none().h_full().w(px(ui.sidebar_width.clamp(140., 600.)));
+            let style = gpui::StyleRefinement::default().flex_none().h_full().w(px(sidebar_width));
             main = main
                 .child(gpui::AnyView::from(self.sidebar_view.clone()).cached(style))
                 .child(self.resize_handle(Pane::Sidebar, &t));
         }
-        let mut centre = div().flex().flex_col().flex_1().min_w_0().h_full();
+        let mut centre = div().flex().flex_col().flex_1().min_w_0().h_full().overflow_hidden();
         if let Some(track) = self.track.clone() {
             if ui.scopes {
                 let share = ui.scope_share.clamp(0.1, 0.8);
@@ -1916,7 +1949,7 @@ impl Render for Traqueur {
                 .flex_col()
                 .flex_none()
                 .h_full()
-                .w(px(ui.detail_width.clamp(200., 700.)))
+                .w(px(detail_width))
                 .child(gpui::AnyView::from(self.detail_view.clone()).cached(style));
             // The master visuals move every frame, so they stay out of the
             // cached pane.
@@ -2030,15 +2063,15 @@ impl Render for Traqueur {
                 let viewport = window.viewport_size();
                 match event.drag(cx).0 {
                     Pane::Sidebar => {
-                        this.cfg.config.ui.sidebar_width = (position.x / px(1.)).clamp(140., 600.)
+                        this.cfg.config.ui.sidebar_width = (position.x / px(1.)).clamp(SIDEBAR_MIN, 600.)
                     }
                     Pane::Detail => {
                         this.cfg.config.ui.detail_width =
-                            ((viewport.width - position.x) / px(1.)).clamp(200., 700.)
+                            ((viewport.width - position.x) / px(1.)).clamp(DETAIL_MIN, 700.)
                     }
                     Pane::Scopes => {
                         let t = Theme::get(cx);
-                        let top = px(TITLEBAR_HEIGHT) + chrome::seek_height(t);
+                        let top = chrome::bar_height(t) + chrome::seek_height(t);
                         let height = viewport.height - top - t.row;
                         if height > px(1.) {
                             this.cfg.config.ui.scope_share = ((position.y - top) / height).clamp(0.1, 0.8);
@@ -2092,7 +2125,7 @@ impl Render for Traqueur {
             .child(self.render_status_bar(&t));
 
         if self.show_settings {
-            root = root.child(self.render_settings(&t, cx));
+            root = root.child(self.render_settings(&t, window, cx));
         }
         if self.show_help {
             root = root.child(self.render_help(&t, cx));
@@ -2101,5 +2134,24 @@ impl Render for Traqueur {
             root = root.child(menu);
         }
         root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panes_give_way_in_a_narrow_window() {
+        // Room enough: as configured, within limits.
+        assert_eq!(pane_widths(1280., Some(230.), Some(290.)), (230., 290.));
+        assert_eq!(pane_widths(1280., Some(20.), None), (SIDEBAR_MIN, 0.));
+        // Too narrow: both shrink, down to their least and no further.
+        let (sidebar, detail) = pane_widths(760., Some(230.), Some(290.));
+        assert!(sidebar < 230. && detail < 290.);
+        assert!((sidebar + detail + CENTRE_MIN - 760.).abs() <= 1.);
+        assert_eq!(pane_widths(400., Some(230.), Some(290.)), (SIDEBAR_MIN, DETAIL_MIN));
+        // One pane alone does not lose more than it must.
+        assert_eq!(pane_widths(640., Some(230.), None), (230., 0.));
     }
 }

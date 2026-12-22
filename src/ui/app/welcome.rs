@@ -1,10 +1,10 @@
 //! The welcome screen shown while no module is loaded: logo, the ways in.
 
-use gpui::{Bounds, Div, MouseButton, Pixels, canvas, fill, point, size};
+use gpui::{Bounds, MouseButton, Pixels, canvas, fill, point, size};
 
 use super::*;
 use crate::ui::icons::{Icon, icon};
-use crate::ui::tip::mod_key;
+use crate::ui::tip::{mod_key, tip};
 
 /// 8x8 Bayer matrix for ordered dithering.
 const BAYER: [[u8; 8]; 8] = [
@@ -205,8 +205,9 @@ impl Traqueur {
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
                     .child(div().flex_none().w(t.ch * 2.).flex().items_center().child(icon(if folder_itself { Icon::Folder } else { Icon::Note }, t.fg_dim, t.font_size)))
-                    .child(div().flex_1().min_w_0().overflow_hidden().text_color(t.fg).child(name))
-                    .child(div().flex_none().text_color(t.fg_faint).child(folder))
+                    .child(div().flex_1().min_w_0().truncate().text_color(t.fg).child(name.clone()))
+                    .child(div().flex_none().max_w(gpui::relative(0.4)).truncate().text_color(t.fg_faint).child(folder))
+                    .tooltip(tip(name, None, Some(&path.to_string_lossy())))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| this.add_paths(vec![target.clone()], true, cx)),
@@ -221,7 +222,7 @@ impl Traqueur {
         rows
     }
 
-    pub(super) fn render_welcome(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_welcome(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         const N: usize = 56;
         // With channel colours on, a trace in each of them, mixed where
         // they overlap.
@@ -260,7 +261,7 @@ impl Traqueur {
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
                 .child(div().flex_none().w(t.ch * 2.).flex().items_center().child(icon(glyph, t.fg_dim, t.font_size)))
-                .child(div().flex_1().text_color(t.fg).child(label))
+                .child(div().flex_1().min_w_0().truncate().text_color(t.fg).child(label))
                 .child(div().flex_none().text_color(t.fg_faint).child(keys))
         };
         let section = |title: &'static str, t: &Theme| {
@@ -283,7 +284,7 @@ impl Traqueur {
             format!("{} in the playlist", self.playlist.len())
         };
 
-        let mut menu = div().flex().flex_col().w(t.ch * 52.);
+        let mut menu = div().flex().flex_col().w(t.ch * 54.).max_w_full();
         menu = menu
             .child(
                 div()
@@ -295,9 +296,10 @@ impl Traqueur {
                         div()
                             .flex()
                             .flex_col()
+                            .min_w_0()
                             .child(div().text_size(t.font_size * 1.6).line_height(t.row * 1.6).text_color(t.fg).child("traqueur"))
-                            .child(div().text_color(t.fg_dim).child("tracker module player"))
-                            .child(div().text_color(t.fg_faint).child(status)),
+                            .child(div().text_color(t.fg_dim).truncate().child("tracker module player"))
+                            .child(div().text_color(t.fg_faint).truncate().child(status)),
                     ),
             )
             .child(section("get started", t));
@@ -324,7 +326,7 @@ impl Traqueur {
                     .h(t.row * 1.2)
                     .px(t.pad)
                     .child(div().flex_none().w(t.ch * 2.).flex().items_center().child(icon(Icon::Down, t.fg_faint, t.font_size)))
-                    .child(div().text_color(t.fg_dim).child("or drop modules and folders anywhere")),
+                    .child(div().min_w_0().truncate().text_color(t.fg_dim).child("or drop modules and folders anywhere")),
             )
             .children(self.recent_section(t, cx))
             .child(section("configure", t))
@@ -351,7 +353,10 @@ impl Traqueur {
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.step_theme(1, cx))),
             );
 
-        div().flex().flex_1().min_h_0().items_center().justify_center().child(menu)
+        // Centred where it fits, scrolling where it does not.
+        div().id("welcome").flex_1().min_h_0().w_full().overflow_y_scroll().child(
+            div().flex().flex_col().min_h_full().items_center().justify_center().p(t.pad * 2.).child(menu),
+        )
     }
 }
 

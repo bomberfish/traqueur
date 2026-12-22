@@ -16,6 +16,11 @@ pub(crate) fn seek_height(t: &Theme) -> Pixels {
     (t.row * 1.5).round()
 }
 
+/// Height of the top bar: room for a row of text, however large.
+pub(crate) fn bar_height(t: &Theme) -> Pixels {
+    px(TITLEBAR_HEIGHT).max(t.row + px(1.))
+}
+
 /// Snaps a length to whole device pixels so hairlines stay crisp.
 pub(crate) fn snap(value: Pixels, scale: f32) -> Pixels {
     px(((value / px(1.)) * scale).round() / scale)
@@ -58,7 +63,7 @@ impl Traqueur {
             .items_center()
             .gap(t.pad)
             .px(t.pad)
-            .min_h(px(TITLEBAR_HEIGHT))
+            .h(bar_height(t))
             .bg(t.bg_alt)
             .border_b_1()
             .border_color(t.border)
@@ -556,7 +561,7 @@ impl Traqueur {
             (format!("{m}-b"), "playlist"),
             ("v".into(), "oscilloscopes"),
             (format!("{m}-i"), "details"),
-            (format!("{m}-t"), "next theme"),
+            (format!("{m}-t  {m}-shift-t"), "next / previous theme"),
             (format!("{m}-=  {m}--"), "text size"),
             (format!("{m}-,"), "settings"),
             ("?".into(), "this reference"),
@@ -603,13 +608,14 @@ impl Traqueur {
         div()
             .id("help-scrim")
             .absolute()
-            .top(px(TITLEBAR_HEIGHT))
+            .top(bar_height(t))
             .left_0()
             .right_0()
             .bottom_0()
             .flex()
             .items_center()
             .justify_center()
+            .p(t.pad)
             .bg(scrim)
             .occlude()
             .on_mouse_down(
@@ -620,29 +626,42 @@ impl Traqueur {
                 }),
             )
             .child(
+                // The frame scrolls where the window is too short for it all.
                 div()
-                    .flex()
-                    .gap(t.ch * 4.)
-                    .p(t.pad * 3.)
+                    .id("help-panel")
+                    .max_w_full()
+                    .max_h_full()
+                    .overflow_y_scroll()
                     .bg(t.bg_alt)
                     .border_1()
                     .border_color(t.border)
                     .rounded(t.radius)
                     .child(
+                        // One column where there is no room for two.
                         div()
                             .flex()
-                            .flex_col()
-                            .gap(t.pad * 3.)
-                            .child(column("playback", playback, t))
-                            .child(column("in the playlist", playlist_keys, t)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(t.pad * 3.)
-                            .child(column("window", window_keys, t))
-                            .child(column("mouse", mouse, t)),
+                            .flex_wrap()
+                            .gap_x(t.ch * 4.)
+                            .gap_y(t.pad * 3.)
+                            .p(t.pad * 3.)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_grow(1.)
+                                    .gap(t.pad * 3.)
+                                    .child(column("playback", playback, t))
+                                    .child(column("in the playlist", playlist_keys, t)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_grow(1.)
+                                    .gap(t.pad * 3.)
+                                    .child(column("window", window_keys, t))
+                                    .child(column("mouse", mouse, t)),
+                            ),
                     ),
             )
     }
