@@ -196,7 +196,15 @@ in stereo and has no blocks, as piste did when these songs scored 0.643 to
 0.913. Its left and right come out the other way round in the emulator. Real
 cards are said to differ in that, so piste keeps to the sides the manual gives.
 
-The Ultrasound's lowest score has not been looked into.
+On an Ultrasound, rows keep the time piste gives them, to within four frames
+in 48,000. But the more channels start a note on a row, the later their notes
+are heard: about 9 frames for three, 25 for seven. On an emulated PC three
+times as fast it was 21 for seven, so most of it is not the processor's speed.
+Piste starts them all at once, which is why a song of doubled notes scores
+lowest. How long it took on a real PC is not known. (DOSBox-X pans an
+Ultrasound twice as far as the table it takes from the chip's manual says;
+piste uses the same table as it stands. The scores add the two sides up, and
+hardly change with it.)
 
 The Amiga's trackers before ProTracker are followed from their own programs:
 NoiseTracker 1.2 and 2.0, SoundTracker 2.1, III and VI, and Ultimate
