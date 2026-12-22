@@ -207,7 +207,7 @@ fn card_voices(module: &Module) -> u8 {
 
 /// The rate the card plays a song at, which has a fraction the program's own
 /// table leaves out.
-fn card_rate(module: &Module) -> f64 {
+pub(super) fn card_rate(module: &Module) -> f64 {
     617_400.0 / card_voices(module) as f64
 }
 

@@ -164,6 +164,7 @@ impl RenderSettings {
             other => other.to_piste(),
         };
         player.set_interpolation(interpolation);
+        player.set_native_rate(self.interpolation == Interpolation::Authentic);
         player.set_stereo_separation(self.separation);
         player.set_ramping(self.ramping);
         player.set_quirks(self.quirks);

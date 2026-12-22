@@ -23,6 +23,7 @@ mod song;
 pub mod synth;
 mod tables;
 pub mod text;
+mod upsample;
 mod wave;
 
 pub use load::LoadError;

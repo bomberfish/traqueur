@@ -199,6 +199,31 @@ windows over about the first half minute.
 | Farandole Composer 1.00, Gravis Ultrasound | 37 | 0.307 to 0.781 |
 | Imago Orpheus 1.00, Sound Blaster 16 at 44,100 Hz | 9 | 0.770 to 0.995 |
 
+Those renders are at the tracker's own rate. A player is asked for another, and
+mixing at 48,000 Hz leaves out what a mix at 20,000 folds down, and adds treble
+it never had. `Player::set_native_rate`, which traqueur's "authentic" setting
+turns on, mixes at the tracker's rate, or its card's, and goes from frame to
+frame in straight lines. The same recordings, band by band, as correlation and
+as level beside the recording's:
+
+| Song | Band | Mixed at 48,000 Hz | At its own rate |
+|---|---|---|---|
+| MultiTracker, Ultrasound (19,294 Hz) | 8 to 9.3 kHz | 0.62, +4.5 dB | 0.68, -0.1 dB |
+| | 10 to 16 kHz | 0.23, +4.0 dB | 0.67, 0.0 dB |
+| Scream Tracker 3, Sound Blaster (21,739 Hz) | 4 to 8 kHz | 0.87, +3.0 dB | 0.94, +1.6 dB |
+| | 8 to 10.6 kHz | 0.65, +6.8 dB | 0.88, +3.5 dB |
+| | 11 to 16 kHz | 0.34, +11.4 dB | 0.80, +5.3 dB |
+| Scream Tracker 3, Ultrasound (38,588 Hz) | 8 to 19 kHz | 0.41, +2.0 dB | 0.40, 0.0 dB |
+
+The straight lines are the emulator's way, so that part of the match shows only
+that piste does the same. A real card holds each value until the next and then
+filters, each model its own way: held values alone were up to 19 dB too bright
+at the very top. (The emulator also has the Sound Blaster Pro's filter, which
+piste does not, hence the level left over.) It is done for Scream Tracker 2 and
+3, MultiTracker, Composer 669 and the Ultrasound's own trackers. FastTracker 2
+and Impulse Tracker let the user choose the rate, and songs with AdLib
+instruments are left alone.
+
 FastTracker 2.09 is also compared sample by sample, with the emulator's mixer
 set to its 44,000 Hz and the emulator's own filters undone. That explains the
 two songs with a half-second window that scored low (0.78 and 0.92): in one the

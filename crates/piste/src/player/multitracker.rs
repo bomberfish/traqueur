@@ -124,6 +124,11 @@ pub(crate) fn middle_rate(module: &Module, tuning: i8) -> u32 {
     rate.round() as u32
 }
 
+/// The rate the program mixes at, or the card.
+pub(super) fn native_rate(module: &Module) -> u32 {
+    if for_ultrasound(module) { CARD_RATE.round() as u32 } else { MIX_RATE }
+}
+
 /// A speed as a period, in 256ths of an Amiga's, and back again.
 fn turned(value: u32) -> u32 {
     (SPEEDS[0] * 1712 * 256).checked_div(value).unwrap_or(0)

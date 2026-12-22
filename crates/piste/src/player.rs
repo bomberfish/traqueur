@@ -40,6 +40,7 @@ use crate::module::{
 use crate::paula::Amiga;
 use crate::quirks::{Quirk, Quirks};
 use crate::song::{Song, TEMPO_UNIT};
+use crate::upsample::Upsampler;
 use crate::tables::{
     OCTAVE_PERIODS, PAL_CLOCK, PERIOD_CLOCK, PROTRACKER_FINETUNED, PROTRACKER_NOTES, PROTRACKER_PERIODS, fasttracker_period,
     hertz_note,
@@ -326,7 +327,14 @@ pub struct Sounding {
 /// Plays a [`Song`].
 pub struct Player {
     song: Arc<Song>,
+    /// The rate it mixes at.
     rate: u32,
+    /// The rate it is heard at.
+    output_rate: u32,
+    /// Whether to mix at the tracker's own rate, where it is known...
+    native_rate: bool,
+    /// ...and from there to the output's.
+    upsampler: Option<Box<Upsampler>>,
     interpolation: Interpolation,
     ramping: bool,
     /// The song is ChibiTracker's: see [`chibi`].
@@ -555,6 +563,43 @@ pub(crate) fn unloops(song: &crate::module::DigiTrakker) -> bool {
     digitrakker::unloops(song)
 }
 
+/// The rate the song's own tracker mixed at, or its card did, if that is
+/// known.
+fn native_rate(module: &Module) -> Option<u32> {
+    // The voices an Ultrasound plays share out its time.
+    let card = |voices: u32| Some((617_400.0 / voices as f64).round() as u32);
+    if module.echo.is_some() {
+        return None;
+    }
+    if multitracker::made(module) {
+        return Some(multitracker::native_rate(module));
+    }
+    if ultratracker::made(module) {
+        return card((module.channels as u32).clamp(14, 32));
+    }
+    if digitrakker::made(module) {
+        return Some(digitrakker::card_rate(module).round() as u32);
+    }
+    if farandole::made(module) {
+        return card(17);
+    }
+    if xtracker::made(module) {
+        return Some(xtracker::card_rate(module).round() as u32);
+    }
+    if polytracker::made(module) {
+        return card((module.channels as u32).clamp(14, 32));
+    }
+    if composer669::made(module) {
+        return Some(21_739);
+    }
+    if let Some(ultrasound) = module.ultrasound {
+        return card(ultrasound.voices as u32);
+    }
+    // (Scream Tracker 3 gives a Sound Blaster a byte each 23 millionths of a
+    // second, and in stereo two of them make a frame.)
+    module.mix_rate.map(|rate| if rate == 22_000 { 21_739 } else { rate })
+}
+
 /// Whether FastTracker 2 itself saved the song.
 pub(crate) fn fasttrackers_own(module: &Module) -> bool {
     fasttracker::own(module)
@@ -583,6 +628,9 @@ impl Player {
         let channels = song.module.channels;
         let mut player = Player {
             rate: rate.max(1000),
+            output_rate: rate.max(1000),
+            native_rate: false,
+            upsampler: None,
             interpolation: Interpolation::default(),
             ramping: true,
             chibi: false,
@@ -665,18 +713,41 @@ impl Player {
 
     /// The output rate, in frames a second.
     pub fn rate(&self) -> u32 {
-        self.rate
+        self.output_rate
     }
 
     // ---- settings ---------------------------------------------------------
 
     /// Changes the output rate; takes effect from the next tick.
     pub fn set_rate(&mut self, rate: u32) {
-        if rate.max(1000) == self.rate {
+        self.output_rate = rate.max(1000);
+        self.settle_rate();
+    }
+
+    /// Whether to mix at the rate the song's tracker did, where that is known
+    /// and below the output's, and bring that up to the output's in straight
+    /// lines: some of the treble is folded down, as its author heard it. Off
+    /// by default. Takes effect from the next tick.
+    pub fn set_native_rate(&mut self, native: bool) {
+        self.native_rate = native;
+        self.settle_rate();
+    }
+
+    fn settle_rate(&mut self) {
+        // (The AdLib chip has an output of its own, which this would dull.)
+        let native = if self.native_rate && self.adlib.is_none() { native_rate(&self.song.module) } else { None };
+        let native = native.filter(|&rate| rate < self.output_rate);
+        let rate = native.unwrap_or(self.output_rate);
+        if native.is_none() {
+            self.upsampler = None;
+        } else if self.upsampler.is_none() || rate != self.rate || !self.upsampler.as_ref().is_some_and(|up| up.leads_to(self.output_rate)) {
+            self.upsampler = Some(Box::new(Upsampler::new(rate, self.output_rate)));
+        }
+        if rate == self.rate {
             return;
         }
         self.forget_checkpoints();
-        self.rate = rate.max(1000);
+        self.rate = rate;
         if self.adlib.is_some() {
             self.adlib = Some(Box::new(adlib::Adlib::new(self.rate)));
         }
@@ -846,7 +917,12 @@ impl Player {
 
     /// Frames rendered (or skipped) since the latest row began.
     pub fn frames_into_row(&self) -> u64 {
-        self.row_frames
+        self.heard_frames(self.row_frames)
+    }
+
+    /// Frames of the mix as frames of the output.
+    fn heard_frames(&self, frames: u64) -> u64 {
+        self.upsampler.as_ref().map_or(frames, |upsampler| upsampler.scaled(frames))
     }
 
     // ---- positioning --------------------------------------------------------------
@@ -900,6 +976,12 @@ impl Player {
         // What no tick changes stays as it is now.
         state.interpolation = self.interpolation;
         state.amiga_output = self.amiga_output;
+        state.output_rate = self.output_rate;
+        state.native_rate = self.native_rate;
+        state.upsampler = self.upsampler.take();
+        if let Some(upsampler) = &mut state.upsampler {
+            upsampler.clear();
+        }
         state.checkpoints = std::mem::take(&mut self.checkpoints);
         state.checkpoint_spacing = self.checkpoint_spacing;
         *self = state;
@@ -935,6 +1017,9 @@ impl Player {
         Player {
             song: self.song.clone(),
             rate: self.rate,
+            output_rate: self.output_rate,
+            native_rate: self.native_rate,
+            upsampler: None,
             interpolation: self.interpolation,
             ramping: self.ramping,
             separation: self.separation,
@@ -1023,7 +1108,7 @@ impl Player {
         }
         let frames = self.next_tick();
         self.skip_frames(&song, frames as usize);
-        frames
+        self.heard_frames(frames as u64) as u32
     }
 
     /// Moves the voices on by `frames` without mixing them.
@@ -1090,6 +1175,9 @@ impl Player {
         self.row_started = false;
         self.row_done = false;
         self.frames_left = 0;
+        if let Some(upsampler) = &mut self.upsampler {
+            upsampler.clear();
+        }
         self.blaster_due = BLASTER_START;
         self.rows_begun = 0;
         self.row_frames = 0;
@@ -1214,7 +1302,17 @@ impl Player {
     /// `taps`, also writes each channel's own mono signal: one plane of
     /// `left.len()` frames per channel. Returns the frames rendered, which
     /// falls short only when the song ends.
-    pub fn render(&mut self, left: &mut [f32], right: &mut [f32], mut taps: Option<&mut [f32]>) -> usize {
+    pub fn render(&mut self, left: &mut [f32], right: &mut [f32], taps: Option<&mut [f32]>) -> usize {
+        let Some(mut upsampler) = self.upsampler.take() else {
+            return self.render_mix(left, right, taps);
+        };
+        let count = upsampler.render(left, right, taps, |left, right, taps| self.render_mix(left, right, taps));
+        self.upsampler = Some(upsampler);
+        count
+    }
+
+    /// [`render`](Self::render) at the rate it mixes at.
+    fn render_mix(&mut self, left: &mut [f32], right: &mut [f32], mut taps: Option<&mut [f32]>) -> usize {
         let frames = left.len().min(right.len());
         left[..frames].fill(0.0);
         right[..frames].fill(0.0);
@@ -3541,6 +3639,38 @@ mod tests {
         cells[0].param = 0x01;
         cells[0].effect = EFFECT_ECHO_SWITCH;
         assert_eq!(with_echo(cells), plain);
+    }
+
+    #[test]
+    fn a_song_can_be_mixed_at_its_tracker_s_own_rate() {
+        // A tone of 8000 Hz a frame, on a Sound Blaster in stereo.
+        let song = |mix_rate| {
+            let mut module = module(Format::S3m, vec![note(61)]);
+            module.mix_rate = mix_rate;
+            Song::new(module)
+        };
+        let play = |song: Arc<Song>, native, at: f64| {
+            let mut player = Player::new(song, 48_000);
+            player.set_interpolation(Interpolation::Nearest);
+            player.set_native_rate(native);
+            player.seek_exact(at);
+            assert_eq!(player.rate(), 48_000);
+            let left = render(&mut player, 4_800).0;
+            (left, player.frames_into_row())
+        };
+        // Where the rate is not known nothing changes.
+        assert_eq!(play(song(None), true, 0.0), play(song(None), false, 0.0));
+        let (dull, dull_frames) = play(song(Some(22_000)), true, 0.0);
+        let (bright, bright_frames) = play(song(Some(22_000)), false, 0.0);
+        assert_ne!(dull, bright);
+        // In step, but for a frame of the lower rate read ahead.
+        assert!(dull_frames.abs_diff(bright_frames) <= 5, "{dull_frames} {bright_frames}");
+        // Seeking lands on the same sound.
+        let (later, _) = play(song(Some(22_000)), true, 1_000.0 / 21_739.0);
+        let start = 1_000 * 48_000 / 21_739;
+        for (frame, value) in later[..1_000].iter().enumerate() {
+            assert!((value - dull[start + frame]).abs() < 0.05, "{frame}");
+        }
     }
 
     #[test]
