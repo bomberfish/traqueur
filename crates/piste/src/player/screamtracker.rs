@@ -16,7 +16,7 @@ use crate::quirks::Quirk;
 use crate::song::Song;
 
 /// The parameter an effect letter goes by in a cell.
-const fn letter(name: u8) -> u8 {
+pub(super) const fn letter(name: u8) -> u8 {
     name - b'A' + 1
 }
 

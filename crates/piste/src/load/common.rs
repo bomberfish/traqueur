@@ -474,7 +474,6 @@ impl Event {
 /// Where an effect goes if its row is full.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Retry {
-    No,
     NextRow,
     PreviousRow,
 }
@@ -535,7 +534,6 @@ impl Grid {
                 return true;
             }
             match retry {
-                Retry::No => return false,
                 Retry::NextRow => row += 1,
                 Retry::PreviousRow if row == 0 => return false,
                 Retry::PreviousRow => row -= 1,
@@ -717,10 +715,10 @@ mod tests {
         assert!(grid.write_effect(0, Cmd::Break, 0, Retry::NextRow));
         assert_eq!((grid.events[1].cmd, grid.events[1].vol_cmd, grid.events[1].vol), (Cmd::Break, VolCmd::Volume, 30));
         // Already there.
-        assert!(grid.write_effect(0, Cmd::Break, 5, Retry::No));
+        assert!(grid.write_effect(0, Cmd::Break, 5, Retry::PreviousRow));
         assert_eq!(grid.events[1].param, 0);
         // A full row passes it on, or refuses.
-        assert!(!grid.write_effect(0, Cmd::Speed, 3, Retry::No));
+        assert!(!grid.write_effect(0, Cmd::Speed, 3, Retry::PreviousRow));
         assert!(!grid.write_effect(0, Cmd::Speed, 3, Retry::PreviousRow));
         assert!(grid.write_effect(0, Cmd::Speed, 3, Retry::NextRow));
         assert_eq!((grid.events[2].cmd, grid.events[2].param), (Cmd::Speed, 3));

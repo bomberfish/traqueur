@@ -186,6 +186,8 @@ windows over about the first half minute.
 | Scream Tracker 3.21, Sound Blaster Pro | 5 | 0.973 to 0.993 |
 | Scream Tracker 3.01, on the card each song was made for | 8 | 0.877 to 0.991 |
 | Scream Tracker 3.03, Gravis Ultrasound | 2 | 0.912 and 0.963 |
+| MultiTracker 1.01b, Sound Blaster Pro at 20,000 Hz | 19 | 0.793 to 0.982 |
+| MultiTracker 1.01b, Gravis Ultrasound | 15 | 0.570 to 0.978 |
 
 FastTracker 2.09 is also compared sample by sample, with the emulator's mixer
 set to its 44,000 Hz and the emulator's own filters undone. That explains the
@@ -333,6 +335,52 @@ What the comparison does not cover:
   from 2.0's, whose rules they get;
 - the automatic volume slides and channel modulation of SoundTracker III to
   VI, which piste does not play.
+
+### MultiTracker
+
+MultiTracker 1.01b was played on both cards it had drivers for, with songs
+from Modland and small ones that each repeat one effect, and its code read to
+find out why. Before piste had its rules, the same recordings averaged 0.435
+for a Sound Blaster and 0.166 for an Ultrasound; now they average 0.939 and
+0.887, and stay in step to the end. (The first second or two of a Sound
+Blaster recording scores low in every song: it starts with a jump in level.)
+Its own ways, all heard:
+
+- Effects run fifty times a second at any tempo, starting with the row's first
+  round, so slides go further than ProTracker's. A row is a whole number of
+  rounds after `F01` to `F1F`, which also takes the tempo back to its usual;
+  after `F20` and up it is a time of its own, and a row may start between two
+  rounds.
+- `E1x` and `E2x` slide by the whole argument, so by 16 or 32 more than the
+  digit says. `E5x` changes the instrument for good. Vibrato is half as deep as
+  ProTracker's and tremolo a quarter, and the two share a place in the wave.
+  Volumes over 64 are ignored. `Dxx` is in hexadecimal.
+- An instrument with no note starts its sample again, and `9xx` works on any
+  row. An instrument the song lacks is silent, and a pattern it lacks is empty.
+- An Ultrasound has slightly slower rounds and coarser pitches, a logarithmic
+  volume curve, and plays samples past their first 65,535 frames.
+
+The file does not say which card its author had. piste takes it to be an
+Ultrasound if a channel is moved with `E8x` or sits anywhere but the usual
+two sides, or if a sample is longer than a Sound Blaster could play, since
+only there are those heard. Nor does it say which version saved it: 1.00b and
+1.01b write the same number. Both programs' code was compared in part and
+only one difference seen, in when `EDx` is looked at.
+
+What remains:
+
+- on an Ultrasound, where in a row its first round of effects falls. It
+  depends on how fast the PC answered an interrupt, and can move a slide by one
+  round;
+- in one Ultrasound recording, a drum that has run out leaves a step in the
+  output, about 40 ms long, which lowers that song's score to 0.695. It is
+  likely the byte after the sample, held by the card. piste does not do it;
+  whether a real card did is not known;
+- why two more Ultrasound songs score 0.570 and 0.656. Their notes and levels
+  keep step throughout, and the first scores 0.939 on a Sound Blaster; both use
+  sounds pitched beyond what the card can play;
+- how far apart a real Ultrasound put the sides;
+- the Sound Blaster's eight-bit mixing, which piste does in full.
 
 ### Future Composer
 
