@@ -416,3 +416,166 @@ fn keys_meet_half_way_and_the_incoming_song_glides_home() {
         assert!((pair[1].0 - pair[0].0).abs() < 0.03 && (pair[1].1 - pair[0].1).abs() < 0.03, "{pair:?}");
     }
 }
+
+/// A pattern with nothing in it, and one that also silences what rings.
+fn empty() -> Vec<[Cell; CHANNELS]> {
+    vec![[Cell::default(); CHANNELS]; 64]
+}
+
+fn silence() -> Vec<[Cell; CHANNELS]> {
+    let mut rows = empty();
+    rows[0] = [Cell { note: NOTE_CUT, ..Cell::default() }; CHANNELS];
+    rows
+}
+
+/// How long a pattern at speed 6 and tempo 125 lasts, in seconds.
+const PATTERN: f64 = 64.0 * 6.0 * 0.02;
+
+#[test]
+fn a_voice_playing_silence_is_not_music() {
+    // A sample of nothing, and one stuck off centre, both held at full
+    // volume for three patterns after the music.
+    for value in [0i16, 9000] {
+        let mut held = silence();
+        for (channel, cell) in held[1].iter_mut().enumerate() {
+            *cell = note(C5 + channel as u8, 5);
+        }
+        let mut module = module(6, 125, [vec![chords(C_MAJOR, 1, false); 4], vec![held, empty(), empty()]].concat());
+        let blank = Sample { data: vec![value; 64], ..module.samples[0].clone() };
+        module.samples.push(blank);
+        let analysis = analyse(&Song::new(module), RATE);
+        assert!((analysis.end - 4.0 * PATTERN).abs() <= 0.5, "{value}: {}", analysis.end);
+    }
+}
+
+#[test]
+fn a_quiet_ending_is_music_but_a_faint_hum_is_not() {
+    // The chords carry on for two patterns at volume `volume` of 64.
+    let ending = |volume: u8| {
+        let mut quiet = chords(C_MAJOR, 1, false);
+        for cell in quiet.iter_mut().flatten().filter(|cell| cell.note != 0) {
+            (cell.vol_cmd, cell.vol) = (piste::module::VolCmd::Volume, volume);
+        }
+        let patterns = [vec![chords(C_MAJOR, 1, false); 6], vec![quiet; 4], vec![silence()]].concat();
+        analyse(&song(6, 125, patterns), RATE).end
+    };
+    let (kept, hum) = (ending(5), ending(1));
+    assert!((kept - 10.0 * PATTERN).abs() <= 0.5, "{kept}");
+    assert!((hum - 6.0 * PATTERN).abs() <= 0.5, "{hum}");
+}
+
+/// The longest stretch of near silence in some output, in seconds.
+fn longest_silence(samples: &[f32]) -> f64 {
+    let (mut run, mut longest) = (0usize, 0usize);
+    for sample in samples {
+        run = if sample.abs() < 1e-3 { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    longest as f64 / RATE as f64
+}
+
+/// Plays `outgoing` from `from` seconds with `incoming` queued, for up to
+/// `seconds`: the output, and where in it the incoming song took over.
+fn play_from(outgoing: &Arc<Song>, incoming: &Arc<Song>, plan: &Plan, from: f64, seconds: f64) -> (Vec<f32>, Option<f64>) {
+    let mut decks: Decks<Player> = Decks::default();
+    let mut player = Player::new(outgoing.clone(), RATE);
+    player.seek_seconds(from);
+    decks.set_current(Some(player));
+    decks.queue(Player::new(incoming.clone(), RATE), plan.clone());
+    let (mut left, mut right) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    let (mut output, mut taken_over) = (Vec::new(), None);
+    while (output.len() as f64) < seconds * RATE as f64 {
+        let rendered = decks.render(output.len() as u64, RATE, &mut left, &mut right, None);
+        output.extend_from_slice(&left[..rendered.frames]);
+        if rendered.handed_over {
+            taken_over = Some(output.len() as f64 / RATE as f64);
+        }
+        if rendered.frames < 256 {
+            break;
+        }
+    }
+    assert!(!decks.is_mixing());
+    (output, taken_over)
+}
+
+#[test]
+fn silence_at_the_end_is_not_waited_out_however_late_the_next_song_is_ready() {
+    let outgoing = song(6, 125, [vec![chords(C_MAJOR, 1, false); 6], vec![silence(), empty(), empty()]].concat());
+    let incoming = song(6, 125, vec![chords(C_MAJOR, 1, false); 8]);
+    let (out, _, plan) = planned(&outgoing, &incoming, 4);
+    // Too near the end for a transition: the music plays out, and the next
+    // song follows it.
+    let (output, taken_over) = play_from(&outgoing, &incoming, &plan, out.end - 1.0, 8.0);
+    assert!((taken_over.expect("a new song") - 1.0).abs() < 0.05, "{taken_over:?}");
+    assert!(longest_silence(&output) < 0.6, "{}", longest_silence(&output));
+    // In the silence: at once.
+    let (output, taken_over) = play_from(&outgoing, &incoming, &plan, out.end + 3.0, 8.0);
+    assert!(taken_over.expect("a new song") < 0.05, "{taken_over:?}");
+    assert!(longest_silence(&output) < 0.05, "{}", longest_silence(&output));
+}
+
+#[test]
+fn a_song_too_short_to_mix_out_of_is_still_followed_at_its_end() {
+    let mut stab = empty();
+    stab[0][0] = note(C5, 1);
+    stab[8][0] = Cell { note: NOTE_CUT, ..Cell::default() };
+    let outgoing = song(6, 125, vec![stab, empty()]);
+    let incoming = song(6, 125, vec![chords(C_MAJOR, 1, false); 8]);
+    let (out, _, plan) = planned(&outgoing, &incoming, 8);
+    assert_eq!((plan.start, plan.bars), (out.end, 0));
+    let (_, taken_over) = play_from(&outgoing, &incoming, &plan, 0.0, 8.0);
+    assert!((taken_over.expect("a new song") - out.end).abs() < 0.05, "{taken_over:?}");
+}
+
+#[test]
+fn silence_at_the_start_of_the_next_song_is_passed_over() {
+    let outgoing = song(6, 125, [vec![chords(C_MAJOR, 1, false); 6], vec![silence(), empty()]].concat());
+    // Nothing for a pattern and a bar and a half.
+    let mut late = empty();
+    late[24][0] = note(C5, 1);
+    let incoming = song(6, 125, [vec![empty(), late], vec![chords(C_MAJOR, 1, false); 8]].concat());
+    let (out, into, plan) = planned(&outgoing, &incoming, 4);
+    let bar = PATTERN / 4.0;
+    assert!((into.begin - (PATTERN + 1.5 * bar)).abs() <= 0.1, "{}", into.begin);
+    assert!((into.entry - (PATTERN + bar)).abs() < 1e-6, "{}", into.entry);
+
+    // Mixed in, it starts on the bar line before its first note, its beats
+    // still on the outgoing song's.
+    let mut decks: Decks<Player> = Decks::default();
+    let mut player = Player::new(outgoing.clone(), RATE);
+    player.seek_seconds(plan.start - 1.0);
+    decks.set_current(Some(player));
+    decks.queue(Player::new(incoming.clone(), RATE), plan.clone());
+    let (mut left, mut right, mut frame) = (vec![0.0f32; 256], vec![0.0f32; 256], 0);
+    while !decks.is_mixing() {
+        frame += decks.render(frame, RATE, &mut left, &mut right, None).frames as u64;
+    }
+    let mixing = decks.mixing.as_ref().unwrap();
+    let entered = mixing.incoming.as_ref().unwrap();
+    assert_eq!((entered.order(), entered.row()), (1, 16));
+    assert_eq!(mixing.transition.in_clock.origin, entered.rows_begun());
+
+    // Following on, right at its first note.
+    let (output, _) = play_from(&outgoing, &incoming, &plan, out.end + 1.0, 5.0);
+    assert!(longest_silence(&output) < 0.15, "{}", longest_silence(&output));
+}
+
+#[test]
+fn a_transition_does_not_wait_for_a_row_held_at_the_end() {
+    // The last pattern strikes a chord and slows to speed 127, whose rows
+    // last two and a half seconds; the chord is cut four rows on.
+    let mut last = chords(C_MAJOR, 1, false);
+    for row in &mut last[1..] {
+        *row = [Cell::default(); CHANNELS];
+    }
+    last[4][3] = Cell { effect: 1, param: 127, ..Cell::default() };
+    last[8] = [Cell { note: NOTE_CUT, ..Cell::default() }; CHANNELS];
+    let outgoing = song(6, 125, [vec![chords(C_MAJOR, 1, false); 7], vec![last]].concat());
+    let incoming = song(6, 125, vec![chords(C_MAJOR, 1, false); 8]);
+    let (_, _, plan) = planned(&outgoing, &incoming, 4);
+    assert!((plan.start - 7.0 * PATTERN).abs() < 0.01, "{}", plan.start);
+    let run = run(&outgoing, &incoming, plan.clone(), 256);
+    let mixed = (run.done - run.started) as f64 / RATE as f64;
+    let planned = (plan.bars + plan.ease_bars) as f64 * plan.bar_seconds();
+    assert!((mixed - planned).abs() < 0.5, "{mixed} s, not {planned}");
+}

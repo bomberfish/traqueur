@@ -7,13 +7,15 @@
 //! give the tempo exactly, and the voices sounding on each tick the speed
 //! each sample is played at, every tuning, slide and vibrato included.
 //! What that speed sounds as depends on the sample, so each pitched
-//! sample's own period is found from its waveform. Only the loudness at
-//! either end is measured from a quick render.
+//! sample's own period is found from its waveform. Only how loud it is, and
+//! so where its music starts and ends, is measured, from a quick render: a
+//! voice at full volume may be playing a sample that has died away, or
+//! nothing but silence.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use piste::{Interpolation, Player, Song};
+use piste::{Amiga, Interpolation, Player, Song};
 
 /// Songs are read this far at most.
 const LONGEST: f64 = 3600.0;
@@ -23,6 +25,14 @@ const TEMPO_WINDOW: f64 = 30.0;
 const KEY_WINDOW: f64 = 60.0;
 /// Loudness at either end is measured over this many seconds.
 const LEVEL_WINDOW: f64 = 8.0;
+/// How loud the closing part is, is judged over this many seconds.
+const CLOSING_WINDOW: f64 = 30.0;
+/// Loudness is measured in steps this long, in seconds.
+const STEP: f64 = 0.1;
+/// Steps that are judged together: a beat or so.
+const SPAN: usize = 5;
+/// Below this part of a song's usual loudness (-40 dB) is silence.
+const SILENCE: f64 = 0.01;
 /// Below this confidence a key is not acted on.
 pub const KEY_CONFIDENCE: f32 = 0.5;
 /// A sample's playback rate at C-5 when nothing says otherwise: the
@@ -93,7 +103,12 @@ pub struct Analysis {
     pub key_end: Option<Key>,
     /// How long it plays before it ends or comes round again, in seconds.
     pub duration: f64,
-    /// Where its music ends: before a fade or silence at the end.
+    /// Where its first sound is, after any silence at the start, and the
+    /// last bar line up to there.
+    pub begin: f64,
+    pub entry: f64,
+    /// Where its music ends: before the last of a fade, or silence, at the
+    /// end.
     pub end: f64,
     /// Where its bars begin, in song seconds, up to `end`: the last few
     /// hundred.
@@ -230,24 +245,16 @@ pub fn analyse(song: &Arc<Song>, rate: u32) -> Analysis {
     // at a low speed instead.
     let assumed = rows_per_beat == 4 && rows_per_bar == 16;
 
-    // First pass: the rows, how loud each half second is, and what each
-    // sample is played as.
-    const BUCKET: f64 = 0.5;
+    // First pass: the rows, and what each sample is played as.
     let mut marks = Vec::new();
-    let mut buckets: Vec<f64> = Vec::new();
     let mut uses: Vec<SampleUse> = (0..module.samples.len()).map(|_| SampleUse::default()).collect();
     let mut duration = 0.0;
     walk(song, rate, |player, start, length, new_row| {
         if new_row {
             marks.push(Mark { seconds: start, row: player.row(), index: player.rows_begun() });
         }
-        let bucket = (start / BUCKET) as usize;
-        if buckets.len() <= bucket {
-            buckets.resize(bucket + 1, 0.0);
-        }
         for voice in player.voices_sounding() {
             let weight = voice.level as f64 * length;
-            buckets[bucket] += weight;
             if let Some(used) = uses.get_mut(voice.sample) {
                 used.weight += weight;
                 used.rated += weight * voice.rate;
@@ -257,16 +264,8 @@ pub fn analyse(song: &Arc<Song>, rate: u32) -> Analysis {
         duration = start + length;
     });
 
-    // The music ends where the last stretch of it near its usual loudness
-    // does: a fade or a silence after that is not waited for.
-    let loudest = buckets.iter().copied().fold(0.0, f64::max);
-    let mut heard: Vec<f64> = buckets.iter().copied().filter(|level| *level > loudest * 0.01).collect();
-    heard.sort_by(f64::total_cmp);
-    let typical = heard.get(heard.len() / 2).copied().unwrap_or(0.0);
-    let end = match buckets.iter().rposition(|level| *level >= typical * 0.2 && *level > 0.0) {
-        Some(last) => ((last + 1) as f64 * BUCKET).min(duration),
-        None => duration,
-    };
+    let loudness = Loudness::measure(song, &marks);
+    let (begin, end) = loudness.music(duration);
 
     // Percussion carries no key: samples only ever played at one note, and
     // short ones that do not loop.
@@ -345,6 +344,14 @@ pub fn analyse(song: &Arc<Song>, rate: u32) -> Analysis {
     let bpm_start = tempo(0.0, TEMPO_WINDOW).unwrap_or(125.0);
     let bpm_end = tempo(end - TEMPO_WINDOW, end).unwrap_or(bpm_start);
 
+    // (A song that starts between bar lines, or with an upbeat, comes in on
+    // the bar line before.)
+    let entry = marks
+        .iter()
+        .take_while(|mark| mark.seconds <= begin)
+        .filter(|mark| mark.row % rows_per_bar as usize == 0)
+        .last()
+        .map_or(0.0, |mark| mark.seconds);
     let mut bars: Vec<f64> = marks
         .iter()
         .filter(|mark| mark.row % rows_per_bar as usize == 0 && mark.seconds < end)
@@ -361,10 +368,12 @@ pub fn analyse(song: &Arc<Song>, rate: u32) -> Analysis {
         key_start,
         key_end,
         duration,
+        begin,
+        entry,
         end,
         bars,
-        level_start: loudness(song, 0.0),
-        level_end: loudness(song, (end - LEVEL_WINDOW).max(0.0)),
+        level_start: loudness.level(begin, begin + LEVEL_WINDOW),
+        level_end: loudness.level(end - LEVEL_WINDOW, end),
     }
 }
 
@@ -442,21 +451,94 @@ fn correlation(a: &[f64; 12], b: &[f64; 12]) -> f64 {
     if only_a <= 0.0 || only_b <= 0.0 { 0.0 } else { both / (only_a * only_b).sqrt() }
 }
 
-/// RMS level of a few seconds of the song from `from`, rendered quickly.
-fn loudness(song: &Arc<Song>, from: f64) -> f32 {
-    const RATE: u32 = 11_025;
-    let mut player = Player::new(song.clone(), RATE);
-    player.set_repeat(false);
-    player.set_interpolation(Interpolation::Nearest);
-    if from > 0.0 {
-        player.seek_seconds(from);
+/// How loud a song is all the way through, as it really sounds.
+struct Loudness {
+    /// The mean square of each [`STEP`].
+    steps: Vec<f64>,
+}
+
+impl Loudness {
+    /// Renders the song at a rate far too low to listen to, but which
+    /// leaves its loudness as it is: with no interpolation, what does not
+    /// fit under the rate is folded back, not lost.
+    fn measure(song: &Arc<Song>, marks: &[Mark]) -> Loudness {
+        const RATE: u32 = 4000;
+        const BLOCK: usize = 40;
+        let mut player = Player::new(song.clone(), RATE);
+        player.set_repeat(false);
+        player.set_interpolation(Interpolation::Nearest);
+        player.set_amiga(Amiga::Off);
+        // Each step's frames, and the sum and the sum of squares of each
+        // side's.
+        let mut sums: Vec<(f64, [f64; 2], [f64; 2])> = Vec::new();
+        let (mut left, mut right) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+        while player.position_seconds() < LONGEST {
+            let produced = player.render(&mut left, &mut right, None);
+            if produced == 0 {
+                break;
+            }
+            // A tick is a whole number of frames, so at this rate the song
+            // runs up to a few seconds fast: the time is taken from the row.
+            let Some(mark) = (player.rows_begun() as usize).checked_sub(1).and_then(|row| marks.get(row)) else { continue };
+            let seconds = mark.seconds + player.frames_into_row() as f64 / RATE as f64;
+            let step = (seconds / STEP) as usize;
+            if sums.len() <= step {
+                sums.resize(step + 1, Default::default());
+            }
+            let (frames, sum, squares) = &mut sums[step];
+            *frames += produced as f64;
+            for (side, samples) in [&left, &right].into_iter().enumerate() {
+                for value in &samples[..produced] {
+                    sum[side] += *value as f64;
+                    squares[side] += (*value as f64).powi(2);
+                }
+            }
+        }
+        // Less the average: a sample held off centre makes no sound.
+        let steps = sums
+            .into_iter()
+            .map(|(frames, sum, squares)| {
+                let frames = f64::max(frames, 1.0);
+                (0..2).map(|side| (squares[side] / frames - (sum[side] / frames).powi(2)).max(0.0)).sum::<f64>() / 2.0
+            })
+            .collect();
+        Loudness { steps }
     }
-    let frames = (LEVEL_WINDOW * RATE as f64) as usize;
-    let (mut left, mut right) = (vec![0.0f32; frames], vec![0.0f32; frames]);
-    let produced = player.render(&mut left, &mut right, None);
-    if produced == 0 {
-        return 0.0;
+
+    /// RMS level between two times, in seconds.
+    fn level(&self, from: f64, to: f64) -> f32 {
+        let from = ((from / STEP).round().max(0.0) as usize).min(self.steps.len());
+        let to = ((to / STEP).round().max(0.0) as usize).clamp(from, self.steps.len());
+        let steps = &self.steps[from..to];
+        (steps.iter().sum::<f64>() / steps.len().max(1) as f64).sqrt() as f32
     }
-    let sum: f64 = left[..produced].iter().chain(&right[..produced]).map(|value| (*value as f64).powi(2)).sum();
-    (sum / (produced * 2) as f64).sqrt() as f32
+
+    /// Where the song's first sound is, and where its music ends, in
+    /// seconds.
+    fn music(&self, duration: f64) -> (f64, f64) {
+        let spans: Vec<f64> =
+            self.steps.chunks(SPAN).map(|steps| (steps.iter().sum::<f64>() / steps.len() as f64).sqrt()).collect();
+        let median = |mut levels: Vec<f64>| {
+            levels.sort_by(f64::total_cmp);
+            levels.get(levels.len() / 2).copied()
+        };
+        let loudest = spans.iter().copied().fold(0.0, f64::max);
+        let Some(typical) = median(spans.iter().copied().filter(|level| *level > loudest * SILENCE).collect()) else {
+            return (0.0, duration);
+        };
+        let begin = self.steps.iter().position(|level| level.sqrt() > typical * SILENCE).unwrap_or(0) as f64 * STEP;
+
+        // The music ends where the last of it at all near its usual
+        // loudness (-20 dB) does: the rest of a fade is not waited for, nor
+        // silence. A quiet ending is music too, though, so the mark comes
+        // down with the loudness of the closing part, but not so far that a
+        // faint hum left on would count.
+        let heard = |level: &f64| *level > typical * SILENCE;
+        let last = spans.iter().rposition(heard).unwrap_or(0);
+        let window = (CLOSING_WINDOW / (STEP * SPAN as f64)) as usize;
+        let closing = median(spans[(last + 1).saturating_sub(window)..=last].iter().copied().filter(heard).collect()).unwrap_or(typical);
+        let near = (closing * 0.35).clamp(typical * 0.05, typical * 0.1);
+        let end = spans.iter().rposition(|level| *level >= near).map_or(duration, |last| (last + 1) as f64 * STEP * SPAN as f64);
+        (begin, end.min(duration))
+    }
 }

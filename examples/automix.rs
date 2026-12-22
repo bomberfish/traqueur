@@ -1,9 +1,11 @@
 //! Development tool for automix, without the interface.
 //!
 //! `automix read FILE...` prints each module's tempo, key and ending.
-//! `automix mix OUTGOING INCOMING OUT.wav [BARS]` renders the transition
-//! from one into the other (from 20 s before it to 15 s after) the way the
-//! engine plays it, to a 32-bit float WAV, and prints what happened when.
+//! `automix mix OUTGOING INCOMING OUT.wav [BARS [FROM]]` renders the
+//! transition from one into the other (from 20 s before it to 15 s after)
+//! the way the engine plays it, to a 32-bit float WAV, and prints what
+//! happened when. With FROM, it starts that many seconds into the outgoing
+//! song instead, as if the listener had moved there.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -24,8 +26,8 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("read") => read(&args[1..]),
-        Some("mix") if args.len() >= 4 => mix(&args[1], &args[2], &args[3], args.get(4).and_then(|bars| bars.parse().ok()).unwrap_or(8)),
-        _ => eprintln!("usage: automix read FILE... | automix mix OUTGOING INCOMING OUT.wav [BARS]"),
+        Some("mix") if args.len() >= 4 => mix(&args[1], &args[2], &args[3], args.get(4).and_then(|bars| bars.parse().ok()).unwrap_or(8), args.get(5).and_then(|from| from.parse().ok())),
+        _ => eprintln!("usage: automix read FILE... | automix mix OUTGOING INCOMING OUT.wav [BARS [FROM]]"),
     }
 }
 
@@ -38,7 +40,7 @@ fn read(paths: &[String]) {
             key.map_or("-".to_string(), |key| format!("{} {:.0}%", key.name(), key.confidence * 100.0))
         };
         println!(
-            "{:<36} {:>6.1} {:>6.1} bpm  {:>2}/{:<2} rows  key {:<18} start {:<18} end {:<18} {:>6.1}/{:>6.1} s  {:>4.0} ms",
+            "{:<36} {:>6.1} {:>6.1} bpm  {:>2}/{:<2} rows  key {:<18} start {:<18} end {:<18} {:>4.1} to {:>6.1}/{:>6.1} s  {:>4.0} ms",
             Path::new(path).file_name().unwrap().to_string_lossy(),
             analysis.bpm_start,
             analysis.bpm_end,
@@ -47,6 +49,7 @@ fn read(paths: &[String]) {
             key(analysis.key),
             key(analysis.key_start),
             key(analysis.key_end),
+            analysis.begin,
             analysis.end,
             analysis.duration,
             started.elapsed().as_secs_f64() * 1000.0,
@@ -54,7 +57,7 @@ fn read(paths: &[String]) {
     }
 }
 
-fn mix(outgoing: &str, incoming: &str, out: &str, bars: u32) {
+fn mix(outgoing: &str, incoming: &str, out: &str, bars: u32, from: Option<f64>) {
     let (song_out, song_in) = (load(outgoing), load(incoming));
     let (analysis_out, analysis_in) = (analyse(&song_out, RATE), analyse(&song_in, RATE));
     println!("outgoing: {}", analysis_out.summary());
@@ -65,7 +68,7 @@ fn mix(outgoing: &str, incoming: &str, out: &str, bars: u32) {
     let settings = RenderSettings::default();
     let mut player = Player::new(song_out, RATE);
     settings.apply(&mut player);
-    let lead = (plan.start - 20.0).max(0.0);
+    let lead = from.unwrap_or(plan.start - 20.0).max(0.0);
     player.seek_seconds(lead);
     let mut next = Player::new(song_in, RATE);
     settings.apply(&mut next);
