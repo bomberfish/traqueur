@@ -188,7 +188,7 @@ windows over about the first half minute.
 | Scream Tracker 3.01, Sound Blaster Pro | 6 | 0.972 to 0.994 |
 | Scream Tracker 3.03, Gravis Ultrasound | 2 | 0.976 and 0.997 |
 | MultiTracker 1.01b, Sound Blaster Pro at 20,000 Hz | 19 | 0.793 to 0.982 |
-| MultiTracker 1.01b, Gravis Ultrasound | 15 | 0.570 to 0.978 |
+| MultiTracker 1.01b, Gravis Ultrasound | 26 | 0.704 to 0.997 |
 | Scream Tracker 2.3, Sound Blaster at 15,909 Hz | 24 | 0.695 to 0.976 |
 | X-Tracker 1.03, Gravis Ultrasound | 23 | 0.837 to 0.998 |
 | PolyTracker 2.03, Gravis Ultrasound | 25 | 0.469 to 0.920 |
@@ -410,7 +410,8 @@ MultiTracker 1.01b was played on both cards it had drivers for, with songs
 from Modland and small ones that each repeat one effect, and its code read to
 find out why. Before piste had its rules, the same recordings averaged 0.435
 for a Sound Blaster and 0.166 for an Ultrasound; now they average 0.939 and
-0.887, and stay in step to the end. (The first second or two of a Sound
+0.887, and stay in step to the end. (With the last two rules for the Ultrasound
+below, 26 songs average 0.953. The first second or two of a Sound
 Blaster recording scores low in every song: it starts with a jump in level.)
 Its own ways, all heard:
 
@@ -427,6 +428,13 @@ Its own ways, all heard:
   row. An instrument the song lacks is silent, and a pattern it lacks is empty.
 - An Ultrasound has slightly slower rounds and coarser pitches, a logarithmic
   volume curve, and plays samples past their first 65,535 frames.
+- On an Ultrasound a row's notes start one after another, 30 millionths of a
+  second apart. A sound on two channels at once is coloured by that. Measured
+  with the two on opposite sides: four frames of the card between the first and
+  the eighth of eight. 24 of the 30 are the card's, the rest the PC's.
+- There, a new tempo is heard after two of its row's sixteen parts: the card has
+  taken up the old one again before the program writes the new. A song that
+  goes up by one on each row was 12 ms out before.
 
 The file does not say which card its author had. piste takes it to be an
 Ultrasound if a channel is moved with `E8x` or sits anywhere but the usual
@@ -441,12 +449,9 @@ What remains:
   depends on how fast the PC answered an interrupt, and can move a slide by one
   round;
 - in one Ultrasound recording, a drum that has run out leaves a step in the
-  output, about 40 ms long, which lowers that song's score to 0.695. It is
+  output, about 40 ms long, which lowers that song's score to 0.704. It is
   likely the byte after the sample, held by the card. piste does not do it;
   whether a real card did is not known;
-- why two more Ultrasound songs score 0.570 and 0.656. Their notes and levels
-  keep step throughout, and the first scores 0.939 on a Sound Blaster; both use
-  sounds pitched beyond what the card can play;
 - how far apart a real Ultrasound put the sides;
 - the Sound Blaster's eight-bit mixing, which piste does in full.
 

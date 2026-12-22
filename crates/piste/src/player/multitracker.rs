@@ -22,6 +22,10 @@ const TIMER_TICK: u32 = 251;
 const TIMER_LEAD: u32 = 156;
 /// The Ultrasound's rate with all its 32 voices.
 const CARD_RATE: f64 = 19_293.75;
+/// How long the program takes to set a note going there, in seconds, before it
+/// comes to the next channel: 24 millionths for the card and the rest for a
+/// 486 to work it out.
+const START: f64 = 30e-6;
 
 /// The bottom octave: how far through a sample a frame goes, in 65536ths.
 const SPEEDS: [u32; 13] = [
@@ -257,11 +261,12 @@ impl Clock {
     /// How long a row lasts, in the card's own units.
     fn row(&mut self) -> u32 {
         if self.ultrasound {
-            // Sixteen runs of a timer of 320 microseconds, the first of
-            // them as the row before set it.
+            // Sixteen runs of a timer of 320 microseconds, the first two of
+            // them as the row before set it: the card has begun a run anew by
+            // the time the program writes what the one after is to be.
             let run = |beats: u32| 4 * (2929 / beats.max(1) + 1);
             let first = std::mem::replace(&mut self.loaded, self.beats);
-            return run(first) + 15 * run(self.beats);
+            return 2 * run(first) + 14 * run(self.beats);
         }
         match self.rounds {
             Some(rounds) => rounds * BLOCK,
@@ -297,8 +302,12 @@ impl Player {
             }
             self.multi.count += !card as u32;
         }
+        let mut busy = 0.0;
         for channel in 0..self.channels.len() {
-            self.multi_settle(song, channel);
+            if self.multi_settle(song, channel) && self.multi.ultrasound {
+                self.voices[channel].late = (busy * self.rate as f64 / self.tempo_factor) as u32;
+                busy += START;
+            }
         }
         let slice = self.multi.to_round.min(self.multi.to_row);
         self.multi.slice = slice;
@@ -492,8 +501,9 @@ impl Player {
     }
 
     /// Hands the channel's state to its voice, or gives it one if it should
-    /// be sounding.
-    fn multi_settle(&mut self, song: &Song, channel: usize) {
+    /// be sounding. Returns whether that is a new one.
+    fn multi_settle(&mut self, song: &Song, channel: usize) -> bool {
+        let mut started = false;
         let card = self.multi.ultrasound;
         let state = &mut self.channels[channel];
         let now = &mut state.multi;
@@ -507,7 +517,7 @@ impl Player {
                 now.start = now.start.or((!card).then_some((self.voices[channel].cursor.position >> FRAC_BITS) as u32));
                 self.displace(&song.module, channel);
             }
-            return;
+            return false;
         }
         if let (Some(start), true) = (now.start, now.speed != 0) {
             (now.start, now.playing) = (None, false);
@@ -534,7 +544,8 @@ impl Player {
                 voice.cursor.position = (position as u64) << FRAC_BITS;
                 (position < end).then_some(voice)
             });
-            now.playing = voice.is_some();
+            started = voice.is_some();
+            now.playing = started;
             self.displace(&song.module, channel);
             self.voices[channel] = voice.unwrap_or_default();
         }
@@ -543,6 +554,7 @@ impl Player {
             let position = &mut self.voices[channel].cursor.position;
             *position = *position >> FRAC_BITS << FRAC_BITS;
         }
+        started
     }
 
     /// How far a channel's voice goes through its sample in a frame.
@@ -581,6 +593,12 @@ mod tests {
     /// A song of one channel, from the top of its only pattern, with a
     /// looped sample and one that is not. `pan` is as in the file.
     fn player(cells: &[Cell], pan: u8) -> Player {
+        let mut player = Player::new(Song::new(module(cells, pan)), 48_000);
+        player.set_ramping(false);
+        player
+    }
+
+    fn module(cells: &[Cell], pan: u8) -> Module {
         let mut module = Module::new(Format::S3m);
         module.type_name = "mtm".into();
         module.channels = 1;
@@ -592,9 +610,7 @@ mod tests {
         cells.resize(64, Cell::default());
         module.patterns = vec![Pattern { rows: 64, cells }];
         module.orders = vec![0];
-        let mut player = Player::new(Song::new(module), 48_000);
-        player.set_ramping(false);
-        player
+        module
     }
 
     /// The row, speed and volume after each slice of the song.
@@ -638,6 +654,29 @@ mod tests {
         // The Ultrasound's timer makes a row 122.88 ms.
         let card = starts(&[Cell::default(); 9], 0);
         assert_eq!((card[1], card[8]), (123, 983));
+        // Two of a row's sixteen runs are still of the tempo before.
+        let slow = starts(&[cell(0, 0, tempo, 0x20), Cell::default(), Cell::default()], 0);
+        assert_eq!(slow, [0, 428, 899]);
+    }
+
+    #[test]
+    fn an_ultrasound_s_notes_start_one_after_another() {
+        let note = cell(25, 1, 0, 0);
+        let mut module = module(&[], 0);
+        module.channels = 8;
+        module.channel_settings.resize(8, module.channel_settings[0].clone());
+        for pattern in &mut module.patterns {
+            pattern.cells = vec![Cell::default(); pattern.rows as usize * 8];
+        }
+        for channel in [0, 1, 7] {
+            module.patterns[0].cells[channel] = note;
+        }
+        let mut player = Player::new(Song::new(module), 48_000);
+        assert!(player.multi.ultrasound);
+        player.next_tick();
+        let late = |channel: usize| player.voices[channel].late;
+        // 30 millionths of a second for each before it, silent ones aside.
+        assert_eq!((late(0), late(1), late(7)), (0, 1, 2));
     }
 
     #[test]
