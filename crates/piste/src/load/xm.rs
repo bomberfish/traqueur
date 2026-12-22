@@ -162,16 +162,13 @@ pub fn load(data: &[u8]) -> Result<Module> {
         read_deferred_samples(&mut r, deferred, &mut module);
     }
 
-    module.orders = table
-        .iter()
-        .map(|&pattern| if (pattern as usize) < module.patterns.len() { pattern as u16 } else { ORDER_SKIP })
-        .collect();
+    module.orders = table.iter().map(|&pattern| pattern as u16).collect();
     if song_length == 0 {
         // FT2 plays pattern 0 when the header claims an empty song.
         module.orders.push(if module.patterns.is_empty() { ORDER_SKIP } else { 0 });
     }
-    if module.orders.contains(&ORDER_SKIP) {
-        module.warnings.push("The order list names patterns that do not exist; they are skipped.".to_string());
+    if module.orders.iter().any(|&order| order as usize >= module.patterns.len()) {
+        module.warnings.push("The order list names patterns that do not exist.".to_string());
     }
     module.restart = if restart < module.orders.len() { restart } else { 0 };
 
@@ -1372,7 +1369,7 @@ mod tests {
                 assert!(cell.vol <= 64);
             }
         }
-        assert!(module.orders.iter().all(|&order| order == ORDER_SKIP || (order as usize) < module.patterns.len()));
+        assert!(module.orders.iter().all(|&order| order == ORDER_SKIP || order < 256));
         assert!(module.restart == 0 || module.restart < module.orders.len());
         assert!(module.initial_speed >= 1 && (32..=1000).contains(&module.initial_tempo));
         assert!(module.instruments.len() <= MAX_INSTRUMENTS && module.samples.len() <= MAX_SAMPLES);
@@ -1411,7 +1408,7 @@ mod tests {
         assert_eq!((module.initial_speed, module.initial_tempo), (3, 150));
         assert_eq!((module.global_volume, module.mix_volume), (128, 48));
         // Order 2 names pattern 7, which the file does not have.
-        assert_eq!(module.orders, vec![0, 1, ORDER_SKIP, 2]);
+        assert_eq!(module.orders, vec![0, 1, 7, 2]);
         assert!(!module.orders.contains(&ORDER_END));
         assert_eq!(module.restart, 1);
         assert_eq!(module.channel_settings, vec![ChannelSetting::default(); 2]);

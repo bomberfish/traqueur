@@ -135,7 +135,17 @@ for the Ultrasound, which did both), and linear for IT, without ramping
 against the SB16 driver and with it against SB16 MMX, which ramps.
 
 Row orders match FastTracker 2, Scream Tracker 3 and Impulse Tracker
-on every file not made with ModPlug Tracker.
+on every file not made with ModPlug Tracker or OpenMPT. An order that names a pattern the file lacks plays 64
+empty rows, as it did in all three.
+
+The order is checked with random songs as well: patterns strewn with jumps,
+breaks (to rows that do not exist, too), pattern loops, row delays, speeds
+and tempos, on several channels at once. The order, row, tick and tempo agree
+on each of the first 4000 ticks in all 660 MODs last run (against
+ProTracker's order logic, taken from its clone's source), all 200 XMs, all
+200 ITs and 198 of 200 S3Ms. The other two break to a row past 63, where
+Scream Tracker takes whatever lies in memory after the pattern for a row;
+piste plays an empty one.
 
 ## Against libopenmpt
 

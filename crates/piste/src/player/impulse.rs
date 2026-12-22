@@ -24,7 +24,8 @@ use crate::tables::{digibooster_waveform, impulse_random, impulse_waveform, modp
 /// than as OpenMPT or ModPlug Tracker, which made it, understood them.
 /// (Schism Tracker's songs mean to be played as Impulse Tracker would.)
 pub(super) fn exactly(module: &Module) -> bool {
-    matches!(module.type_name.as_str(), "it" | "mo3")
+    module.format == crate::Format::It
+        && matches!(module.type_name.as_str(), "it" | "mo3")
         && module.oscillator == Oscillator::Family
         && !module.by_modplug() && !module.by_openmpt()
 }

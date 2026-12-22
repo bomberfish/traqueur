@@ -101,7 +101,7 @@ pub(super) struct State {
 /// Whether the song plays by FastTracker 2's rules to the letter, rather
 /// than as OpenMPT or ModPlug Tracker, which made it, understood them.
 pub(super) fn exactly(module: &Module) -> bool {
-    matches!(module.type_name.as_str(), "xm" | "mo3") && !module.by_modplug() && !module.by_openmpt()
+    module.format == Format::Xm && matches!(module.type_name.as_str(), "xm" | "mo3") && !module.by_modplug() && !module.by_openmpt()
 }
 
 /// Half a wave of FastTracker's vibrato and tremolo.

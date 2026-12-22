@@ -40,7 +40,7 @@ pub mod xm;
 
 pub use reader::{LoadError, Result};
 
-use crate::module::{Format, Module};
+use crate::module::{Cell, Format, Module, ORDER_SKIP, Pattern};
 use crate::quirks::{Quirk, Quirks};
 
 /// The quirks of a file ModPlug Tracker made: it wrote XM and IT files
@@ -125,6 +125,15 @@ fn load_nested(data: &[u8], nesting_left: usize) -> Result<Module> {
     load_plain(data)
 }
 
+/// Gives the orders that name a pattern the file lacks an empty one, which is
+/// what their trackers play there.
+fn add_missing_patterns(module: &mut Module) {
+    let last = module.orders.iter().filter(|&&order| order < ORDER_SKIP).max().map_or(0, |&order| order as usize);
+    for _ in module.patterns.len()..=last.min(255) {
+        module.patterns.push(Pattern { rows: 64, cells: vec![Cell::default(); 64 * module.channels] });
+    }
+}
+
 /// Tries each format loader. Formats with a signature are tried first;
 /// MOD, which may have none, is last.
 fn load_plain(data: &[u8]) -> Result<Module> {
@@ -167,10 +176,36 @@ fn load_plain(data: &[u8]) -> Result<Module> {
             Err(LoadError::NotThisFormat) => continue,
             Ok(mut module) => {
                 settle_quirks(&mut module);
+                if crate::player::plays_missing_patterns(&module) {
+                    add_missing_patterns(&mut module);
+                }
                 return Ok(module);
             }
             result => return result,
         }
     }
     Err(LoadError::NotThisFormat)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_patterns_are_empty_or_passed_over() {
+        let length = |tracker: &str| {
+            let mut module = Module::new(Format::Xm);
+            module.tracker = tracker.to_string();
+            module.channels = 1;
+            module.channel_settings = vec![Default::default()];
+            module.patterns = vec![Pattern { rows: 64, cells: vec![Cell::default(); 64] }];
+            module.orders = vec![0, 3, 0];
+            if crate::player::plays_missing_patterns(&module) {
+                add_missing_patterns(&mut module);
+            }
+            module.patterns.len()
+        };
+        assert_eq!(length("FastTracker v2.00"), 4);
+        assert_eq!(length("OpenMPT 1.31"), 1);
+    }
 }

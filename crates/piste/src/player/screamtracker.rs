@@ -11,7 +11,7 @@ use super::effects::decode;
 use super::voice::Voice;
 use super::Player;
 use crate::mixer::FRAC_BITS;
-use crate::module::{Cell, Format, Module, NOTE_CUT, NOTE_OFF, VolCmd};
+use crate::module::{ORDER_END, ORDER_SKIP, Cell, Format, Module, NOTE_CUT, NOTE_OFF, VolCmd};
 use crate::song::Song;
 
 /// The parameter an effect letter goes by in a cell.
@@ -94,9 +94,118 @@ const SINE: [i32; 32] = [
     0xF4, 0xEB, 0xE0, 0xD4, 0xC5, 0xB4, 0xA1, 0x8D, 0x78, 0x61, 0x4A, 0x31, 0x18,
 ];
 
-/// Whether Scream Tracker itself saved the song.
+/// Where the song goes next, as Scream Tracker keeps it: one loop for all
+/// the channels, and a jump or break that waits until no loop is counting.
+/// A row delay goes through the end of the row once for each repeat, from
+/// the row it had already gone on to, so what the row asks for is done
+/// again from there.
+#[derive(Clone, Debug)]
+pub(super) struct Flow {
+    order: usize,
+    row: i32,
+    /// The loop's first row, -1 where none has been given.
+    loop_start: i32,
+    loop_count: u8,
+    loop_jump: Option<i32>,
+    leaving: Leaving,
+    to_order: Option<usize>,
+    to_row: i32,
+    /// How far the count of rows is ahead of the row being read, which
+    /// lasts until the pattern is looked up anew.
+    ahead: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Leaving {
+    No,
+    Pattern,
+    /// `BFF`, which was meant to end the song.
+    Song,
+}
+
+impl Default for Flow {
+    fn default() -> Flow {
+        Flow {
+            order: 0,
+            row: 0,
+            loop_start: 0,
+            loop_count: 0,
+            loop_jump: None,
+            leaving: Leaving::No,
+            to_order: None,
+            to_row: 0,
+            ahead: 0,
+        }
+    }
+}
+
+impl Flow {
+    pub fn enter(&mut self, order: usize, row: usize) {
+        (self.order, self.row) = (order, row as i32 + self.ahead);
+    }
+
+    pub fn repeat(&mut self) {
+        self.row -= 1;
+    }
+
+    /// What tells one passing over a row from another, if anything does.
+    pub fn state(&self) -> Option<u64> {
+        (self.loop_count != 0 || self.leaving != Leaving::No)
+            .then(|| self.loop_count as u64 | (self.leaving as u64) << 8 | (self.to_row as u64) << 16)
+    }
+
+    fn jump(&mut self, order: u8) {
+        if order == 0xFF {
+            self.leaving = Leaving::Song;
+        } else {
+            (self.leaving, self.to_order) = (Leaving::Pattern, Some(order as usize));
+        }
+    }
+
+    fn row_break(&mut self, row: u8) {
+        // The row is in decimal, and can be past the pattern's end: one
+        // empty row is played there.
+        let (tens, units) = (row >> 4, row & 15);
+        if tens <= 9 && units <= 9 {
+            (self.leaving, self.to_row) = (Leaving::Pattern, (tens * 10 + units) as i32);
+        }
+    }
+
+    fn pattern_loop(&mut self, count: u8) {
+        if count == 0 {
+            self.loop_start = self.row;
+            return;
+        }
+        if self.loop_count == 0 {
+            self.loop_count = count + 1;
+            self.loop_start = self.loop_start.max(0);
+        }
+        self.loop_count -= 1;
+        if self.loop_count > 0 {
+            self.loop_jump = (self.loop_start >= 0).then_some(self.loop_start);
+        } else {
+            self.loop_start = self.row + 1;
+        }
+    }
+
+    fn next_pattern(&mut self, orders: &[u16]) {
+        let at = |order: usize| orders.get(order).copied().unwrap_or(ORDER_END);
+        while at(self.order) == ORDER_SKIP {
+            self.order += 1;
+        }
+        // (Only a repeated row gets past the end of the list this way.)
+        self.order = self.to_order.take().unwrap_or(if at(self.order) == ORDER_END { 1 } else { self.order + 1 });
+        self.row = std::mem::take(&mut self.to_row);
+        self.loop_start = -1;
+        self.loop_jump = None;
+        self.ahead = 0;
+    }
+}
+
+/// Whether Scream Tracker 3 itself saved the song. (Scream Tracker 2's songs
+/// borrow the S3M rules but had another player.)
 pub(super) fn made(module: &Module) -> bool {
-    module.format == Format::S3m && module.tracker.starts_with("Scream Tracker")
+    module.format == Format::S3m && matches!(module.type_name.as_str(), "s3m" | "mo3") && module.tracker.starts_with("Scream Tracker")
 }
 
 /// A note's period at a sample's speed, in whole numbers. Scream Tracker
@@ -171,6 +280,32 @@ fn retriggered(volume: i32, how: u8) -> i32 {
 }
 
 impl Player {
+    /// The end of the row, or of one of its repeats: settles what follows.
+    pub(super) fn scream_next(&mut self, module: &Module) {
+        let flow = &mut self.scream_flow;
+        flow.row += 1;
+        if let Some(row) = flow.loop_jump.take() {
+            flow.row = row;
+            flow.ahead = 0;
+        }
+        self.fine_delay = 0;
+        let leaves = |flow: &Flow| flow.row >= 64 || (flow.loop_count == 0 && flow.leaving != Leaving::No);
+        if leaves(flow) && flow.leaving == Leaving::Song {
+            // The song goes on: the row lasts a tick longer and is counted
+            // twice.
+            flow.leaving = Leaving::No;
+            flow.row += 1;
+            flow.ahead += 1;
+            self.fine_delay = 1;
+        }
+        if leaves(flow) {
+            flow.leaving = Leaving::No;
+            flow.next_pattern(&module.orders);
+            self.broke = true;
+        }
+        (self.next_order, self.next_row) = (flow.order, (flow.row - flow.ahead).max(0) as usize);
+    }
+
     /// Takes a channel's cell at the start of a row.
     pub(super) fn scream_row(&mut self, song: &Song, channel: usize, cell: Cell) {
         self.scream_catch_up(channel);
@@ -244,12 +379,15 @@ impl Player {
                     4 => state.tremolo_wave = value & 7,
                     0xC => state.st3.cut = value,
                     0xD => state.st3.delay = value,
-                    8 | 0xA | 0xB | 0xE => self.first_tick(song, channel),
+                    0xB => self.scream_flow.pattern_loop(value),
+                    8 | 0xA | 0xE => self.first_tick(song, channel),
                     _ => {}
                 }
             }
-            // Speed, jumps and tempo are the song's.
-            1..=3 | 20 => self.first_tick(song, channel),
+            2 => self.scream_flow.jump(parameter),
+            3 => self.scream_flow.row_break(parameter),
+            // Speed and tempo are the song's.
+            1 | 20 => self.first_tick(song, channel),
             _ => {}
         }
         self.scream_settle(song, channel);

@@ -520,6 +520,7 @@ impl Player {
         let rule = self.slides(module);
         let row = self.row;
         let fx = self.channels[channel].fx;
+        let protracker = super::protracker::orders(module, self.quirks);
         let stopped = self.st3_stopped(module, channel);
         let state = &mut self.channels[channel];
 
@@ -561,6 +562,10 @@ impl Player {
                     self.tempo_fraction = 0;
                 }
             }
+            // (A row delay's repeats leave these out.)
+            Fx::Jump(_) | Fx::Break(_) if protracker && self.pass > 0 => {}
+            Fx::Jump(p) if protracker => self.protracker_flow.jump(p),
+            Fx::Break(p) if protracker => self.protracker_flow.row_break(p),
             Fx::Jump(p) => {
                 self.jump_order = Some(p as usize);
                 self.next_start_row = 0;
@@ -689,6 +694,9 @@ impl Player {
             Fx::VibratoWave(p) => state.vibrato_wave = p,
             Fx::TremoloWave(p) => state.tremolo_wave = p,
             Fx::PanbrelloWave(p) => state.panbrello_wave = p,
+            Fx::PatternLoop(count) if protracker => {
+                self.protracker_flow.pattern_loop(count, &mut state.loop_row, &mut state.loop_count);
+            }
             Fx::PatternLoop(count) => {
                 // Scream Tracker keeps one loop for the whole song, not one
                 // a channel.

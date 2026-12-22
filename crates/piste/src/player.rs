@@ -11,6 +11,7 @@ mod echo;
 mod effects;
 mod fasttracker;
 mod impulse;
+mod protracker;
 mod screamtracker;
 mod synth;
 mod ultrasound;
@@ -283,7 +284,9 @@ pub struct Player {
     order: usize,
     row: usize,
     pattern: usize,
+    /// The tick to play next, and the one last played.
     tick: u32,
+    tick_heard: u32,
     speed: u32,
     tempo: u32,
     /// What the tempo has beyond its whole number, in ten-thousandths.
@@ -304,6 +307,10 @@ pub struct Player {
     jump_order: Option<usize>,
     break_row: Option<usize>,
     loop_jump: Option<usize>,
+    /// Where a song Scream Tracker saved goes next.
+    scream_flow: screamtracker::Flow,
+    /// The same for one that plays as ProTracker does.
+    protracker_flow: protracker::Flow,
     /// Where the row after this one is, as things stand.
     next_order: usize,
     next_row: usize,
@@ -311,8 +318,6 @@ pub struct Player {
     broke: bool,
     /// FastTracker: the row the next pattern starts on, after `E60`.
     next_start_row: usize,
-    /// ProTracker: the next row is passed over without being played.
-    skip_row: bool,
     /// Rows already played, a bit per row and a word list per order.
     visited: Vec<Vec<u64>>,
     /// The pattern-loop states in which rows inside loops were played.
@@ -435,6 +440,12 @@ fn protracker_period(key: i32, finetune: i8, own: bool) -> i32 {
     }
 }
 
+/// Whether the song's own tracker plays an order naming a pattern the file
+/// lacks as an empty one. (OpenMPT and ModPlug Tracker pass over it.)
+pub(crate) fn plays_missing_patterns(module: &Module) -> bool {
+    fasttracker::exactly(module) || impulse::exactly(module) || screamtracker::made(module)
+}
+
 impl Player {
     /// ProTracker writes the channel's period out on most ticks: not on
     /// an `E` command's, nor on a first tick's `9`, `B`, `C`, `D` or `F`, nor
@@ -483,13 +494,15 @@ impl Player {
             jump_order: None,
             break_row: None,
             loop_jump: None,
+            scream_flow: Default::default(),
+            protracker_flow: Default::default(),
             next_order: 0,
             next_row: 0,
             broke: false,
             next_start_row: 0,
-            skip_row: false,
             visited: Vec::new(),
             loop_states: Default::default(),
+            tick_heard: 0,
             ended: false,
             row_started: false,
             row_done: false,
@@ -594,9 +607,10 @@ impl Player {
         self.row
     }
 
-    /// The tick within the row, from 0.
+    /// The tick within the row, from 0. A row delay plays the row's ticks
+    /// over again.
     pub fn tick(&self) -> u32 {
-        self.tick
+        self.tick_heard
     }
 
     /// The song's global volume now, 0.0..=1.0.
@@ -754,11 +768,12 @@ impl Player {
         self.jump_order = None;
         self.break_row = None;
         self.loop_jump = None;
+        self.scream_flow = Default::default();
         self.broke = false;
         self.next_start_row = 0;
-        self.skip_row = false;
         self.loop_states.clear();
         self.ended = false;
+        self.tick_heard = 0;
         self.row_started = false;
         self.row_done = false;
         self.frames_left = 0;
@@ -825,7 +840,8 @@ impl Player {
                 Some(ORDER_END) | None => return false,
                 Some(pattern) if (pattern as usize) < module.patterns.len() => {
                     self.pattern = pattern as usize;
-                    if self.row >= module.patterns[self.pattern].rows {
+                    // (Scream Tracker can break to a row past the end.)
+                    if self.row >= module.patterns[self.pattern].rows && !screamtracker::made(module) {
                         self.row = 0;
                     }
                     return true;
@@ -1082,6 +1098,7 @@ impl Player {
             self.jump_order = None;
             self.break_row = None;
             self.loop_jump = None;
+            self.scream_flow.repeat();
             for channel in 0..self.channels.len() {
                 self.channel_again(&song, channel);
             }
@@ -1113,6 +1130,7 @@ impl Player {
         };
         self.seconds += frames / self.rate as f64 * self.tempo_factor;
 
+        self.tick_heard = self.tick;
         self.tick += 1;
         if self.tick >= self.speed + self.fine_delay {
             self.tick = 0;
@@ -1181,17 +1199,18 @@ impl Player {
     /// The pattern-loop state a row is being played in: 0 outside any loop.
     fn loop_state(&self) -> u64 {
         let mut hash = 0xCBF2_9CE4_8422_2325u64;
-        let mut looping = self.skip_row;
+        let mut looping = false;
         let mut feed = |byte: u64| hash = (hash ^ byte).wrapping_mul(0x0000_0100_0000_01B3);
-        if self.skip_row {
-            feed(0xFF);
-        }
         for (index, channel) in self.channels.iter().enumerate() {
             if channel.loop_count != 0 {
                 looping = true;
                 feed(index as u64);
                 feed(channel.loop_count as u64);
             }
+        }
+        if let Some(state) = self.scream_flow.state() {
+            looping = true;
+            hash = (hash ^ state).wrapping_mul(0x0000_0100_0000_01B3);
         }
         if looping { hash | 1 } else { 0 }
     }
@@ -1242,70 +1261,57 @@ impl Player {
     /// Returns false when the song is over.
     fn begin_row(&mut self, module: &Module) -> bool {
         let song = self.song.clone();
-        // Bounded: a row passed over is followed by one that is played.
-        for _ in 0..4 {
-            // Off the end of the order list the song starts over; having
-            // been there before is what ends it.
-            if !self.settle_order(module) && !self.song_end(module) {
+        // Off the end of the order list the song starts over; having
+        // been there before is what ends it.
+        if !self.settle_order(module) && !self.song_end(module) {
+            return false;
+        }
+        if self.visit() {
+            if !self.repeat {
                 return false;
             }
-            if self.visit() {
-                if !self.repeat {
-                    return false;
-                }
-                self.forget_visits();
-                self.visit();
-            }
-
-            // Where the song goes from here unless an effect says otherwise.
-            self.next_order = self.order;
-            self.next_row = self.row + 1;
-            if self.next_row >= module.patterns[self.pattern].rows {
-                self.next_order = self.order + 1;
-                self.next_row = 0;
-                // FastTracker starts the next pattern on the row of the last
-                // `E60`, unless a jump or break came between.
-                if self.quirks.has(Quirk::LoopRestartsNextPattern) {
-                    self.next_row = std::mem::take(&mut self.next_start_row);
-                }
-            }
-            self.broke = false;
-            self.tick = 0;
-            self.pass = 0;
-            self.pattern_delay = 0;
-            self.fine_delay = 0;
-            self.jump_order = None;
-            self.break_row = None;
-            self.loop_jump = None;
-
-            let pattern = &module.patterns[self.pattern];
-            if std::mem::take(&mut self.skip_row) {
-                // The row's cells are taken in but nothing in them happens.
-                for channel in 0..self.channels.len() {
-                    let cell = pattern.cells.get(self.row * module.channels + channel).copied().unwrap_or_default();
-                    self.channels[channel].cell = cell;
-                    self.channels[channel].fx = Fx::None;
-                    self.channels[channel].delay = 0;
-                }
-                self.finish_row(module);
-                continue;
-            }
-            self.row_started = true;
-            self.rows_begun += 1;
-            self.row_frames = 0;
-            let mut latch = GlobalLatch::new(self.latches_global(module));
-            for channel in 0..self.channels.len() {
-                let cell = pattern.cells.get(self.row * module.channels + channel).copied().unwrap_or_default();
-                let before = self.global_volume;
-                self.channel_row(&song, channel, cell);
-                let set = matches!(self.channels[channel].fx, Fx::GlobalVolume(_));
-                latch.after(self, &song, channel, before, set);
-            }
-            latch.finish(self);
-            self.decide_next(module);
-            return true;
+            self.forget_visits();
+            self.visit();
         }
-        false
+
+        // Where the song goes from here unless an effect says otherwise.
+        self.next_order = self.order;
+        self.next_row = self.row + 1;
+        if self.next_row >= module.patterns[self.pattern].rows {
+            self.next_order = self.order + 1;
+            self.next_row = 0;
+            // FastTracker starts the next pattern on the row of the last
+            // `E60`, unless a jump or break came between.
+            if self.quirks.has(Quirk::LoopRestartsNextPattern) {
+                self.next_row = std::mem::take(&mut self.next_start_row);
+            }
+        }
+        self.broke = false;
+        self.tick = 0;
+        self.pass = 0;
+        self.pattern_delay = 0;
+        self.fine_delay = 0;
+        self.jump_order = None;
+        self.break_row = None;
+        self.loop_jump = None;
+        self.scream_flow.enter(self.order, self.row);
+        self.protracker_flow = protracker::Flow::enter(self.order, self.row);
+
+        let pattern = &module.patterns[self.pattern];
+        self.row_started = true;
+        self.rows_begun += 1;
+        self.row_frames = 0;
+        let mut latch = GlobalLatch::new(self.latches_global(module));
+        for channel in 0..self.channels.len() {
+            let cell = pattern.cells.get(self.row * module.channels + channel).copied().unwrap_or_default();
+            let before = self.global_volume;
+            self.channel_row(&song, channel, cell);
+            let set = matches!(self.channels[channel].fx, Fx::GlobalVolume(_));
+            latch.after(self, &song, channel, before, set);
+        }
+        latch.finish(self);
+        self.decide_next(module);
+        true
     }
 
     /// The song ran off the end of the order list. Returns true when it
@@ -1327,6 +1333,12 @@ impl Player {
     /// Settles which row follows this one from the jumps, breaks and loops
     /// its effects asked for. Trackers disagree on who wins.
     fn decide_next(&mut self, module: &Module) {
+        if screamtracker::made(module) {
+            return self.scream_next(module);
+        }
+        if protracker::orders(module, self.quirks) {
+            return self.protracker_next(module);
+        }
         let format = module.format;
         let (looping, breaking, jumping) =
             (self.loop_jump.is_some(), self.break_row.is_some(), self.jump_order.is_some());
@@ -1350,15 +1362,24 @@ impl Player {
             }
             self.next_order = order;
             self.next_row = self.break_row.unwrap_or(0);
+            // FastTracker is there while the delay lasts, and on the row after
+            // by the end of it.
+            if self.pattern_delay > 1 && fasttracker::exactly(module) {
+                self.next_row += 1;
+                let pattern = module.orders.get(order).and_then(|&pattern| module.patterns.get(pattern as usize));
+                if self.next_row >= pattern.map_or(64, |pattern| pattern.rows) {
+                    (self.next_order, self.next_row) = (order + 1, 0);
+                }
+            }
         } else if let Some(row) = self.loop_jump {
             self.next_order = self.order;
             self.next_row = row;
             // With a row delay beside it, the loop comes back a row late.
-            if self.pattern_delay != 0 && self.quirks.has(Quirk::LoopAfterDelaySkipsRow) {
+            if self.pattern_delay > 1 && self.quirks.has(Quirk::LoopAfterDelaySkipsRow) {
                 self.next_row += 1;
             }
             // A loop start carried over from a longer pattern.
-            if row >= module.patterns[self.pattern].rows {
+            if self.next_row >= module.patterns[self.pattern].rows {
                 self.next_order = self.order + 1;
                 self.next_row = 0;
             }
@@ -1369,8 +1390,6 @@ impl Player {
     fn finish_row(&mut self, module: &Module) {
         self.row_started = false;
         self.tick = 0;
-        // ProTracker: a row delay beside a break passes over the row broken to.
-        self.skip_row = self.quirks.has(Quirk::DelayBreakSkipsRow) && self.pattern_delay > 1 && self.broke;
         if (self.next_row == 0 || self.broke) && module.format == Format::S3m {
             for channel in &mut self.channels {
                 channel.loop_row = 0;
@@ -2833,6 +2852,7 @@ mod tests {
         let mut player = Player::new(song, 48_000);
         player.render_interleaved_i16(&mut [0; 600]);
         let voice = player.channel_voice(0).unwrap();
+        assert_eq!((player.row(), player.tick()), (0, 0));
         assert_eq!((voice.note, voice.sample, voice.volume, voice.pan), (61, 0, 1.0, 0.0));
         assert!((voice.rate - 8363.0).abs() < 1.0 && player.channel_voice(1).is_none());
     }
@@ -4724,6 +4744,65 @@ mod tests {
         assert!(left[..300].iter().any(|&sample| sample != 0.0));
         assert!(left[row..row * 2].iter().all(|&sample| sample == 0.0));
         assert!(left[row * 3..row * 3 + 300].iter().any(|&sample| sample != 0.0));
+    }
+
+    /// The rows played, from cells `(row, channel, effect, parameter)` of
+    /// the first of two patterns of 64 rows.
+    fn rows_played(format: Format, tracker: &str, cells: &[(usize, usize, u8, u8)], count: usize) -> Vec<(usize, usize)> {
+        let mut module = module(format, vec![Cell::default()]);
+        (module.type_name, module.tracker) = (match format { Format::S3m => "s3m", Format::Mod => "mod", _ => "xm" }.into(), tracker.into());
+        (module.channels, module.channel_settings) = (2, vec![Default::default(); 2]);
+        module.initial_speed = 2;
+        let mut first = vec![Cell::default(); 128];
+        for &(row, channel, command, param) in cells {
+            first[row * 2 + channel] = effect(command, param);
+        }
+        module.patterns = vec![Pattern { rows: 64, cells: first }, Pattern { rows: 64, cells: vec![Cell::default(); 128] }];
+        module.orders = vec![0, 1];
+        let mut player = Player::new(Song::new(module), 48_000);
+        let mut rows = Vec::new();
+        while rows.len() < count && player.skip_tick() != 0 {
+            if player.tick() == 0 {
+                rows.push((player.order(), player.row()));
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn scream_tracker_breaks_wait_for_its_one_loop() {
+        let rows = |cells: &[_], count| rows_played(Format::S3m, "Scream Tracker 3.20 - 3.21 (SB)", cells, count);
+        // SB1 with a break beside it: only once the loop is done.
+        assert_eq!(rows(&[(1, 0, 19, 0xB1), (1, 1, 3, 0x05)], 5), [(0, 0), (0, 1), (0, 0), (0, 1), (1, 5)]);
+        // A break to row 70 plays one row there.
+        assert_eq!(rows(&[(0, 0, 3, 0x70)], 2), [(0, 0), (1, 70)]);
+        // A break beside a row delay happens again with the repeat, from
+        // the order it had gone on to: past the end here, and round.
+        assert_eq!(rows(&[(0, 0, 3, 0x05), (0, 1, 19, 0xE1)], 2), [(0, 0), (0, 0)]);
+    }
+
+    #[test]
+    fn fasttracker_skips_a_row_after_a_delay_beside_a_break() {
+        let rows = |delay| rows_played(Format::Xm, "FastTracker v2.00", &[(0, 0, 13, 5), (0, 1, 14, delay)], 4);
+        let after = |delay| rows(delay).into_iter().find(|&(order, _)| order == 1);
+        assert_eq!(after(0xE0), Some((1, 5)));
+        assert_eq!(after(0xE2), Some((1, 6)));
+        let looped = |delay| rows_played(Format::Xm, "FastTracker v2.00", &[(1, 0, 14, 0x61), (1, 1, 14, delay)], 5);
+        assert_eq!(looped(0xE0)[2], (0, 0));
+        assert_eq!(looped(0xE1)[3], (0, 1));
+    }
+
+    #[test]
+    fn protracker_moves_on_before_a_row_delay_repeats() {
+        let rows = |cells: &[_], count| rows_played(Format::Mod, "ProTracker or compatible", cells, count);
+        // D05 and EE1: row 5 is passed over.
+        assert_eq!(rows(&[(0, 0, 13, 5), (0, 1, 14, 0xE1)], 3), [(0, 0), (0, 0), (1, 6)]);
+        // E63 beside EE1 counts on the repeat too, so the loop is
+        // never done: the third time round is the first again, the end.
+        let played = rows(&[(2, 0, 14, 0x63), (2, 1, 14, 0xE1)], 9);
+        assert_eq!((played[4], played.len()), ((0, 0), 8));
+        // A jump beside a loop goes to the loop's row.
+        assert_eq!(rows(&[(2, 0, 14, 0x60), (3, 0, 11, 1), (3, 1, 14, 0x61)], 5)[4], (1, 0));
     }
 
     #[test]
