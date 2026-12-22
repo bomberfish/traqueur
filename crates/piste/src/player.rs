@@ -139,6 +139,21 @@ struct Channel {
     /// The vibrato wave's last reading, held through "old effects" first
     /// ticks.
     vibrato_last: i32,
+    /// Impulse Tracker: the last value tremolo read, the step of the last
+    /// volume slide that had one, and whether a slide runs on this row.
+    tremolo_last: i32,
+    slide_step: i32,
+    slide_runs: bool,
+    /// Impulse Tracker: the last glide with a speed went up.
+    glide_up: bool,
+    /// Impulse Tracker: the note that sounds as it is remembered, after a
+    /// glide the one the instrument's keymap gave.
+    sounding_note: u8,
+    /// Impulse Tracker: the last tick's tremolo changed the volume.
+    tremolo_bent: bool,
+    /// Impulse Tracker, without instruments: the panning that `Pxy` and
+    /// `Yxy` count from, where a note brought its sample's.
+    pan_base: Option<i32>,
     tremolo_delta: i32,
     panbrello_delta: i32,
     arpeggio_semitones: i32,
@@ -2199,6 +2214,7 @@ impl Player {
         let global = self.global_volume as f32 / 128.0;
         let latching = self.latches_global(module);
         let separation = self.separation * module.pan_separation as f32 / 128.0;
+        let impulse = impulse::exactly(module) && self.hertz(module);
         for index in 0..self.voices.len() {
             if !self.voices[index].active {
                 if module.format == Format::Xm && index < self.channels.len() {
@@ -2226,6 +2242,7 @@ impl Player {
             // FastTracker 2's panning envelope, in 8.8 fixed point.
             let mut ft2_pan: Option<i32> = None;
             let mut pitch_semitones = 0.0f64;
+            let mut pitch_slide = 0;
             let mut filter_scale = 1.0f32;
             // Where envelopes stand still on a row's first tick, they are
             // read all the same, and put back where they were.
@@ -2274,9 +2291,9 @@ impl Player {
                 }
                 if runs(&instrument.panning_envelope, voice.panning_envelope_on) {
                     let (value, _) = voice.panning_envelope.step(&instrument.panning_envelope, released, fasttracker);
-                    envelope_pan = (value - 32.0) as i32;
+                    envelope_pan = if impulse { (value - 32.0).floor() as i32 } else { (value - 32.0) as i32 };
                 } else if let Some(value) = paused(&instrument.panning_envelope, &voice.panning_envelope) {
-                    envelope_pan = (value - 32.0) as i32;
+                    envelope_pan = if impulse { (value - 32.0).floor() as i32 } else { (value - 32.0) as i32 };
                 }
                 let pitch = if runs(&instrument.pitch_envelope, voice.pitch_envelope_on) {
                     Some(voice.pitch_envelope.step(&instrument.pitch_envelope, released, fasttracker).0)
@@ -2288,6 +2305,8 @@ impl Player {
                         filter_scale = value / 64.0;
                     } else {
                         pitch_semitones = (value as f64 - 32.0) * 0.5;
+                        // In sixty-fourths of a semitone, rounded down.
+                        pitch_slide = (((value - 32.0) * 256.0) as i32) >> 3;
                     }
                 }
                 if voice.fading && !fasttracker {
@@ -2315,12 +2334,19 @@ impl Player {
             if voice.arpeggio != 0 {
                 period = self.transpose(module, period, voice.arpeggio as f64);
             }
-            if pitch_semitones != 0.0 {
+            if impulse {
+                // The envelope and the automatic vibrato are both slides, by
+                // Impulse Tracker's own tables and on whole hertz.
+                let mut pitch = period.ceil().clamp(-i32::MAX as f64, -1.0) as i32;
+                pitch = crate::tables::hertz_linear_slide(pitch, pitch_slide);
+                pitch = crate::tables::hertz_linear_slide(pitch, voice.auto_vibrato_impulse(sample, &mut self.impulse_seed));
+                period = pitch as f64;
+            } else if pitch_semitones != 0.0 {
                 period = self.transpose(module, period, pitch_semitones);
             }
             // Automatic vibrato bends by a musical interval whichever way
             // the song counts its periods.
-            let vibrato = voice.auto_vibrato(module.format, sample);
+            let vibrato = if impulse { 0.0 } else { voice.auto_vibrato(module.format, sample) };
             if vibrato != 0.0 {
                 // (FastTracker's is a plain addition to the period.)
                 period = if module.format == Format::Xm { period + vibrato } else { self.transpose(module, period, -vibrato / 64.0) };
@@ -2373,7 +2399,8 @@ impl Player {
                 // Impulse Tracker's mixers step through a sample in
                 // sixteenths of sixteen bits, from a frequency in whole
                 // hertz: over a long note the small shortfall adds up.
-                let hertz = frequency.clamp(0.0, (self.rate as f64) * 1024.0) as u64;
+                let highest = if impulse { impulse::TOP_HERTZ } else { self.rate as f64 * 1024.0 };
+                let hertz = frequency.clamp(0.0, highest) as u64;
                 ((hertz << 16) / self.rate as u64) << (FRAC_BITS - 16)
             } else {
                 (step * (1u64 << FRAC_BITS) as f64) as u64
@@ -2453,7 +2480,12 @@ impl Player {
                 let add = ((envelope * (room << 3)) >> 16) as i8 as i32;
                 pan = (pan + add) as u8 as i32;
             }
-            if envelope_pan != 0 {
+            if envelope_pan != 0 && impulse {
+                // In sixty-fourths, rounded down.
+                let sixth = pan.min(255) / 4 + (pan == 255) as i32;
+                let room = 32 - (sixth - 32).abs();
+                pan = (pan + ((room * envelope_pan) >> 5) * 4).clamp(0, 255);
+            } else if envelope_pan != 0 {
                 let room = if pan >= 128 { 256 - pan } else { pan };
                 pan = (pan + envelope_pan * room / 32).clamp(0, 255);
             }
@@ -3796,6 +3828,72 @@ mod tests {
     }
 
     #[test]
+    fn impulse_tracker_keeps_the_last_slides_step() {
+        // D01, then K23: two digits that mean nothing together slide on by
+        // the step before. (Speed 6: five ticks a row.)
+        let volumes = |second: Cell| {
+            let mut player = Player::new(Song::new(module(Format::It, vec![note(61), effect(4, 0x01), second])), 48_000);
+            run(&mut player, 12);
+            let before = player.channels[0].volume;
+            run(&mut player, 6);
+            (before, player.channels[0].volume)
+        };
+        assert_eq!(volumes(effect(11, 0x23)), (59, 54));
+        assert_eq!(volumes(effect(4, 0x23)), (59, 59));
+    }
+
+    #[test]
+    fn impulse_tracker_ignores_a_gliding_slide_where_nothing_sounds() {
+        // L00 beside a first note: not a sound. G00 plays it.
+        let sounds = |glide: u8| {
+            let cells = vec![Cell { effect: glide, ..note(61) }];
+            let mut player = Player::new(Song::new(module(Format::It, cells)), 48_000);
+            run(&mut player, 3);
+            player.sounding(0)
+        };
+        assert!(!sounds(12));
+        assert!(sounds(7));
+    }
+
+    #[test]
+    fn impulse_tracker_doubles_full_volume_into_silence() {
+        // Q?F doubles: 32 becomes 64, and 64 a negative byte.
+        let volume = |volume: u8| {
+            let cells = vec![Cell { vol_cmd: VolCmd::Volume, vol: volume, ..note(61) }, effect(17, 0xF1)];
+            let mut player = Player::new(Song::new(module(Format::It, cells)), 48_000);
+            run(&mut player, 6);
+            let before = player.channels[0].volume;
+            // The first it changes to.
+            (0..6).map(|_| { run(&mut player, 1); player.channels[0].volume }).find(|now| *now != before)
+        };
+        assert_eq!(volume(64), Some(0));
+        assert_eq!(volume(16), Some(32));
+    }
+
+    #[test]
+    fn impulse_tracker_replays_a_number_after_a_glide_only_where_the_keymap_transposes() {
+        use crate::module::Instrument;
+        // C-5, G to D-5, then the number alone.
+        let restarts = |up: u8| {
+            let cells = vec![note(61), Cell { note: 63, effect: 7, param: 1, ..Cell::default() }, Cell { instrument: 1, ..Cell::default() }];
+            let mut module = module(Format::It, cells);
+            module.use_instruments = true;
+            let mut instrument = Instrument::default();
+            for (key, entry) in instrument.keymap.iter_mut().enumerate() {
+                *entry = ((key as u8 + 1 + up).min(120), 1);
+            }
+            module.instruments.push(instrument);
+            let mut player = Player::new(Song::new(module), 48_000);
+            run(&mut player, 12);
+            let before = player.channels[0].period;
+            run(&mut player, 1);
+            before != player.channels[0].period
+        };
+        assert!(!restarts(0));
+        assert!(restarts(12));
+    }
+
+    #[test]
     fn digibooster_glides_on_the_first_tick_and_slides_at_speed_one() {
         // G20 to C-6: one step on the row's first tick with the setting.
         let glide = |first_tick_glide: bool| {
@@ -3816,6 +3914,7 @@ mod tests {
         let slides = |slides_at_speed_one: bool| {
             let cells = vec![Cell { effect: 1, param: 1, ..note(61) }, effect(6, 0x10), effect(4, 0x02)];
             let mut module = module(Format::It, cells);
+            module.type_name = "dbm".into();
             module.slides_at_speed_one = slides_at_speed_one;
             let mut player = Player::new(Song::new(module), 48_000);
             run(&mut player, 1);

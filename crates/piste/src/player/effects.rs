@@ -320,6 +320,7 @@ impl Player {
         let cell = if format == Format::It { self.impulse_cell(module, channel, cell) } else { cell };
         let state = &mut self.channels[channel];
         state.cell = cell;
+        state.tremolo_bent &= matches!(state.fx, Fx::Tremolo(_));
         state.vibrato_delta = 0;
         state.vibrato_split = 0;
         state.tremolo_delta = 0;
@@ -435,6 +436,11 @@ impl Player {
             if let Fx::Vibrato(p) = fx {
                 if p & 15 != 0 {
                     state.vibrato_depth = (p & 15) * 4;
+                }
+            }
+            if let Fx::Vibrato(p) | Fx::FineVibrato(p) = fx {
+                if p & 15 != 0 && module.old_effects && super::impulse::exactly(module) {
+                    state.vibrato_depth *= 2;
                 }
             }
             if cell.vol_cmd == VolCmd::VibratoDepth && cell.vol != 0 {
@@ -580,6 +586,7 @@ impl Player {
                 state.pan = p as i32;
                 state.surround = false;
                 state.restore_pan = None;
+                state.pan_base = None;
                 state.panbrello_hold = 0;
             }
             // The Sound Blaster Pro's sides are fixed, but for `SAx`: as
@@ -632,6 +639,9 @@ impl Player {
             Fx::FineVolUp(p) => state.volume = (state.volume + p as i32).min(64),
             Fx::FineVolDown(p) => state.volume = (state.volume - p as i32).max(0),
             Fx::TonePortaVol(_) | Fx::VibratoVol(_) if self.quirks.has(Quirk::NoCombinedSlidesOnFirstTick) => {}
+            Fx::VolSlide(_) | Fx::TonePortaVol(_) | Fx::VibratoVol(_) if format == Format::It && super::impulse::exactly(module) => {
+                self.start_slide(channel, fx);
+            }
             Fx::VolSlide(p) | Fx::TonePortaVol(p) | Fx::VibratoVol(p) => {
                 let step = match (format, p) {
                     // Impulse Tracker's slides by fifteen run on every
@@ -654,7 +664,11 @@ impl Player {
             }
             Fx::PanSlide(p) if scream => {
                 // The high nibble slides left in Impulse Tracker.
-                state.pan = (state.pan - slide(p, true, true, false) * 4).clamp(0, 255);
+                let step = slide(p, true, true, false);
+                if step != 0 {
+                    state.pan = state.pan_base.take().unwrap_or(state.pan);
+                }
+                state.pan = (state.pan - step * 4).clamp(0, 255);
             }
             // Impulse Tracker has four waveforms and takes any other
             // number for the first.
@@ -819,7 +833,10 @@ impl Player {
             Fx::Vibrato(_) | Fx::VibratoVol(_) if every_tick => self.vibrato(song, channel, false),
             Fx::FineVibrato(_) if every_tick => self.vibrato(song, channel, true),
             Fx::Tremolo(_) if every_tick => self.tremolo(song, channel),
-            Fx::Panbrello(_) if every_tick => self.panbrello_impulse(channel),
+            Fx::Panbrello(_) if every_tick => {
+                self.panbrello_base(channel);
+                self.panbrello_impulse(channel);
+            }
             Fx::MultiRetrigger(p) if scream => self.multi_retrigger(song, channel, p, 0),
             Fx::Tremor(p) if format == Format::It => self.tremor_impulse(song, channel, p, true),
             Fx::Tremor(p) if scream => self.tremor(song, channel, p),
@@ -836,6 +853,7 @@ impl Player {
         }
         if format == Format::It {
             self.panbrello_offset(channel);
+            self.aim_glide(channel);
         }
         if let Fx::Arpeggio(parameter) = fx {
             if module.arpeggio != Arpeggio::Family {
@@ -1085,6 +1103,15 @@ impl Player {
             self.vibrato(song, channel, false);
         }
 
+        let slides = match fx {
+            Fx::PortaUp(p) | Fx::PortaDown(p) => p != 0 && p < 0xE0,
+            Fx::TonePorta(_) | Fx::TonePortaVol(_) => self.channels[channel].has_target,
+            _ => false,
+        };
+        if slides && format == Format::It {
+            self.keep_bend(module, channel);
+        }
+
         // Scream Tracker's note slid down to nothing stays there.
         let stopped = self.st3_stopped(module, channel);
         let state = &mut self.channels[channel];
@@ -1104,8 +1131,16 @@ impl Player {
             Fx::TonePortaVol(p) => {
                 let amount = state.mem_tone_porta;
                 glide(state, amount, rule);
-                state.volume = (state.volume + slide(st3_priority(format, p), false, scream, fast)).clamp(0, 64);
+                if format == Format::It && super::impulse::exactly(module) {
+                    if amount == 0 {
+                        self.standing_glide(channel);
+                    }
+                    self.continue_slide(channel);
+                } else {
+                    state.volume = (state.volume + slide(st3_priority(format, p), false, scream, fast)).clamp(0, 64);
+                }
             }
+            Fx::VolSlide(_) | Fx::VibratoVol(_) if format == Format::It && super::impulse::exactly(module) => self.continue_slide(channel),
             Fx::VolSlide(p) | Fx::VibratoVol(p) => {
                 state.volume = (state.volume + slide(st3_priority(format, p), false, scream, fast)).clamp(0, 64);
             }
@@ -1119,6 +1154,9 @@ impl Player {
             }
             Fx::PanSlide(p) => {
                 let step = if scream { -slide(p, false, true, false) * 4 } else { slide(p, false, false, false) };
+                if p & 15 == 0 || p >> 4 == 0 {
+                    state.pan = state.pan_base.take().unwrap_or(state.pan);
+                }
                 state.pan = (state.pan + step).clamp(0, 255);
             }
             Fx::MegaArpeggio(p) => state.mega_arpeggio(p),
@@ -1203,6 +1241,7 @@ impl Player {
         }
         if format == Format::It {
             self.panbrello_offset(channel);
+            self.stop_beyond_top(module, channel);
         }
         let state = &self.channels[channel];
         if state.carried.is_some() && !gliding(state) && !matches!(fx, Fx::PortaUp(_) | Fx::PortaDown(_)) {

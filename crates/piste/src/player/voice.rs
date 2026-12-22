@@ -104,8 +104,9 @@ fn value_at_impulse(envelope: &Envelope, tick: u16) -> f32 {
         return b.value as f32;
     }
     let a = points[index - 1];
-    let along = (tick - a.tick) as f32 / (b.tick - a.tick).max(1) as f32;
-    a.value as f32 + (b.value as f32 - a.value as f32) * along
+    // Counted in 65536ths, by a step whose own remainder is dropped.
+    let step = ((b.value as i32 - a.value as i32) << 16) / (b.tick - a.tick).max(1) as i32;
+    (((a.value as i32) << 16) + step * (tick - a.tick) as i32) as f32 / 65536.0
 }
 
 /// An envelope's value at a tick, between the two points around it.
@@ -263,6 +264,27 @@ impl Voice {
             }
             _ => {}
         }
+    }
+
+    /// Impulse Tracker's automatic vibrato, as a slide in sixty-fourths of
+    /// a semitone: it moves on, then reads its wave.
+    pub fn auto_vibrato_impulse(&mut self, sample: &Sample, random: &mut u32) -> i32 {
+        let vibrato = sample.vibrato;
+        if vibrato.depth == 0 {
+            return 0;
+        }
+        self.vibrato_depth += vibrato.sweep as u32;
+        if self.vibrato_depth >> 8 > vibrato.depth as u32 {
+            self.vibrato_depth = (vibrato.depth as u32) << 8 | self.vibrato_depth & 0xFF;
+        }
+        if vibrato.rate == 0 {
+            return 0;
+        }
+        if vibrato.waveform & 3 != 3 {
+            self.vibrato_position = self.vibrato_position.wrapping_add(vibrato.rate);
+        }
+        let value = crate::tables::impulse_waveform(vibrato.waveform, self.vibrato_position, random);
+        (value * (self.vibrato_depth >> 8) as i32) >> 6
     }
 
     /// This tick's automatic vibrato, in sixty-fourths of a semitone;

@@ -20,6 +20,15 @@ use crate::quirks::Quirk;
 use crate::song::Song;
 use crate::tables::{digibooster_waveform, impulse_random, impulse_waveform, modplug_waveform};
 
+/// Whether the song plays by Impulse Tracker's rules to the letter, rather
+/// than as OpenMPT or ModPlug Tracker, which made it, understood them.
+/// (Schism Tracker's songs mean to be played as Impulse Tracker would.)
+pub(super) fn exactly(module: &Module) -> bool {
+    matches!(module.type_name.as_str(), "it" | "mo3")
+        && module.oscillator == Oscillator::Family
+        && !module.by_modplug() && !module.by_openmpt()
+}
+
 fn is_note(note: u8) -> bool {
     (1..=NOTE_MAX).contains(&note)
 }
@@ -59,6 +68,21 @@ impl Player {
     pub(super) fn impulse_cell(&mut self, module: &Module, channel: usize, cell: crate::module::Cell) -> crate::module::Cell {
         // A tremor mutes only on rows that have one.
         self.channels[channel].tremor_muted = false;
+        // `Lxy` does nothing at all where nothing sounds, not even play the
+        // note beside it, though that is remembered.
+        if cell.effect == 12 && exactly(module) && !self.sounding(channel) {
+            let state = &mut self.channels[channel];
+            recall(&mut state.mem_vol_slide, cell.param);
+            if cell.note != NOTE_NONE {
+                state.asked_note = cell.note;
+                state.last_note = cell.note;
+            }
+            if cell.instrument != 0 {
+                state.waiting_instrument = cell.instrument as usize;
+                state.seen_instrument = cell.instrument as usize;
+            }
+            return Default::default();
+        }
         if self.quirks.has(Quirk::ModPlugOscillators) {
             self.channels[channel].panbrello_hold = 0;
         }
@@ -87,6 +111,11 @@ impl Player {
         let glide = matches!(fx, Fx::TonePorta(_) | Fx::TonePortaVol(_)) || cell.vol_cmd == VolCmd::TonePorta;
         let mut note = cell.note;
         let mut number = cell.instrument as usize;
+        if exactly(module) && (matches!(fx, Fx::Vibrato(_)) && is_note(note) || matches!(fx, Fx::FineVibrato(_)) && note != NOTE_NONE) {
+            // Only a note beside a vibrato starts its wave over.
+            self.channels[channel].vibrato_position = 0;
+            self.channels[channel].vibrato_last = 0;
+        }
         // Whether a note was sounding as the row began: making way for a
         // new note does not change the answer.
         let playing = self.sounding(channel);
@@ -107,8 +136,11 @@ impl Player {
         let alone = note == NOTE_NONE && number != 0;
         if alone {
             // An instrument number on its own brings the default volume back.
+            // (The one that the last note asked for would play.)
+            let asked = self.channels[channel].asked_note;
+            let asked = if exactly(module) && instruments && is_note(asked) { self.sample_number(module, number, asked) } else { 0 };
             let state = &mut self.channels[channel];
-            let sample = if instruments { state.sample_number } else { number };
+            let sample = if asked != 0 { asked } else if instruments { state.sample_number } else { number };
             if let Some(sample) = module.samples.get(sample.wrapping_sub(1)) {
                 state.volume = sample.volume as i32;
             }
@@ -117,7 +149,7 @@ impl Player {
         // switches: with "old effects" when there is no portamento, with
         // "compatible Gxx" when there is.
         if instruments && number != 0 && !is_note(note) {
-            if (glide && module.compatible_gxx) || (!glide && module.old_effects) {
+            if (glide && module.compatible_gxx) || (!glide && module.old_effects && !(alone && exactly(module) && is_note(self.channels[channel].asked_note))) {
                 let voice = &mut self.voices[channel];
                 voice.reset_envelopes();
                 voice.fade = 65536;
@@ -128,9 +160,16 @@ impl Player {
             // ended, plays the channel's last note again.
             let ended = !playing;
             let state = &self.channels[channel];
-            let differs = if instruments { state.instrument != number } else { state.sample_number != number };
+            let mut differs = if instruments { state.instrument != number } else { state.sample_number != number };
+            if exactly(module) && !glide {
+                differs |= state.sounding_note != state.asked_note;
+            }
             if differs || ended {
-                note = state.pattern_note;
+                note = if exactly(module) { state.asked_note } else { state.pattern_note };
+            } else if !glide && exactly(module) {
+                // For the note that is playing, it is the volume and no more.
+                number = 0;
+                self.channels[channel].waiting_instrument = 0;
             }
         }
 
@@ -211,15 +250,21 @@ impl Player {
         }
 
         if note != NOTE_NONE {
-            let waiting = self.channels[channel].waiting_instrument;
+            let mut waiting = self.channels[channel].waiting_instrument;
+            if exactly(module) {
+                // A note without a number takes the last one named, whatever
+                // came of it; a glide's only follows what sounds.
+                let state = &self.channels[channel];
+                waiting = if glide && playing { 0 } else if waiting != 0 { waiting } else { state.seen_instrument };
+            }
             if number == 0 && waiting != 0 && is_note(note) {
                 // An instrument number that came earlier is taken up now,
                 // by the sample the note before this one would have played.
                 let state = &mut self.channels[channel];
-                if is_note(asked_before) {
+                if is_note(asked_before) && !exactly(module) {
                     state.asked_note = asked_before;
                 }
-                let nothing_yet = state.sample_number == 0 && state.instrument == 0;
+                let nothing_yet = state.sample_number == 0 && state.instrument == 0 && !exactly(module);
                 self.change_instrument(song, channel, waiting, glide, nothing_yet, playing);
                 let state = &mut self.channels[channel];
                 state.asked_note = note;
@@ -239,6 +284,7 @@ impl Player {
                 state.pan = (cell.vol as i32 * 4).min(255);
                 state.surround = false;
                 state.restore_pan = None;
+                state.pan_base = None;
                 state.panbrello_hold = 0;
                 self.voices[channel].pan_offset = 0;
             }
@@ -258,6 +304,20 @@ impl Player {
         }
         if cell.instrument != 0 {
             state.seen_instrument = cell.instrument as usize;
+        }
+        let raw = state.asked_note;
+        if !(glide && playing) {
+            if is_note(note) {
+                state.sounding_note = raw;
+            }
+        } else if instruments || cell.note != NOTE_NONE {
+            let named = module.instruments.get(state.seen_instrument.wrapping_sub(1));
+            state.sounding_note = match named {
+                Some(named) if instruments && is_note(raw) => named.keymap[raw as usize - 1].0,
+                _ => raw,
+            };
+        } else if cell.instrument != 0 && !module.compatible_gxx {
+            state.sounding_note = raw;
         }
     }
 
@@ -423,7 +483,7 @@ impl Player {
 
         if !self.quirks.has(Quirk::NotePanning) {
             // Elsewhere the instrument number brings its panning, to stay.
-            self.default_pan(channel, definition, module.samples.get(sample.wrapping_sub(1)));
+            self.default_pan(module, channel, definition, module.samples.get(sample.wrapping_sub(1)));
             self.channels[channel].restore_pan = None;
         }
         let state = &mut self.channels[channel];
@@ -497,7 +557,7 @@ impl Player {
             // "Old effects": a note-off with another sample's number keeps
             // the sample playing, with the other's volume and panning.
             state.volume = data.volume as i32;
-            self.default_pan(channel, None, Some(data));
+            self.default_pan(module, channel, None, Some(data));
             // The level stays the old instrument's.
             let voice = &mut self.voices[channel];
             voice.level_instrument = voice.level_instrument.or(Some(previous_instrument));
@@ -618,8 +678,10 @@ impl Player {
         let period = period.map(|period| self.clamp_period(module, period));
 
         // The instrument's and the sample's own panning hold for this note.
-        if self.quirks.has(Quirk::NotePanning) {
-            self.default_pan(channel, definition, data);
+        // (A glide without instruments leaves it alone.)
+        let glides_on = glide && exactly(module) && !module.use_instruments;
+        if self.quirks.has(Quirk::NotePanning) && !glides_on {
+            self.default_pan(module, channel, definition, data);
         }
         let state = &mut self.channels[channel];
         if let Some(definition) = definition {
@@ -681,6 +743,9 @@ impl Player {
             state.has_target = true;
         } else {
             state.period = period;
+            if exactly(module) {
+                state.has_target = false;
+            }
         }
         // The sample starts from its top, unless this is a glide and
         // there is a note to glide from.
@@ -689,7 +754,7 @@ impl Player {
             state.sample_number = sample;
             state.sample = sample - 1;
             let digibooster = module.oscillator == Oscillator::DigiBooster;
-            if state.vibrato_wave < 4 && !digibooster {
+            if state.vibrato_wave < 4 && !digibooster && !exactly(module) {
                 state.vibrato_position = 0;
             }
             if self.quirks.has(Quirk::ModPlugOscillators) || digibooster {
@@ -746,12 +811,22 @@ impl Player {
 
     /// Gives the channel the default panning of an instrument and of a
     /// sample, the sample's winning. It holds until the next note, when
-    /// the channel's own panning returns.
-    fn default_pan(&mut self, channel: usize, instrument: Option<&Instrument>, sample: Option<&Sample>) {
+    /// the channel's own panning returns; without instruments, Impulse
+    /// Tracker makes it the channel's own.
+    fn default_pan(&mut self, module: &Module, channel: usize, instrument: Option<&Instrument>, sample: Option<&Sample>) {
         let pan = sample.and_then(|sample| sample.panning).or(instrument.and_then(|instrument| instrument.default_pan));
-        let Some(pan) = pan else { return };
         let state = &mut self.channels[channel];
-        state.restore_pan = Some((state.pan, state.surround));
+        let own = exactly(module) && !module.use_instruments;
+        if own {
+            state.pan_base = None;
+        }
+        let Some(pan) = pan else { return };
+        if own {
+            state.pan_base = Some(state.pan);
+        }
+        if module.use_instruments || !exactly(module) {
+            state.restore_pan = Some((state.pan, state.surround));
+        }
         state.pan = pan as i32;
         state.surround = false;
     }
@@ -830,7 +905,16 @@ impl Player {
             15 => fine * 2,
             _ => fine,
         };
-        let volume = fine.clamp(0, 256) / 4;
+        let mut volume = fine.clamp(0, 256) / 4;
+        if exactly(&song.module) {
+            volume = match parameter >> 4 {
+                6 => state.volume * 2 / 3,
+                // Twice full volume is 128, which a signed byte has as less
+                // than nothing.
+                15 if state.volume == 64 => 0,
+                _ => volume,
+            };
+        }
         let note = state.asked_note;
         if is_note(note) {
             // The restarted note carries on at the level it had, with no
@@ -1014,7 +1098,7 @@ impl Player {
         let wave = if first_tick && module.old_effects {
             // "Old effects" holds the vibrato on the first tick at the
             // last value read, which a note starts again from nothing.
-            if is_note(state.cell.note) {
+            if is_note(state.cell.note) && !exactly(module) {
                 state.vibrato_last = 0;
             }
             state.vibrato_last
@@ -1027,7 +1111,9 @@ impl Player {
         // How far the pitch rises, in the units slides use, rounded to
         // the nearest (half up) as Impulse Tracker does: "old effects"
         // doubles the depth and turns the wave upside down.
-        let amount = if module.old_effects { -((wave * depth * 8 + 128) >> 8) } else { (wave * depth * 4 + 128) >> 8 };
+        // (Of Impulse Tracker's own, the depth was doubled as it was set.)
+        let double = if exactly(module) { 4 } else { 8 };
+        let amount = if module.old_effects { -((wave * depth * double + 128) >> 8) } else { (wave * depth * 4 + 128) >> 8 };
         // A vibrato in each column makes two of these in a tick, and
         // both count, each slid on its own.
         state.vibrato_split = state.vibrato_delta;
@@ -1037,6 +1123,35 @@ impl Player {
     /// One tick of tremolo: read, then moved on.
     pub(super) fn tremolo_impulse(&mut self, song: &Song, channel: usize) {
         let first_tick = self.tick == 0;
+        if exactly(&song.module) {
+            // Moved on, then read; "old effects" stays on the last value for
+            // the first tick.
+            if !self.sounding(channel) {
+                return;
+            }
+            let state = &mut self.channels[channel];
+            if !first_tick || !song.module.old_effects {
+                state.tremolo_position = state.tremolo_position.wrapping_add(state.tremolo_speed.wrapping_mul(4));
+                state.tremolo_last = impulse_waveform(state.tremolo_wave, state.tremolo_position, &mut self.impulse_seed);
+            }
+            state.tremolo_delta = (state.tremolo_last * state.tremolo_depth as i32 * 8 + 128) >> 8;
+            let bent = (state.volume + state.tremolo_delta).clamp(0, 64) != state.volume;
+            if first_tick && song.module.old_effects {
+                // That one is heard only where the volume is worked out
+                // again for another reason.
+                let cell = state.cell;
+                let again = state.tremolo_bent
+                    || is_note(cell.note)
+                    || cell.instrument != 0
+                    || matches!(cell.vol_cmd, VolCmd::Volume | VolCmd::FineUp | VolCmd::FineDown)
+                    || self.voices[channel].volume_envelope_on && song.module.use_instruments;
+                if !again {
+                    state.tremolo_delta = 0;
+                }
+            }
+            state.tremolo_bent = bent;
+            return;
+        }
         let digibooster = song.module.oscillator == Oscillator::DigiBooster;
         let modplug = self.quirks.has(Quirk::ModPlugOscillators) || digibooster;
         let state = &mut self.channels[channel];
@@ -1076,6 +1191,92 @@ impl Player {
         } else {
             state.panbrello_position = state.panbrello_position.wrapping_add(state.panbrello_speed);
             state.panbrello_hold = impulse_waveform(state.panbrello_wave, state.panbrello_position, &mut self.impulse_seed);
+        }
+    }
+
+    /// Impulse Tracker's `Yxy` swings about the panning the channel had
+    /// before the note brought its sample's.
+    pub(super) fn panbrello_base(&mut self, channel: usize) {
+        let state = &mut self.channels[channel];
+        if let Some(base) = state.pan_base.take() {
+            state.restore_pan = Some((state.pan, state.surround));
+            state.pan = base;
+        }
+    }
+
+    /// Impulse Tracker's volume slides as a row starts: `Dxy`, and those of
+    /// `Kxy` and `Lxy`. Two digits that mean nothing together leave the last
+    /// slide's step standing, by which `Kxy` slides all the same, and `Lxy`
+    /// while it glides.
+    pub(super) fn start_slide(&mut self, channel: usize, fx: Fx) {
+        let (Fx::VolSlide(parameter) | Fx::VibratoVol(parameter) | Fx::TonePortaVol(parameter)) = fx else { return };
+        let sounding = self.sounding(channel);
+        let state = &mut self.channels[channel];
+        state.slide_runs = false;
+        if !sounding {
+            return;
+        }
+        let (up, down) = ((parameter >> 4) as i32, (parameter & 15) as i32);
+        let mut now = 0;
+        state.slide_runs = up == 0 || down == 0;
+        if down == 0 || up == 0 {
+            state.slide_step = up - down;
+            now = if up + down == 15 { up - down } else { 0 };
+        } else if down == 15 {
+            (state.slide_step, now) = (0, up);
+        } else if up == 15 {
+            (state.slide_step, now) = (0, -down);
+        }
+        state.slide_runs |= match fx {
+            Fx::VibratoVol(_) => true,
+            Fx::TonePortaVol(_) => state.has_target && state.mem_tone_porta != 0 && state.period != state.target_period,
+            _ => false,
+        };
+        state.volume = (state.volume + now).clamp(0, 64);
+    }
+
+    /// A slide in the effect column beside a vibrato in the volume column
+    /// starts from the pitch the vibrato has just bent, and leaves it so.
+    pub(super) fn keep_bend(&mut self, module: &Module, channel: usize) {
+        let rule = self.slides(module);
+        let state = &mut self.channels[channel];
+        if exactly(module) && state.cell.vol_cmd == VolCmd::VibratoDepth {
+            state.period = super::effects::bend(state.period, -state.vibrato_delta, rule);
+            state.vibrato_delta = 0;
+        }
+    }
+
+    /// `Lxy` gliding at no speed at all: the last glide's direction stands,
+    /// and if that was down, a higher note has already been reached.
+    pub(super) fn standing_glide(&mut self, channel: usize) {
+        let state = &mut self.channels[channel];
+        // (Pitches are minus their hertz here.)
+        if state.has_target && state.slide_runs && !state.glide_up && state.period >= state.target_period {
+            state.period = state.target_period;
+            state.has_target = false;
+        }
+    }
+
+    /// Notes a glide's direction as its row starts.
+    pub(super) fn aim_glide(&mut self, channel: usize) {
+        let state = &mut self.channels[channel];
+        if state.has_target && state.mem_tone_porta != 0 && state.period != state.target_period {
+            state.glide_up = state.period > state.target_period;
+        }
+    }
+
+    /// Stops a note whose slide has run off the top.
+    pub(super) fn stop_beyond_top(&mut self, module: &Module, channel: usize) {
+        if exactly(module) && self.hertz(module) && -(self.channels[channel].period as f64) >= TOP_HERTZ {
+            self.voices[channel].cut();
+        }
+    }
+
+    /// ...and on its later ticks.
+    pub(super) fn continue_slide(&mut self, channel: usize) {
+        if self.channels[channel].slide_runs && self.sounding(channel) {
+            let state = &mut self.channels[channel];
+            state.volume = (state.volume + state.slide_step).clamp(0, 64);
         }
     }
 
@@ -1135,6 +1336,9 @@ impl Player {
         // note plays from its start, a gliding one carries on where it is.
     }
 }
+
+/// The pitch at which a note slid ever higher stops.
+pub(super) const TOP_HERTZ: f64 = (1u32 << 30) as f64;
 
 /// One tick of a tone portamento. Impulse Tracker forgets where it was
 /// heading once it has arrived, and an instrument change makes it forget
