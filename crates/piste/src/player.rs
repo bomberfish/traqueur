@@ -16,6 +16,7 @@ mod protracker;
 mod screamtracker;
 mod screamtracker2;
 mod synth;
+mod xtracker;
 pub(crate) mod multitracker;
 mod ultrasound;
 mod voice;
@@ -204,6 +205,8 @@ struct Channel {
     multi: multitracker::State,
     /// ...and Scream Tracker 2.
     st2: screamtracker2::State,
+    /// ...and X-Tracker.
+    xt: xtracker::State,
     /// ...which a vibrato or a tone portamento takes up from its second
     /// tick, the first still playing the arpeggio's.
     st3_restore_due: bool,
@@ -254,8 +257,8 @@ struct Channel {
 /// samples need backwards layouts.
 pub(crate) fn plays_backwards(module: &Module) -> bool {
     use crate::module::{EFFECT_PLAY_BACKWARDS, EFFECT_REVERSE_SAMPLE};
-    module.format != Format::Xm
-        && module.patterns.iter().any(|pattern| {
+    module.xtracker.as_ref().is_some_and(|song| xtracker::uses(song, xtracker::INVERT))
+        || module.format != Format::Xm && module.patterns.iter().any(|pattern| {
             pattern.cells.iter().any(|cell| (EFFECT_PLAY_BACKWARDS..=EFFECT_REVERSE_SAMPLE).contains(&cell.effect))
         })
 }
@@ -352,6 +355,8 @@ pub struct Player {
     multi: multitracker::Clock,
     /// Scream Tracker 2's place in one of its own.
     st2: screamtracker2::Clock,
+    /// X-Tracker's time, for its songs.
+    xt: xtracker::Clock,
     /// Samples ProTracker's `EFx` has changed, as they now are.
     inverted: Vec<(usize, Vec<i16>)>,
     /// Where the row after this one is, as things stand.
@@ -495,6 +500,11 @@ pub(crate) fn plays_missing_patterns(module: &Module) -> bool {
     fasttracker::exactly(module) || impulse::exactly(module) || screamtracker::made(module)
 }
 
+/// Whether a song of X-Tracker's lets a sample play on past its loop.
+pub(crate) fn leaves_loops(song: &crate::module::XTracker) -> bool {
+    xtracker::uses(song, xtracker::LEAVE_LOOP)
+}
+
 /// Whether FastTracker 2 itself saved the song.
 pub(crate) fn fasttrackers_own(module: &Module) -> bool {
     fasttracker::own(module)
@@ -559,6 +569,7 @@ impl Player {
             protracker_flow: Default::default(),
             multi: Default::default(),
             st2: Default::default(),
+            xt: Default::default(),
             inverted: Vec::new(),
             next_order: 0,
             next_row: 0,
@@ -904,6 +915,7 @@ impl Player {
             protracker_flow: self.protracker_flow.clone(),
             multi: self.multi.clone(),
             st2: self.st2.clone(),
+            xt: self.xt.clone(),
             inverted: self.inverted.clone(),
             next_order: self.next_order,
             next_row: self.next_row,
@@ -1005,6 +1017,7 @@ impl Player {
         self.protracker_flow = Default::default();
         self.multi = multitracker::Clock::new(module);
         self.st2 = screamtracker2::Clock::new(module);
+        self.xt = xtracker::Clock::default();
         self.tick_carry = 0.0;
         self.broke = false;
         self.next_start_row = 0;
@@ -1206,6 +1219,12 @@ impl Player {
                 continue;
             };
             let wave = prepared.wave(voice.in_sustain, voice.layout);
+            let wait = (voice.wait as usize).min(count);
+            voice.wait -= wait as u32;
+            let (count, scratch) = (count - wait, &mut scratch[wait..]);
+            if count == 0 {
+                continue;
+            }
             let blocks = voice.block.filter(|_| paula);
             // A silent voice still moves, but need not be mixed.
             if voice.gains.is_silent() && blocks.is_none() {
@@ -1232,7 +1251,7 @@ impl Player {
             }
             let tap = match taps.as_deref_mut() {
                 Some(taps) if voice.channel < channels => {
-                    let start = voice.channel * stride + offset;
+                    let start = voice.channel * stride + offset + wait;
                     taps.get_mut(start..start + count)
                 }
                 _ => None,
@@ -1241,9 +1260,9 @@ impl Player {
             let (left, right) = match self.echo.as_mut() {
                 Some(echo) if echo.on.get(voice.channel) == Some(&true) => {
                     echo.fed = true;
-                    (&mut echo.send_left[..count], &mut echo.send_right[..count])
+                    (&mut echo.send_left[wait..wait + count], &mut echo.send_right[wait..wait + count])
                 }
-                _ => (&mut *left, &mut *right),
+                _ => (&mut left[wait..], &mut right[wait..]),
             };
             let produced = if paula && !wave.is_stereo() {
                 // Paula multiplies each value by the volume as it fetches
@@ -1321,6 +1340,9 @@ impl Player {
                 continue;
             };
             let wave = prepared.wave(voice.in_sustain, voice.layout);
+            let wait = (voice.wait as u64).min(frames);
+            voice.wait -= wait as u32;
+            let frames = frames - wait;
             // Gains jump straight to where they were heading.
             voice.gains.left = voice.gains.target_left;
             voice.gains.right = voice.gains.target_right;
@@ -1358,6 +1380,9 @@ impl Player {
         }
         if screamtracker2::made(module) {
             return self.st2_tick(&song);
+        }
+        if xtracker::made(module) {
+            return self.xt_tick(&song);
         }
         self.scream_random = ((self.scream_random as u32 * 0xCDEF) >> 16).wrapping_add(0x1727) as u16;
         if !self.row_started {
@@ -1646,6 +1671,9 @@ impl Player {
         }
         if screamtracker2::made(module) {
             return self.st2_next();
+        }
+        if xtracker::made(module) {
+            return;
         }
         if protracker::orders(module, self.quirks) {
             return self.protracker_next(module);
@@ -2868,8 +2896,11 @@ impl Player {
             let scream = module.format == Format::S3m && module.pitch == Pitch::Family && self.quirks.has(Quirk::St3PeriodLimits);
             let own = voice.foreground && voice.channel < self.channels.len();
             let (multi, st2) = (own && multitracker::made(module), own && screamtracker2::made(module));
+            let xt = xtracker::made(module) && (voice.channel < self.channels.len());
             voice.cursor.increment = if voice.halted.is_some() {
                 0
+            } else if xt {
+                self.xt_increment(&voice)
             } else if multi {
                 self.multi_increment(song, &voice)
             } else if st2 {
@@ -2968,6 +2999,8 @@ impl Player {
                 self.multi_level(voice.channel)
             } else if st2 {
                 self.st2_level(voice.channel)
+            } else if xt && own {
+                self.xt_level(voice.channel)
             } else {
                 level
             };
@@ -3059,6 +3092,9 @@ impl Player {
                     voice.gains.slide(start, (left, right), ratio, frames);
                 }
                 voice.volume_set = volume;
+            }
+            if xt {
+                (left, right) = self.xt_gains(&mut voice, silenced, separation, master / 32768.0);
             }
             let mut ramp = if voice.fresh { ramp_fresh } else { ramp_normal };
             // FastTracker: a change from one level to another, as an

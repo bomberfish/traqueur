@@ -160,6 +160,10 @@ pub(super) struct Voice {
     pub reached: u64,
     /// The volume it was last set to there, 0 to 64.
     pub volume_set: u8,
+    /// Frames until it starts to sound.
+    pub wait: u32,
+    /// The card's own volume an X-Tracker track's voice was last sent to.
+    pub card_volume: u16,
     /// Scream Tracker's note cut: the voice stands still until its pitch
     /// (period, vibrato and arpeggio) next changes from this.
     pub halted: Option<(i32, i32, i32)>,

@@ -543,6 +543,45 @@ pub struct Ultrasound {
     pub stereo: bool,
 }
 
+/// An X-Tracker song as its file has it: a row there has three effects to a
+/// track and one of its own, and volumes are finer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct XTracker {
+    /// One for each of the song's patterns.
+    pub patterns: Vec<XPattern>,
+    /// The volume of each sample, 0..=255.
+    pub volumes: Vec<u8>,
+    /// The most tracks any of its patterns has, which sets the rate an
+    /// Ultrasound plays them all at.
+    pub tracks: u8,
+}
+
+/// The rows of one of X-Tracker's patterns.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct XPattern {
+    /// How many tracks it has; the song's others stop.
+    pub tracks: u8,
+    /// Its rows to a beat (the upper four bits) and beats to a measure.
+    pub beat: u8,
+    /// The effect of each row that is no track's, and its parameter.
+    pub global: Vec<(u8, u8)>,
+    /// Row by row, one for each of its tracks.
+    pub cells: Vec<XCell>,
+}
+
+/// A track's part of a row in an X-Tracker pattern.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct XCell {
+    pub instrument: Option<u8>,
+    /// 1..=108 from C-0, 255 for none from here on, or 128 and a note only
+    /// for a portamento to go to.
+    pub note: Option<u8>,
+    pub volume: Option<u8>,
+    /// Number and parameter of the effect on the instrument, on the note
+    /// and on the volume.
+    pub effects: [Option<(u8, u8)>; 3],
+}
+
 #[derive(Clone, Debug)]
 pub struct Module {
     pub format: Format,
@@ -667,6 +706,8 @@ pub struct Module {
     pub st2_first_tempo: u8,
     /// Scream Tracker 3 swings vibratos twice as wide, as its version 2 did.
     pub st2_vibrato: bool,
+    /// What an X-Tracker file has that the patterns here cannot hold.
+    pub xtracker: Option<Box<XTracker>>,
     /// Periods are clamped to the Amiga's range (ProTracker, S3M's flag).
     pub amiga_limits: bool,
     /// Music for the Amiga's own sound chip, which the player can imitate.
@@ -762,6 +803,7 @@ impl Module {
             st2_tempo: false,
             st2_first_tempo: 0,
             st2_vibrato: false,
+            xtracker: None,
             amiga_limits: false,
             amiga: false,
             pan_law: if format == Format::Xm { PanLaw::EqualPower } else { PanLaw::Linear },

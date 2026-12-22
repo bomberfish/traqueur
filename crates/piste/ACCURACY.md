@@ -189,6 +189,7 @@ windows over about the first half minute.
 | MultiTracker 1.01b, Sound Blaster Pro at 20,000 Hz | 19 | 0.793 to 0.982 |
 | MultiTracker 1.01b, Gravis Ultrasound | 15 | 0.570 to 0.978 |
 | Scream Tracker 2.3, Sound Blaster at 15,909 Hz | 24 | 0.695 to 0.976 |
+| X-Tracker 1.03, Gravis Ultrasound | 23 | 0.837 to 0.998 |
 
 FastTracker 2.09 is also compared sample by sample, with the emulator's mixer
 set to its 44,000 Hz and the emulator's own filters undone. That explains the
@@ -417,6 +418,51 @@ What remains:
 - its mixing, whose steps are coarse enough to hear in quiet songs;
 - the rate it mixed at, which depended on its owner's settings. piste takes
   what 2.3 starts with.
+
+### X-Tracker
+
+X-Tracker 1.03 was played on an Ultrasound, the card its manual advises, over
+the first minute of 23 songs from Modland. The mean correlation is 0.976, and
+only one song is below 0.945. That one, at 0.837, is full of fast hi-hats: two
+recordings of X-Tracker itself, made at different processor speeds, agree on it
+no better (0.804). Small songs with one effect to a row were recorded as well,
+and the program's code read. Heard:
+
+- A song has a row rate, in quarters of a row a second, and no ticks as such.
+  An effect goes its whole way in a row at any speed, in as many steps as there
+  is time for: 64 for the slowest songs, one for the fastest.
+- A track has three effects at once, on its instrument, its note and its
+  volume, and a row has one more. A 0 in any column is nothing written there.
+- Pitch goes in sixteenths of a semitone, and in the card's own steps. The
+  more tracks the largest pattern has, the lower the rate the card plays at.
+- Tracks are at the right and the left by turns. A sample starts and stops on
+  a short ramp, and one that is let go stands still while it fades.
+- A sample can be turned around, let out of its loop, or started from further
+  in. Turned around before its loop, it comes in again at the loop's end.
+- The tracks of a row start one after another, as the program tells the card
+  of each: 60 millionths of a second for a note, and 34 more if another was
+  sounding. (Eight notes at once were heard 58 apart on average, and 85 where
+  others were sounding, though the emulator only places them to within 68.)
+  Without this, and with the card's rate rounded, the same songs averaged
+  0.935.
+
+Only read, not heard apart from the rest: X-Tracker smooths the seam of each
+loop, in 8-bit samples.
+
+What remains:
+
+- those starting times rest on how long the emulator takes over a word to the
+  card, a millionth of a second. A real PC's bus was about as slow, but this
+  was not measured;
+- the emulator's card is not quite a real one in volume and panning. piste
+  keeps to the card's own curves, as for Scream Tracker 3; with the emulator's
+  instead, the mean is 0.979;
+- 16-bit samples, which 1.03 cannot play. They are read as the format's
+  description has them;
+- files from before version 5 of the format, read by the description alone:
+  of 90 taken from Modland none was older. Nor was the Sound Blaster driver
+  tried;
+- samples kept in a library beside the song are silent, with a warning.
 
 ### Future Composer
 

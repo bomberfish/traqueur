@@ -20,7 +20,7 @@ const VOLUMES: [u8; 64] = [
 
 /// What each step of balance takes off the volume of the side it moves
 /// away from, in 256ths of a doubling.
-const PAN_OFFSETS: [i32; 16] = [0, 13, 26, 41, 57, 75, 94, 116, 141, 169, 203, 244, 297, 372, 500, 4095];
+pub(super) const PAN_OFFSETS: [i32; 16] = [0, 13, 26, 41, 57, 75, 94, 116, 141, 169, 203, 244, 297, 372, 500, 4095];
 
 /// How far a voice moves through its sample per frame at `rate`, in the
 /// mixer's fixed point. The card steps in 512ths of a sample.

@@ -5,6 +5,7 @@ pub mod amiga;
 mod amigakit;
 pub mod dbm;
 pub mod digi;
+pub mod dmf;
 pub mod dtm;
 pub mod ice;
 pub mod okt;
@@ -91,7 +92,7 @@ pub const EXTENSIONS: &[&str] = &[
     "med", "mmd0", "mmd1", "mmd2", "mmd3", "okt", "okta", "dbm", "dtm", "digi", "sfx", "sfx2", "dsym", "ims",
     "fc", "fc13", "fc14", "smod",
     // PC trackers.
-    "669", "amf", "dsm", "far", "gdm", "imf", "j2b", "mdl", "mtm", "psm", "ptm", "rtm", "stm", "stx", "ult",
+    "669", "amf", "dmf", "dsm", "far", "gdm", "imf", "j2b", "mdl", "mtm", "psm", "ptm", "rtm", "stm", "stx", "ult",
     // Packed and wrapped.
     "umx", "mdz", "s3z", "xmz", "itz",
 ];
@@ -150,6 +151,7 @@ fn load_plain(data: &[u8]) -> Result<Module> {
         far::load,
         ult::load,
         mtm::load,
+        dmf::load,
         ptm::load,
         gdm::load,
         dsm::load,
