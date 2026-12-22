@@ -126,6 +126,9 @@ impl Player {
     pub(super) fn impulse_cell(&mut self, module: &Module, channel: usize, cell: crate::module::Cell) -> crate::module::Cell {
         // A tremor mutes only on rows that have one.
         self.channels[channel].tremor_muted = false;
+        if self.chibi && cell.instrument != 0 && is_note(cell.note) {
+            self.channels[channel].tremor_count = 0;
+        }
         self.channels[channel].column_stopped = false;
         self.channels[channel].left_volume = self.channels[channel].volume;
         if cell.note != NOTE_NONE {
@@ -481,7 +484,9 @@ impl Player {
             }
         }
 
-        if matches!(fx, Fx::Offset(_)) || cell.vol_cmd == VolCmd::Offset {
+        // (ChibiTracker's `Nxy` runs on into its `Oxx`.)
+        let falls_through = self.chibi && matches!(fx, Fx::ChannelVolSlide(_));
+        if matches!(fx, Fx::Offset(_)) || cell.vol_cmd == VolCmd::Offset || falls_through {
             self.offset_impulse(song, channel);
         }
 
@@ -545,6 +550,9 @@ impl Player {
     /// The random part of a started instrument's volume and panning. Both
     /// numbers are drawn, varied or not.
     fn vary(&mut self, module: &Module, channel: usize) {
+        if self.chibi {
+            return self.vary_chibi(module, channel);
+        }
         let state = &mut self.channels[channel];
         let volume = impulse_random(&mut self.impulse_seed) as i8 as i32;
         let pan = impulse_random(&mut self.impulse_seed) as i8 as i32;
@@ -695,7 +703,9 @@ impl Player {
             NewNoteAction::Fade => voice.fading = true,
         }
         let state = &self.channels[channel];
-        if exactly(&song.module) {
+        if self.chibi {
+            // ChibiTracker leaves it just as it was last heard.
+        } else if exactly(&song.module) {
             // Let go, it is back at its own pitch and volume, without the
             // last tick's vibrato, arpeggio or tremolo.
             voice.period = state.period;
@@ -1149,6 +1159,18 @@ impl Player {
     /// note to note, and waits while no note is held.
     pub(super) fn tremor_impulse(&mut self, song: &Song, channel: usize, parameter: u8, first_tick: bool) {
         let (mut on, mut off) = (parameter >> 4, parameter & 15);
+        if self.chibi {
+            // ChibiTracker counts a cycle of exactly `on` and `off` ticks,
+            // from the last instrument number.
+            let state = &mut self.channels[channel];
+            let cycle = u32::from(on) + u32::from(off);
+            if cycle != 0 {
+                state.tremor_count %= cycle;
+                state.tremor_muted = state.tremor_count >= u32::from(on);
+                state.tremor_count += 1;
+            }
+            return;
+        }
         if !song.module.old_effects {
             on = on.saturating_sub(1);
             off = off.saturating_sub(1);
@@ -1379,6 +1401,9 @@ impl Player {
     pub(super) fn vibrato_impulse(&mut self, song: &Song, channel: usize) {
         let module = &song.module;
         let first_tick = self.tick == 0;
+        if self.chibi {
+            return self.vibrato_chibi(module, channel);
+        }
         if exactly(module) && !self.sounding(channel) {
             // Nor does the wave move where nothing sounds.
             return;
@@ -1532,6 +1557,7 @@ impl Player {
     pub(super) fn start_slide(&mut self, channel: usize, fx: Fx) {
         let (Fx::VolSlide(parameter) | Fx::VibratoVol(parameter) | Fx::TonePortaVol(parameter)) = fx else { return };
         let sounding = self.sounding(channel);
+        let chibi = self.chibi;
         let state = &mut self.channels[channel];
         state.slide_runs = false;
         if !sounding {
@@ -1540,7 +1566,10 @@ impl Player {
         let (up, down) = ((parameter >> 4) as i32, (parameter & 15) as i32);
         let mut now = 0;
         state.slide_runs = up == 0 || down == 0;
-        if down == 0 || up == 0 {
+        if chibi {
+            now = super::chibi::first_tick_slide(parameter);
+            state.slide_step = if up == 0 || down == 0 { up - down } else { 0 };
+        } else if down == 0 || up == 0 {
             state.slide_step = up - down;
             now = if up + down == 15 { up - down } else { 0 };
         } else if down == 15 {
@@ -1666,8 +1695,16 @@ impl Player {
     /// applies it to the note already sounding.
     fn offset_impulse(&mut self, song: &Song, channel: usize) {
         let module = &song.module;
-        let state = &self.channels[channel];
+        let chibi = self.chibi;
+        let state = &mut self.channels[channel];
         let cell = state.cell;
+        // `Nxy` leaves its parameter for the offset, and the note beside it
+        // starts there; `N00` starts it at the offset before.
+        let slid = chibi && matches!(state.fx, Fx::ChannelVolSlide(_));
+        if slid && cell.param != 0 {
+            state.mem_offset = cell.param;
+        }
+        let state = &self.channels[channel];
         let note = if cell.instrument != 0 { state.asked_note } else { cell.note };
         if !is_note(note) {
             return;
@@ -1681,6 +1718,7 @@ impl Player {
         let column = if cell.vol_cmd == VolCmd::Offset { (cell.vol as u32) << 16 } else { 0 };
         let wanted = match state.fx {
             Fx::Offset(_) => state.high_offset + ((state.mem_offset as u32) << 8) + column,
+            _ if slid => state.high_offset + ((state.mem_offset as u32) << 8) + column,
             _ => column,
         };
         let voice = &mut self.voices[channel];

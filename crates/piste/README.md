@@ -79,8 +79,9 @@ a duration is found once by running the sequencer with the mixer off.
 - *Effects* (`effects.rs`): each family's effect numbers decoded into one
   shared `Fx` set, with first-tick and later-tick behaviour. Note and
   instrument handling particular to a tracker lives in its own file:
-  `impulse.rs`, `fasttracker.rs`; scripted instruments (Future Composer)
-  in `synth.rs`.
+  `impulse.rs`, `fasttracker.rs`; ChibiTracker's departures from Impulse
+  Tracker in `chibi.rs`; scripted instruments (Future Composer) in
+  `synth.rs`.
 - *Voices* (`voice.rs`): one per channel plus a pool for notes left
   ringing (new-note actions), envelopes, fades, auto-vibrato.
 - *Mixer* (`mixer.rs`): two passes per chunk, resample (nearest, linear,

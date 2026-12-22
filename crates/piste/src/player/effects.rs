@@ -307,6 +307,7 @@ fn slide(parameter: u8, first_tick: bool, scream: bool, fast: bool) -> i32 {
 impl Player {
     /// Takes a channel's cell at the start of a row.
     pub(super) fn channel_row(&mut self, song: &Song, channel: usize, cell: crate::module::Cell) {
+        let chibi = self.chibi;
         let module = &song.module;
         let format = module.format;
         let scream = matches!(format, Format::S3m | Format::It);
@@ -320,10 +321,16 @@ impl Player {
         if super::protracker::by_register(module, quirks) {
             return self.protracker_row(song, channel, cell);
         }
+        let rule = self.slides(module);
         let cell = if format == Format::It { self.impulse_cell(module, channel, cell) } else { cell };
         let state = &mut self.channels[channel];
         state.after_blank = (state.cell.note, state.cell.effect, state.cell.param) == (0, 0, 0);
         state.cell = cell;
+        if chibi && (matches!(cell.effect, 7 | 12) || cell.vol_cmd == VolCmd::TonePorta) {
+            // ChibiTracker's glide sets out from the pitch last heard, and
+            // so keeps what a vibrato had bent it by.
+            state.period = bend(state.period, -state.vibrato_delta, rule);
+        }
         state.tremolo_bent &= matches!(state.fx, Fx::Tremolo(_));
         state.vibrato_delta = 0;
         state.vibrato_split = 0;
@@ -442,8 +449,15 @@ impl Player {
                     state.vibrato_depth = (p & 15) * 4;
                 }
             }
+            // (ChibiTracker's `Uxy` sets the same depth as its `Hxy`,
+            // and it is the command playing that makes it fine.)
+            if let Fx::FineVibrato(p) = fx {
+                if chibi && p & 15 != 0 {
+                    state.vibrato_depth = (p & 15) * 4;
+                }
+            }
             if let Fx::Vibrato(p) | Fx::FineVibrato(p) = fx {
-                if p & 15 != 0 && module.old_effects && super::impulse::exactly(module) {
+                if p & 15 != 0 && module.old_effects && super::impulse::exactly(module) && !chibi {
                     state.vibrato_depth *= 2;
                 }
             }
@@ -503,7 +517,16 @@ impl Player {
                 }
             }
         }
+        // ChibiTracker's glide never starts a sample: onto a note that
+        // has stopped, it plays nothing.
+        let dead = chibi
+            && (matches!(cell.effect, 7 | 12) || cell.vol_cmd == VolCmd::TonePorta)
+            && self.channels[channel].last_note != 0
+            && !self.sounding(channel);
         self.trigger(song, channel);
+        if dead {
+            self.voices[channel].active = false;
+        }
         self.first_tick(song, channel);
     }
 
@@ -673,7 +696,8 @@ impl Player {
                 self.global_volume = (self.global_volume + slide(p, true, true, false)).clamp(0, 128);
             }
             Fx::ChannelVolSlide(p) => {
-                state.channel_volume = (state.channel_volume + slide(p, true, true, false)).clamp(0, 64);
+                let step = if self.chibi { super::chibi::channel_slide(p, true) } else { slide(p, true, true, false) };
+                state.channel_volume = (state.channel_volume + step).clamp(0, 64);
             }
             Fx::PanSlide(p) if scream => {
                 // The high nibble slides left in Impulse Tracker.
@@ -820,6 +844,8 @@ impl Player {
                 voice.panning_envelope.tick = p as u16;
                 voice.panning_envelope.ended = false;
             }
+            // (ChibiTracker has no `S70`..`S72`.)
+            Fx::PastNotes(_) if self.chibi => {}
             Fx::PastNotes(action) => {
                 let first = self.channels.len();
                 for voice in self.voices.iter_mut().skip(first).filter(|voice| voice.active && voice.channel == channel) {
@@ -1202,7 +1228,8 @@ impl Player {
                 self.global_volume = (self.global_volume + step).clamp(0, 128);
             }
             Fx::ChannelVolSlide(p) => {
-                state.channel_volume = (state.channel_volume + slide(p, false, true, false)).clamp(0, 64);
+                let step = if self.chibi { super::chibi::channel_slide(p, false) } else { slide(p, false, true, false) };
+                state.channel_volume = (state.channel_volume + step).clamp(0, 64);
             }
             Fx::PanSlide(p) => {
                 let step = if scream { -slide(p, false, true, false) * 4 } else { slide(p, false, false, false) };

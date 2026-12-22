@@ -7,6 +7,7 @@
 //! module's flags.
 
 mod adlib;
+mod chibi;
 mod echo;
 mod effects;
 mod fasttracker;
@@ -285,6 +286,8 @@ pub struct Player {
     rate: u32,
     interpolation: Interpolation,
     ramping: bool,
+    /// The song is ChibiTracker's: see [`chibi`].
+    chibi: bool,
     /// Stereo separation, 0.0 (mono) ..= 2.0.
     separation: f32,
     tempo_factor: f64,
@@ -299,6 +302,10 @@ pub struct Player {
     /// The song was heard with Impulse Tracker's Sound Blaster 16 MMX driver.
     mmx: bool,
     muted: Vec<bool>,
+    /// Ticks run since the song's start, and whether this one is one of
+    /// Future Composer's every other ticks (synthetic formats).
+    script_ticks: u64,
+    other_tick: bool,
 
     order: usize,
     row: usize,
@@ -501,6 +508,7 @@ impl Player {
             rate: rate.max(1000),
             interpolation: Interpolation::default(),
             ramping: true,
+            chibi: false,
             separation: 1.0,
             tempo_factor: 1.0,
             pitch_factor: 1.0,
@@ -523,6 +531,8 @@ impl Player {
             global_volume: 128,
             pending_tempo: None,
             pattern_delay: 0,
+            script_ticks: 0,
+            other_tick: false,
             fine_delay: 0,
             pass: 0,
             jump_order: None,
@@ -850,7 +860,10 @@ impl Player {
             amiga_output: self.amiga_output,
             led_filter: self.led_filter,
             mmx: self.mmx,
+            chibi: self.chibi,
             muted: self.muted.clone(),
+            script_ticks: self.script_ticks,
+            other_tick: self.other_tick,
             order: self.order,
             row: self.row,
             pattern: self.pattern,
@@ -957,8 +970,10 @@ impl Player {
         self.pending_tempo = None;
         self.led_filter = false;
         self.mmx = impulse::heard_with_mmx(module);
+        self.chibi = chibi::made(module);
         self.inverted.clear();
         self.tick = 0;
+        self.script_ticks = 0;
         self.pattern_delay = 0;
         self.fine_delay = 0;
         self.pass = 0;
@@ -2006,6 +2021,8 @@ impl Player {
         if instrument != 0 {
             self.check_duplicates(module, channel, instrument, sample_index, pattern_note);
         }
+        // (What a scripted note leaves to the next.)
+        let scripted = song.scripted.then(|| (self.voices[channel].synth.clone(), self.voices[channel].sample));
         // Envelopes that carry continue from where the last note left them.
         let carried = self.voices[channel].active.then(|| {
             let voice = &self.voices[channel];
@@ -2026,10 +2043,13 @@ impl Player {
             state.target_period = period;
         }
         state.retrigger_count = 0;
-        state.tremor_count = 0;
+        // (ChibiTracker's tremor starts over only with an instrument number.)
+        if !self.chibi || state.cell.instrument != 0 {
+            state.tremor_count = 0;
+        }
         state.tremor_muted = false;
         // (DigiBooster leaves the vibrato where it was.)
-        if state.vibrato_wave < 4 && song.module.oscillator != crate::module::Oscillator::DigiBooster {
+        if state.vibrato_wave < 4 && song.module.oscillator != crate::module::Oscillator::DigiBooster && !self.chibi {
             state.vibrato_position = 0;
         }
         if state.tremolo_wave < 4 {
@@ -2096,6 +2116,13 @@ impl Player {
                 voice.volume_swing = next() * definition.volume_swing as i32 / 128;
                 voice.pan_offset += next() * definition.pan_swing as i32 / 128;
             }
+        }
+        if let Some(before) = scripted {
+            self.carry_synth(song, &mut voice, before);
+        }
+        if self.chibi {
+            // Its automatic vibrato runs on where the voice had got to.
+            voice.vibrato_position = self.voices[channel].vibrato_position;
         }
         self.voices[channel] = voice;
         self.adlib_note(module, channel, sample_index);
@@ -2605,6 +2632,9 @@ impl Player {
             let mut pitch_semitones = 0.0f64;
             let mut pitch_slide = 0;
             let mut filter_scale = 1.0f32;
+            // ChibiTracker takes its step of the fade once the tick's
+            // level is worked out: that level, before it.
+            let mut faded_after: Option<i32> = None;
             // Where envelopes stand still on a row's first tick, they are
             // read all the same, and put back where they were.
             let resting = (module.envelopes_skip_first_tick && self.tick == 0 && self.pass == 0)
@@ -2614,7 +2644,9 @@ impl Player {
                 // Impulse Tracker's envelopes learn of a key-off a tick
                 // late, and its envelope switches (`S77`..`S7C`) overrule
                 // the instrument's own.
-                let released = if fasttracker { voice.key_off } else { voice.was_key_off };
+                // (ChibiTracker's learn of it at once.)
+                let chibi = self.chibi;
+                let released = if fasttracker || chibi { voice.key_off } else { voice.was_key_off };
                 // (FastTracker's envelopes and fade are worked out apart.)
                 if fasttracker {
                     let sounding = !voice.dying || !voice.foreground;
@@ -2633,11 +2665,19 @@ impl Player {
                 // away: it stops where it is and goes on being applied
                 // (unless it never started).
                 let paused = |envelope: &crate::module::Envelope, cursor: &EnvelopeCursor| {
-                    if fasttracker || !envelope.enabled { None } else { cursor.held(envelope) }
+                    // (ChibiTracker's does go away.)
+                    if fasttracker || chibi || !envelope.enabled { None } else { cursor.held(envelope) }
                 };
                 let skips = self.quirks.has(Quirk::EnvelopesSkipTicks);
+                let step = |cursor: &mut EnvelopeCursor, envelope: &crate::module::Envelope| {
+                    if chibi {
+                        chibi::step_envelope(cursor, envelope, released)
+                    } else {
+                        cursor.step(envelope, released, fasttracker, skips)
+                    }
+                };
                 if runs(&instrument.volume_envelope, voice.volume_envelope_on) {
-                    let (value, ended) = voice.volume_envelope.step(&instrument.volume_envelope, released, fasttracker, skips);
+                    let (value, ended) = step(&mut voice.volume_envelope, &instrument.volume_envelope);
                     envelope_volume = value / 64.0;
                     if ended && module.format == Format::It {
                         // The envelope's end starts the fade; ending on
@@ -2652,13 +2692,13 @@ impl Player {
                     envelope_volume = value / 64.0;
                 }
                 if runs(&instrument.panning_envelope, voice.panning_envelope_on) {
-                    let (value, _) = voice.panning_envelope.step(&instrument.panning_envelope, released, fasttracker, skips);
+                    let (value, _) = step(&mut voice.panning_envelope, &instrument.panning_envelope);
                     envelope_pan = if impulse { (value - 32.0).floor() as i32 } else { (value - 32.0) as i32 };
                 } else if let Some(value) = paused(&instrument.panning_envelope, &voice.panning_envelope) {
                     envelope_pan = if impulse { (value - 32.0).floor() as i32 } else { (value - 32.0) as i32 };
                 }
                 let pitch = if runs(&instrument.pitch_envelope, voice.pitch_envelope_on) {
-                    Some(voice.pitch_envelope.step(&instrument.pitch_envelope, released, fasttracker, skips).0)
+                    Some(step(&mut voice.pitch_envelope, &instrument.pitch_envelope).0)
                 } else {
                     paused(&instrument.pitch_envelope, &voice.pitch_envelope)
                 };
@@ -2672,6 +2712,7 @@ impl Player {
                     }
                 }
                 if voice.fading && !fasttracker {
+                    faded_after = chibi.then_some(voice.fade);
                     voice.fade -= instrument.fadeout as i32;
                 }
             }
@@ -2686,6 +2727,7 @@ impl Player {
             let lasting = module.format == Format::Xm && voice.foreground;
             let lasts = lasting && !fasttracker::exactly(module);
             let fade = if (module.format == Format::It || lasts) && !voice.fading { 65536 } else { voice.fade };
+            let fade = faded_after.unwrap_or(fade);
             if fade <= 0 {
                 voice.fade = 0;
                 voice.dying |= !lasting;
@@ -2702,7 +2744,18 @@ impl Player {
                 // Impulse Tracker's own tables and on whole hertz.
                 let mut pitch = period.ceil().clamp(-i32::MAX as f64, -1.0) as i32;
                 pitch = crate::tables::hertz_linear_slide(pitch, pitch_slide);
-                pitch = crate::tables::hertz_linear_slide(pitch, voice.auto_vibrato_impulse(sample, &mut self.impulse_seed));
+                let vibrato = if self.chibi {
+                    chibi::auto_vibrato(&mut voice, sample)
+                } else {
+                    voice.auto_vibrato_impulse(sample, &mut self.impulse_seed)
+                };
+                pitch = crate::tables::hertz_linear_slide(pitch, vibrato);
+                // ChibiTracker writes a channel's pitch to its note anew
+                // each tick, but a note left behind keeps what its vibrato
+                // did to it, tick upon tick.
+                if self.chibi && !voice.foreground {
+                    voice.period = crate::tables::hertz_linear_slide(voice.period, vibrato);
+                }
                 period = pitch as f64;
             } else if pitch_semitones != 0.0 {
                 period = self.transpose(module, period, pitch_semitones);
@@ -2826,6 +2879,8 @@ impl Player {
             } else {
                 level
             };
+            // ChibiTracker's volumes are whole numbers out of 512.
+            let level = if self.chibi && master > 0.0 { (level * master * 512.0).floor() / (master * 512.0) } else { level };
             // A note cut keeps the last it had.
             if !voice.dying {
                 voice.final_volume = (level * 128.0).clamp(0.0, 128.0) as u8;
@@ -2849,7 +2904,7 @@ impl Player {
                 let add = ((envelope * (room << 3)) >> 16) as i8 as i32;
                 pan = (pan + add) as u8 as i32;
             }
-            if envelope_pan != 0 && impulse {
+            if envelope_pan != 0 && impulse && !self.chibi {
                 // In sixty-fourths, rounded down.
                 let room = 32 - (pan / 4 - 32).abs();
                 pan = (pan + ((room * envelope_pan) >> 5) * 4).clamp(0, 256);
@@ -2924,6 +2979,10 @@ impl Player {
             if module.format == Format::Xm && self.ramping && !voice.fresh && !quick && (sounding || latching) && aimed {
                 ramp = ramp.max(tick_frames);
             }
+            // ChibiTracker too spreads every change over the tick.
+            if self.chibi && self.ramping && !voice.fresh && !voice.dying {
+                ramp = ramp.max(tick_frames);
+            }
             let started = voice.fresh;
             voice.fresh = false;
             if voice.dying && voice.gains.is_silent() {
@@ -2941,7 +3000,17 @@ impl Player {
             }
 
             // Filter.
-            if module.format == Format::It {
+            if self.chibi {
+                let envelope = instrument
+                    .filter(|instrument| instrument.pitch_envelope.filter && instrument.pitch_envelope.enabled)
+                    .filter(|_| voice.pitch_envelope_on)
+                    .map(|_| (filter_scale * 64.0) as u32);
+                let asked = instrument.is_some_and(|instrument| instrument.cutoff == Some(127));
+                match chibi::cutoff(voice.cutoff, asked, envelope) {
+                    Some(cutoff) => voice.filter.set(f32::from(cutoff), voice.resonance, self.rate),
+                    None => voice.filter.disable(),
+                }
+            } else if module.format == Format::It {
                 // Impulse Tracker's mixer multiplies the cutoff by the filter
                 // envelope as a byte, 0 to 255 out of 256: wide open is 255.
                 let level = (filter_scale * 256.0).min(255.0);
@@ -3580,6 +3649,35 @@ mod tests {
 
     fn sounding(player: &Player) -> usize {
         player.voices.iter().filter(|voice| voice.active && !voice.dying).count()
+    }
+
+    /// An Impulse Tracker file of ChibiTracker's, with a sample long enough
+    /// to start partway into.
+    fn chibi(cells: Vec<Cell>) -> Player {
+        let mut module = module(Format::It, cells);
+        module.tracker = "ChibiTracker".into();
+        module.samples[0].data = vec![0; 4096];
+        module.samples[0].loop_ = Loop::default();
+        Player::new(Song::new(module), 48_000)
+    }
+
+    #[test]
+    fn chibitracker_channel_slides_run_on_into_its_offset() {
+        let offset = |param| {
+            let mut player = chibi(vec![Cell { effect: 14, param, ..note(61) }]);
+            run(&mut player, 1);
+            player.voices[0].cursor.position >> FRAC_BITS
+        };
+        assert_eq!((offset(0x01), offset(0x00)), (256, 0));
+    }
+
+    #[test]
+    fn chibitracker_does_not_start_a_stopped_note_by_gliding() {
+        let cut = Cell { note: NOTE_CUT, ..Cell::default() };
+        let glide = Cell { effect: 7, param: 0x10, ..note(65) };
+        let mut player = chibi(vec![note(61), cut, glide]);
+        run(&mut player, 13);
+        assert_eq!(sounding(&player), 0);
     }
 
     #[test]

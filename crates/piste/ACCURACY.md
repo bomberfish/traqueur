@@ -258,6 +258,38 @@ What the comparison does not cover:
 - the automatic volume slides and channel modulation of SoundTracker III to
   VI, which piste does not play.
 
+### Future Composer
+
+Future Composer's own 68000 replay routines (1.3 and 1.4) are run in the same
+emulator, and the period, volume and sample of each voice compared with
+piste's on every tick. Over the first 12,000 ticks of 51 songs, one from the
+set at hand and 50 taken at random from Modland, 99.69% of voice-ticks agree
+and 45 songs agree throughout (75.64% and 3 songs before). What remains:
+
+- from 1.4, each voice ends its own pattern early. piste ends all four at the
+  first end, which puts one of the 51 songs out from tick 5,513;
+- a few ticks in five other songs, by their periods;
+- not compared: how long the sound chip takes to start a waveform of the same
+  length as the last, and what the original plays when a sample is empty or a
+  table entry of 1.3 depends on where it was loaded;
+- read from the routines and not ported: the speed beside position 1 on later
+  passes of the song, and a held note's pitch at the loop back to position 0.
+
+### ChibiTracker
+
+ChibiTracker writes Impulse Tracker files and plays them its own way. Its
+source was built without its interface, and its player's pitch and level for
+each voice compared with piste's on every tick, on the three songs of its
+making that were found. Two agree on every tick (40,576 and 24,457
+voice-ticks); the third differs in pitch on 108 of 858,382. The rendered
+waves, with linear interpolation, correlate at 0.997 for the first song and
+0.985 for the third; some of the difference is phase that drifts over a held
+note, probably from ChibiTracker's coarser resampling steps, which piste does
+not copy. Also left out: its panning law, how its mixer stops a voice, and its
+reverb and chorus, which these songs send nothing to. Its pattern delay (which
+its player seems not to have) has not been compared, and nor have effects
+that the three songs do not use.
+
 ## Against libopenmpt
 
 Where no original player can be run, libopenmpt is the reference. Each

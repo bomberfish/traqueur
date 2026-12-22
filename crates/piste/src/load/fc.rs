@@ -24,8 +24,9 @@
 //! As in libopenmpt the song plays by ProTracker's rules, at three ticks a
 //! row, with one pattern made for each position of the sequence: the four
 //! voices' patterns side by side, transposes applied. A voice's pattern
-//! may end early; the reference breaks all four at the first such row, and
-//! so does this. Two things have no ProTracker effect and get numbers of
+//! may end early from 1.4 on (the older routine has no mark for that, and
+//! plays the byte as a note); the reference breaks all four at the first
+//! such row, and so does this. Two things have no ProTracker effect and get numbers of
 //! their own: the portamento a pattern's info bytes switch on and off
 //! ([`EFFECT_SYNTH_PORTA`]), and the change of pitch when the transpose
 //! changes under a note still sounding, which the replay routine brings
@@ -46,20 +47,19 @@
 //! there too.
 //!
 //! Pitch follows Future Composer's own period table, which the scripts
-//! index. Where the original 1.4 routine has an octave of periods too
-//! long for it to play (entries 72..=83), the table carries on with the
-//! standard octaves instead, as libopenmpt and other players of the
-//! format have it.
+//! index. The rules are those of the original 68000 replay routines (1.3
+//! and 1.4), checked against them tick by tick (see `ACCURACY.md`), which
+//! differ from libopenmpt's: among them the table's entries past the
+//! first 72, what a level script's holds and loops do, and what a
+//! sequence number past its table reads.
 //!
-//! Differences from libopenmpt, all deliberate:
+//! Two things are left out of or added to what the routines do:
 //!
-//! - the period of the table's twelfth entry is the tracker's 906 where
-//!   libopenmpt, which borrows ProTracker's table, plays 907;
 //! - a pattern has no notes above 120, but a transposed note number may
 //!   wrap round to 120..=127 (a note below the table's first, which the
-//!   sound then transposes back up into it). Such a note is written 72
+//!   sound then transposes back up into it). Such a note is written 84
 //!   lower, where the table has the same period, and plays a copy of its
-//!   sound, added after the others, whose transposes are 72 more. (A
+//!   sound, added after the others, whose transposes are 84 more. (A
 //!   note whose transpose changes while it sounds keeps the sound it
 //!   began with, and may then be off);
 //! - a speed above 31, which ProTracker's `Fxx` would read as a tempo, is
@@ -74,7 +74,7 @@ use crate::module::{
     Cell, ChannelSetting, EFFECT_RETUNE, EFFECT_SYNTH_PORTA, Format, Instrument, Loop, LoopKind, Module, Pattern,
     Sample, VolCmd,
 };
-use crate::synth::{Change, Step, Synth};
+use crate::synth::{Change, Replay, Step, Synth};
 
 const HEADER_SIZE: usize = 100;
 /// Bytes of one position in the sequence.
@@ -100,7 +100,7 @@ const PACK_BASE: usize = 90;
 /// Note numbers from here up do not fit a pattern, and are written this
 /// much lower.
 const WRAPPED_NOTES: i32 = 120;
-const WRAP_SHIFT: i32 = 72;
+const WRAP_SHIFT: i32 = 84;
 /// The most steps all scripts together may come to. Real files need a few
 /// thousand; one built to make every sound's script span every sequence
 /// asks for millions.
@@ -115,8 +115,9 @@ const EFFECT_SPEED: u8 = 15;
 
 /// The period table of the replay routine, which a note number (after
 /// transposes, modulo 128) indexes: four octaves from 1712, an octave
-/// held at the shortest period, an octave below the first, then the four
-/// octaves again and the shortest period to the end.
+/// held at the shortest period, an octave below the first, an octave two
+/// below (too long for the routine to play), then the four octaves again
+/// for as far as the numbers go.
 const PERIODS: [u16; 128] = {
     const OCTAVES: [u16; 48] = [
         1712, 1616, 1524, 1440, 1356, 1280, 1208, 1140, 1076, 1016, 960, 906, 856, 808, 762, 720, 678, 640, 604,
@@ -127,27 +128,35 @@ const PERIODS: [u16; 128] = {
     let mut index = 0;
     while index < 48 {
         table[index] = OCTAVES[index];
-        table[72 + index] = OCTAVES[index];
         index += 1;
     }
     index = 0;
     while index < 12 {
         table[60 + index] = OCTAVES[index] * 2;
+        table[72 + index] = OCTAVES[index] * 4;
+        index += 1;
+    }
+    index = 84;
+    while index < 128 {
+        table[index] = OCTAVES[index - 84];
         index += 1;
     }
     table
 };
 const SHORTEST_PERIOD: u16 = 113;
+/// The longest each routine lets a period be.
+const LONGEST_PERIOD_13: u16 = 1712;
 const LONGEST_PERIOD: u16 = 3424;
 
 /// The note the pattern note for entry `index` of [`PERIODS`] is played
-/// as, so that ProTracker's own table gives (to within a unit) the same
-/// period.
+/// as. For most entries ProTracker's own table then gives (to within a
+/// unit) the same period; the script's table has the last word anyway.
 fn key_note(index: usize) -> u8 {
     (match index {
         0..=47 => index + 37,
         48..=59 => 84,
-        _ => index - 35,
+        60..=83 => index - 35,
+        _ => index - 47,
     }) as u8
 }
 
@@ -402,8 +411,6 @@ impl Translator<'_> {
     /// step made from that byte, or from the next byte that made one.
     fn translate(&mut self, data: &[u8], padded: usize, volume: bool, first: usize, steps: &mut Vec<Step>) {
         let byte = |at: usize| data.get(at).copied().unwrap_or(0);
-        // The level script's speed: its steps are that many ticks apart.
-        let pace = if byte(0) > 0 { byte(0) } else { 255 };
         let mut step_at: BTreeMap<usize, usize> = BTreeMap::new();
         let mut jumps: Vec<usize> = Vec::new();
         let mut waiting = vec![first];
@@ -498,7 +505,7 @@ impl Translator<'_> {
                     // over), or change to one when the present one ends.
                     0xE2 | 0xE4 if !volume => {
                         if command == 0xE2 {
-                            steps.push(Step::Restart { track: 1, step: 0 });
+                            steps.push(Step::Restart { track: 1, step: 1 });
                         }
                         let when = if command == 0xE4 { Change::AtWaveEnd } else { Change::Now };
                         steps.push(self.wave(one(&mut at).wrapping_add(1), when));
@@ -522,10 +529,14 @@ impl Translator<'_> {
                     // further apart.
                     0xE8 => {
                         let ticks = one(&mut at);
-                        if volume && pace > 1 {
-                            steps.push(Step::Pace(1));
-                            steps.push(Step::Wait(ticks as u16 + pace as u16 - 2));
-                            steps.push(Step::Pace(pace));
+                        if volume {
+                            // 1.4 counts from the next tick; the older
+                            // routine counts this one too.
+                            if self.fc14 {
+                                steps.push(Step::Sustain(ticks));
+                            } else if ticks != 0 {
+                                steps.push(Step::Sustain(ticks - 1));
+                            }
                         } else if ticks != 0 {
                             steps.push(Step::Wait(ticks as u16 - 1));
                         }
@@ -533,7 +544,7 @@ impl Translator<'_> {
                     // 1.4: start a recording from a sample pack.
                     0xE9 if !volume && self.fc14 => {
                         let (pack, recording) = pair(&mut at);
-                        steps.push(Step::Restart { track: 1, step: 0 });
+                        steps.push(Step::Restart { track: 1, step: 1 });
                         let number = recording
                             .wrapping_add(1)
                             .wrapping_add(pack.wrapping_mul(PACK_SIZE as u8).wrapping_add(PACK_BASE as u8));
@@ -605,12 +616,27 @@ pub fn load(data: &[u8]) -> Result<Module> {
         VoiceStep { pattern: sequence[at], transpose: sequence[at + 1] as i8, sound_transpose: sequence[at + 2] as i8 }
     };
     let patterns = reader.at(header.patterns_offset)?.bytes(header.patterns_size)?;
-    let frequencies = reader.at(header.frequencies_offset)?.bytes(header.frequencies_size)?;
-    let mut volumes = reader.at(header.volumes_offset)?.bytes(header.volumes_size)?.to_vec();
-    // One more sound, silent, for patterns that name a sound the file
-    // lacks: speed 1, frequency sequence 0, no vibrato, level 0, end.
-    volumes.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0xE1]);
-    let sounds = (header.volumes_size / SEQUENCE_SIZE + 1).min(255);
+    // Nothing bounds the sequence numbers: one past a table reads whatever
+    // the file holds there, and so must these run on to its end.
+    reader.at(header.frequencies_offset)?.bytes(header.frequencies_size)?;
+    reader.at(header.volumes_offset)?.bytes(header.volumes_size)?;
+    let frequencies = data.get(header.frequencies_offset..).unwrap_or(&[]);
+    let frequencies = &frequencies[..frequencies.len().min(SEQUENCE_SIZE * MAX_SEQUENCES)];
+    let volumes = data.get(header.volumes_offset..).unwrap_or(&[]);
+    // The sounds: those of the table, and any the patterns name past it.
+    let sound_number = |info: u8, transpose: i8| (info & 0x3F).wrapping_add(transpose as u8).min(254) as usize;
+    let mut sounds = (header.volumes_size / SEQUENCE_SIZE + 1).min(255);
+    for position in 0..positions {
+        for voice in 0..VOICES {
+            let step = voice_step(position, voice);
+            let at = step.pattern as usize * ROWS * 2;
+            for row in patterns.get(at..).unwrap_or(&[]).chunks_exact(2).take(ROWS) {
+                if row[0] & 0x7F != 0 && !(fc14 && row[0] == PATTERN_END) {
+                    sounds = sounds.max(sound_number(row[1], step.sound_transpose) + 1);
+                }
+            }
+        }
+    }
 
     let mut module = Module::new(Format::Mod);
     module.type_name = if fc14 { "fc" } else { "smod" }.to_string();
@@ -620,7 +646,12 @@ pub fn load(data: &[u8]) -> Result<Module> {
     module.channel_settings = (0..VOICES)
         .map(|voice| ChannelSetting { pan: if matches!(voice, 1 | 2) { 192 } else { 64 }, ..ChannelSetting::default() })
         .collect();
-    module.initial_speed = 3;
+    // The first position's speed, or 3. (The routine's lead-in is a tick
+    // short of it, which settles which ticks are every other one.)
+    module.initial_speed = match sequence.get(12) {
+        Some(0) | None => 3,
+        Some(speed) => (*speed).min(31) as u32,
+    };
     module.initial_tempo = 125;
     module.amiga = true;
     module.use_instruments = true;
@@ -656,15 +687,17 @@ pub fn load(data: &[u8]) -> Result<Module> {
             for row in 0..ROWS {
                 let Some((note, info)) = row_bytes(pattern, row) else { break };
                 let cell = &mut cells[row * VOICES + voice];
-                if note == PATTERN_END {
+                // (Only 1.4 has the marker; to the older versions it is a
+                // note.)
+                let marker = fc14 && note == PATTERN_END;
+                if marker {
                     end_row = end_row.min(row);
                 }
-                if note > 0 && note != PATTERN_END {
+                if note & 0x7F != 0 && !marker {
                     last_note[voice] = note;
                     let wrapped;
                     (cell.note, wrapped) = note_for(note);
-                    let sound = (info & 0x3F) as i32 + step.sound_transpose as i32 + 1;
-                    cell.instrument = if (1..=sounds as i32).contains(&sound) { sound as u8 } else { sounds as u8 };
+                    cell.instrument = sound_number(info, step.sound_transpose) as u8 + 1;
                     if wrapped {
                         let copy = shifted_sounds.iter().position(|sound| *sound == cell.instrument).or_else(|| {
                             (sounds + shifted_sounds.len() < 255).then(|| {
@@ -692,8 +725,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
                     }
                 }
                 // Portamento: on with the amount in the next row's info
-                // byte (five bits and a sign; 1.0 to 1.3 slide twice as
-                // fast), or off.
+                // byte (five bits and a sign), or off.
                 if info & 0xC0 != 0 {
                     cell.effect = EFFECT_SYNTH_PORTA;
                     cell.param = 0;
@@ -701,9 +733,6 @@ pub fn load(data: &[u8]) -> Result<Module> {
                 if info & 0x80 != 0 {
                     let amount = row_bytes(pattern, row + 1).map_or(0, |(_, info)| info);
                     let mut slide = (amount & 0x1F) as i8;
-                    if !fc14 {
-                        slide *= 2;
-                    }
                     if amount > 0x1F {
                         slide = -slide;
                     }
@@ -712,7 +741,10 @@ pub fn load(data: &[u8]) -> Result<Module> {
             }
         }
         let speed = sequence[position * POSITION_SIZE + 12];
-        if speed != 0 {
+        // The routine counts the voices' moves to their next position, and
+        // takes a speed every fourth after the fifth: the second
+        // position's is passed over.
+        if speed != 0 && position != 1 {
             song_effect(&mut cells, 0, EFFECT_SPEED, speed.min(31));
         }
         // The pattern ends on the row before the marker.
@@ -729,6 +761,13 @@ pub fn load(data: &[u8]) -> Result<Module> {
     reader.seek(header.samples_offset)?;
     for (index, info) in header.samples.iter().enumerate() {
         if info.length == 0 {
+            // 1.4's routine puts two bytes after every slot, though the
+            // tracker saved them only after those that hold something:
+            // the samples past an empty slot are read that much late. (A
+            // pack is still found by its mark.)
+            if fc14 && !reader.at(reader.pos()).is_ok_and(|mut peek| peek.bytes(4).is_ok_and(|magic| magic == b"SSMP")) {
+                reader.skip(2.min(reader.len().saturating_sub(reader.pos())))?;
+            }
             continue;
         }
         let is_pack = fc14 && reader.at(reader.pos()).is_ok_and(|mut peek| peek.bytes(4).is_ok_and(|magic| magic == b"SSMP"));
@@ -770,22 +809,49 @@ pub fn load(data: &[u8]) -> Result<Module> {
     samples.push(Sample { name: "(silence)".to_string(), data: vec![0; 2], ..wave_sample(&[0, 0]) });
     module.samples = samples;
 
+    // 1.0 to 1.3 stop their table at entry 83. The entries after it are
+    // read from what follows in the routine: its list of samples, five
+    // words each (where it starts, which depends on where the file was
+    // loaded and is taken as 0 here, then the length, a 0 and the loop's
+    // length).
+    let mut periods = PERIODS.to_vec();
+    if !fc14 {
+        for (entry, period) in periods.iter_mut().enumerate().skip(84) {
+            let word = entry - 84;
+            *period = header.samples.get(word / 5).map_or(0, |info| match word % 5 {
+                2 => info.length,
+                4 => info.loop_length,
+                _ => 0,
+            });
+        }
+    }
+
     // Sounds: a volume sequence each, which names its frequency sequence.
     let mut translator = Translator { fc14, playable: &playable, rest, budget: MAX_STEPS };
     for sound in 0..sounds {
         let volume = volumes.get(sound * SEQUENCE_SIZE..).unwrap_or(&[]);
+        // (Past the table a script may find no end; a few thousand steps
+        // outlast any note.)
+        let volume = &volume[..volume.len().min(SEQUENCE_SIZE * 16)];
         let byte = |at: usize| volume.get(at).copied().unwrap_or(0);
         let first = byte(1) as usize;
         let frequency = |at: usize| frequencies.get(first * SEQUENCE_SIZE + at).copied().unwrap_or(0);
 
         // The waveform the note starts on is the one its frequency
-        // sequence asks for first.
-        let mut number = frequency(1);
-        if frequency(0) == 0xE9 {
-            number = (PACK_BASE as u8).wrapping_add(number.wrapping_mul(PACK_SIZE as u8)).wrapping_add(frequency(2));
-        }
-        let number = number as usize + 1;
-        let start = if playable.get(number - 1) == Some(&true) { number as u8 } else { rest as u8 };
+        // sequence asks for first. A sequence that begins with no such
+        // command leaves the voice as it was (see `Replay`).
+        let number = match frequency(0) {
+            0xE2 | 0xE4 => Some(frequency(1)),
+            0xE9 if fc14 => Some(
+                (PACK_BASE as u8).wrapping_add(frequency(1).wrapping_mul(PACK_SIZE as u8)).wrapping_add(frequency(2)),
+            ),
+            _ => None,
+        };
+        let number = number.map(|number| number as usize + 1);
+        let start = match number {
+            Some(number) if playable.get(number - 1) == Some(&true) => number as u8,
+            _ => rest as u8,
+        };
 
         let mut pitch = vec![Step::Vibrato { speed: byte(2), depth: byte(3), delay: byte(4) }];
         translator.translate(frequencies, SEQUENCE_SIZE * MAX_SEQUENCES, false, first, &mut pitch);
@@ -796,9 +862,10 @@ pub fn load(data: &[u8]) -> Result<Module> {
             keymap: (0..120).map(|index| (key_note(index), start)).collect(),
             synth: Some(Synth {
                 tracks: vec![pitch, level],
-                periods: PERIODS.to_vec(),
-                period_range: (SHORTEST_PERIOD, LONGEST_PERIOD),
+                periods: periods.clone(),
+                period_range: (SHORTEST_PERIOD, if fc14 { LONGEST_PERIOD } else { LONGEST_PERIOD_13 }),
                 rest,
+                replay: Replay::FutureComposer,
             }),
             ..Instrument::default()
         });
@@ -975,12 +1042,13 @@ mod tests {
         let module = load(&tiny(false).build()).unwrap();
         assert_eq!((module.format, module.type_name.as_str()), (Format::Mod, "smod"));
         assert_eq!(module.format_name, "Future Composer 1.0 - 1.3");
-        assert_eq!((module.channels, module.initial_speed, module.initial_tempo), (4, 3, 125));
+        assert_eq!((module.channels, module.initial_speed, module.initial_tempo), (4, 6, 125));
         assert!(module.amiga && module.use_instruments);
         assert_eq!(module.orders, [0, 1]);
         assert_eq!(module.patterns.len(), 2);
         assert!(module.patterns.iter().all(|pattern| pattern.rows == ROWS));
-        // Two sounds and the silent one.
+        // Two sounds, and one past the table made of what the file holds
+        // there.
         assert_eq!(module.instruments.len(), 3);
         // Ten samples, the 47 waveforms, the rest.
         assert_eq!(module.samples.len(), 58);
@@ -996,18 +1064,19 @@ mod tests {
         // Position 0: voice 0 plays pattern 0 as written, with the speed
         // beside its first note and the break on the row before the end.
         assert_eq!(cell(&module, 0, 0, 0), Cell { note: 14, instrument: 1, effect: EFFECT_SPEED, param: 6, ..Cell::default() });
-        // Portamento down by 5, twice as fast in the old versions.
+        // Portamento down by 5.
         let slide = cell(&module, 0, 2, 0);
-        assert_eq!((slide.note, slide.instrument, slide.effect, slide.param as i8), (25, 2, EFFECT_SYNTH_PORTA, -10));
-        assert_eq!(cell(&module, 0, 4, 0), Cell { effect: EFFECT_BREAK, ..Cell::default() });
+        assert_eq!((slide.note, slide.instrument, slide.effect, slide.param as i8), (25, 2, EFFECT_SYNTH_PORTA, -5));
+        // (Before 1.4 there is no mark for a pattern's end.)
+        assert!(cell(&module, 0, 4, 0).effect == 0);
         // Voice 1 plays pattern 1 an octave up with the next sound.
         assert_eq!(cell(&module, 0, 1, 1), Cell { note: 14, instrument: 2, effect: EFFECT_SYNTH_PORTA, ..Cell::default() });
         assert_eq!(cell(&module, 0, 1, 2), Cell { note: 2, instrument: 1, effect: EFFECT_SYNTH_PORTA, ..Cell::default() });
         // Voice 3 names a pattern the file lacks.
         assert!((0..ROWS).all(|row| cell(&module, 0, row, 3).is_empty()));
-        // Position 1: voice 0's transpose changes under its last note,
-        // which moves with it.
-        assert_eq!(cell(&module, 1, 0, 0), Cell { note: 0x18 + 2 + 1, effect: EFFECT_RETUNE, ..Cell::default() });
+        // Position 1: voice 0's transpose changes under its last note (the
+        // byte that ends a pattern from 1.4 on), which moves with it.
+        assert_eq!(cell(&module, 1, 0, 0), Cell { note: PATTERN_END + 2 + 1, effect: EFFECT_RETUNE, ..Cell::default() });
         assert!(cell(&module, 1, 0, 1).is_empty());
     }
 
@@ -1017,8 +1086,8 @@ mod tests {
         let synth = module.instruments[0].synth.as_ref().unwrap();
         assert_eq!(synth.periods.len(), 128);
         assert_eq!((synth.periods[0], synth.periods[11], synth.periods[47], synth.periods[59]), (1712, 906, 113, 113));
-        assert_eq!((synth.periods[60], synth.periods[72], synth.periods[119], synth.periods[127]), (3424, 1712, 113, 113));
-        assert_eq!((synth.period_range, synth.rest), ((113, 3424), 58));
+        assert_eq!((synth.periods[60], synth.periods[72]), (3424, 6848));
+        assert_eq!((synth.period_range, synth.rest), ((113, 1712), 58));
         // Every note of the sound starts on its first waveform.
         assert!(module.instruments[0].keymap.iter().all(|(_, sample)| *sample == 11));
         assert_eq!(module.instruments[0].keymap[0].0, 37);
@@ -1028,7 +1097,7 @@ mod tests {
             tracks(&module, 0)[0],
             [
                 Step::Vibrato { speed: 1, depth: 2, delay: 3 },
-                Step::Restart { track: 1, step: 0 },
+                Step::Restart { track: 1, step: 1 },
                 Step::Wave { sample: 11, when: Change::Now },
                 Step::Transpose(0),
                 Step::Transpose(12),
@@ -1037,7 +1106,7 @@ mod tests {
         );
         assert_eq!(
             tracks(&module, 0)[1],
-            [Step::Pace(1), Step::Volume(64), Step::Volume(48), Step::Wait(3), Step::Volume(32), Step::Jump(1)]
+            [Step::Pace(1), Step::Volume(64), Step::Volume(48), Step::Sustain(3), Step::Volume(32), Step::Jump(1)]
         );
         // The second sound's frequency sequence carries on in the first.
         assert_eq!(
@@ -1048,20 +1117,18 @@ mod tests {
                 Step::Note(5),
                 Step::Wait(2),
                 Step::Jump(5),
-                Step::Restart { track: 1, step: 0 },
+                Step::Restart { track: 1, step: 1 },
                 Step::Wave { sample: 11, when: Change::Now },
                 Step::Transpose(0),
                 Step::Transpose(12),
                 Step::Jump(8),
             ]
         );
-        // A level script two ticks a step still holds for ticks.
-        assert_eq!(
-            tracks(&module, 1)[1],
-            [Step::Pace(2), Step::Volume(64), Step::Pace(1), Step::Wait(2), Step::Pace(2), Step::End]
-        );
-        // The silent sound: frequency sequence 0, level 0.
-        assert_eq!(tracks(&module, 2)[1], [Step::Pace(1), Step::Volume(0), Step::Volume(0), Step::End]);
+        // A level script two ticks a step still holds for ticks: before
+        // 1.4, one fewer than it says.
+        assert_eq!(tracks(&module, 1)[1], [Step::Pace(2), Step::Volume(64), Step::Sustain(1), Step::End]);
+        // A sound past the table is whatever the file holds there.
+        assert_eq!(tracks(&module, 2)[1][..3], [Step::Pace(1), Step::Volume(6), Step::Volume(7)]);
     }
 
     #[test]
@@ -1090,8 +1157,9 @@ mod tests {
         assert_eq!(module.samples[10].data, [0x7F00, 0x7F00, -0x8000, -0x8000]);
         assert!(module.samples[10].loop_.is_active());
         assert!(module.samples[11].data.is_empty());
-        // Portamento is not doubled.
         assert_eq!(cell(&module, 0, 2, 0).param as i8, -5);
+        // 1.4 ends a pattern early.
+        assert_eq!(cell(&module, 0, 4, 0), Cell { effect: EFFECT_BREAK, ..Cell::default() });
 
         // The note starts on the recording; the byte after a bend is a
         // pitch.
@@ -1100,7 +1168,7 @@ mod tests {
             tracks(&module, 1)[0],
             [
                 Step::Vibrato { speed: 0, depth: 0, delay: 0 },
-                Step::Restart { track: 1, step: 0 },
+                Step::Restart { track: 1, step: 1 },
                 Step::Wave { sample: 92, when: Change::Now },
                 Step::Transpose(0),
                 Step::Bend { step: 2, ticks: 5 },
@@ -1162,12 +1230,12 @@ mod tests {
         // Two below the table's first entry.
         parts.sequence[0].0[0] = (0, -15, 0);
         let module = load(&parts.build()).unwrap();
-        // 0x0D - 15 = -2, which wraps to 126: written 72 lower, with a
+        // 0x0D - 15 = -2, which wraps to 126: written 84 lower, with a
         // fourth instrument made for it.
         assert_eq!(module.instruments.len(), 4);
         let note = cell(&module, 0, 0, 0);
-        assert_eq!((note.note, note.instrument), (126 - 72 + 1, 4));
-        assert_eq!(tracks(&module, 3)[0][3..5], [Step::Transpose(72), Step::Transpose(84)]);
+        assert_eq!((note.note, note.instrument), (126 - 84 + 1, 4));
+        assert_eq!(tracks(&module, 3)[0][3..5], [Step::Transpose(84), Step::Transpose(96)]);
         assert_eq!(tracks(&module, 3)[1], tracks(&module, 0)[1]);
         // The note that does not wrap keeps the sound itself.
         assert_eq!(cell(&module, 0, 2, 0).instrument, 2);

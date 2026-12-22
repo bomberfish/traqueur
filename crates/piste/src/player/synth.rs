@@ -24,7 +24,7 @@ use super::voice::Voice;
 use crate::mixer::FRAC_BITS;
 use crate::module::EFFECT_SYNTH_JUMP;
 use crate::song::Song;
-use crate::synth::{Change, Step, Synth};
+use crate::synth::{Change, Replay, Step, Synth};
 use crate::wave::{GUARD_BEFORE, Wave};
 
 /// Tracks of a script that are run; any beyond are ignored.
@@ -53,6 +53,8 @@ struct Track {
     next: u32,
     /// Turns still to sit out.
     wait: u16,
+    /// Ticks still to sit out, whatever the pace ([`Step::Sustain`]).
+    sustain: u8,
     /// A turn every so many ticks, and ticks until the next.
     pace: u8,
     countdown: u8,
@@ -81,6 +83,7 @@ impl Default for Track {
         Track {
             next: 0,
             wait: 0,
+            sustain: 0,
             pace: 1,
             countdown: 0,
             slide: 0,
@@ -99,16 +102,23 @@ impl Default for Track {
 impl Track {
     /// One tick of a level slide. The count wraps as the original's does:
     /// a slide of no steps that falls on a moving tick runs 255.
-    fn slide_on(&mut self, volume: &mut u16) {
+    fn slide_on(&mut self, volume: &mut u16, replay: Replay) {
         self.sliding = !self.sliding;
         if self.sliding {
             self.slides_left = self.slides_left.wrapping_sub(1);
             let target = *volume as i32 + self.slide as i32 * 256;
             // Sliding off the scale ends the slide.
-            if !(0..128 * 256).contains(&target) {
+            let ended = !(0..128 * 256).contains(&target);
+            if ended {
                 self.slides_left = 0;
             }
-            *volume = target.clamp(0, FULL as i32) as u16;
+            *volume = match replay {
+                // Future Composer keeps a level past 64, which the sound
+                // chip plays as full; one past 127 or below 0 is 0.
+                Replay::FutureComposer if ended => 0,
+                Replay::FutureComposer => target as u16,
+                Replay::Plain => target.clamp(0, FULL as i32) as u16,
+            };
         }
     }
 }
@@ -141,6 +151,7 @@ pub(super) struct SynthVoice {
     /// The voice's instrument has a script; everything else here is in
     /// use only then.
     on: bool,
+    replay: Replay,
     tracks: [Track; MAX_TRACKS],
     /// In 256ths of the 0..=64 scale.
     volume: u16,
@@ -209,6 +220,7 @@ impl Default for SynthVoice {
     fn default() -> Self {
         SynthVoice {
             on: false,
+            replay: Replay::Plain,
             tracks: [Track::default(); MAX_TRACKS],
             volume: FULL,
             pitch: Pitch::Offset(0),
@@ -260,6 +272,11 @@ impl SynthVoice {
             period + self.shift as f64
         };
         if self.limited && self.longest > 0 {
+            // Future Composer compares a word of periods unsigned: one slid
+            // below nothing counts as too long.
+            if period < 0.0 && self.replay == Replay::FutureComposer {
+                return self.longest as f64;
+            }
             period = period.min(self.longest as f64);
         }
         period.max(self.shortest as f64)
@@ -270,21 +287,26 @@ impl SynthVoice {
     pub(super) fn gain(&self) -> f32 {
         match (self.on, self.resting) {
             (false, _) => 1.0,
-            (true, false) => self.volume as f32 / FULL as f32,
+            (true, false) => self.volume.min(FULL) as f32 / FULL as f32,
             (true, true) => 0.0,
         }
     }
 
     /// A tick of the vibrato and the pitch bend, which run on by
     /// themselves between the steps that set them.
-    fn sway(&mut self) {
+    ///
+    /// `other_tick` is whether this is one of the song's every other ticks,
+    /// by which Future Composer bends.
+    fn sway(&mut self, other_tick: bool) {
         if self.vibrato_set && self.vibrato_delay > 0 {
             self.vibrato_delay -= 1;
-        } else if self.vibrato_depth != 0 {
+        } else if self.vibrato_set {
+            // The swing turns on reaching the top, but stays a second tick
+            // at the bottom. (A depth of 0 brings it back to the middle.)
             let top = self.vibrato_depth as i32 * 2;
             if self.vibrato_rising {
                 self.vibrato_value += self.vibrato_speed as i32;
-                if self.vibrato_value > top {
+                if self.vibrato_value >= top {
                     self.vibrato_value = top;
                     self.vibrato_rising = false;
                 }
@@ -297,7 +319,10 @@ impl SynthVoice {
             }
         }
         if self.bends_left != 0 {
-            self.bending = !self.bending;
+            self.bending = match self.replay {
+                Replay::FutureComposer => other_tick,
+                Replay::Plain => !self.bending,
+            };
             if self.bending {
                 self.bends_left -= 1;
                 self.bend = (self.bend - self.bend_step as i32 * 4).clamp(-(1 << 20), 1 << 20);
@@ -342,6 +367,11 @@ fn playable(song: &Song, sample: usize) -> bool {
     song.waves.get(sample).is_some_and(|wave| !wave.main.is_empty())
 }
 
+/// Whether a sample is nothing but its loop, as a synthetic waveform is.
+fn whole_loop(song: &Song, sample: usize) -> bool {
+    song.waves.get(sample).is_some_and(|wave| wave.main.loops() && wave.main.loop_start == 0)
+}
+
 /// A script's change of waveform.
 fn change_wave(song: &Song, voice: &mut Voice, sample: u16, when: Change) {
     let Some(mut target) = (sample as usize).checked_sub(1) else { return };
@@ -357,12 +387,17 @@ fn change_wave(song: &Song, voice: &mut Voice, sample: u16, when: Change) {
         voice.synth.queued = u16::try_from(target + 1).unwrap_or(0);
         return;
     }
-    if voice.sample == target {
+    // Future Composer stops the channel's DMA to start a wave, which starts
+    // a recording again. (The one-cycle waves go round too fast to tell, and
+    // keep their place.)
+    let again = voice.synth.replay == Replay::FutureComposer
+        && !(whole_loop(song, voice.sample) && whole_loop(song, target));
+    if voice.sample == target && !again {
         return;
     }
     voice.sample = target;
     let end = playing(song, voice).map_or(0, |wave| if wave.loops() { wave.loop_end } else { wave.end });
-    if resting || (voice.cursor.position >> FRAC_BITS) >= end as u64 {
+    if resting || again || (voice.cursor.position >> FRAC_BITS) >= end as u64 {
         voice.cursor.position = 0;
     }
 }
@@ -403,6 +438,7 @@ fn synth_jump(synth: &Synth, state: &mut SynthVoice, to: u8) {
 /// One track's turn on this tick.
 fn turn(song: &Song, synth: &Synth, voice: &mut Voice, index: usize) {
     let mut track = voice.synth.tracks[index];
+    let replay = voice.synth.replay;
     if let Some((ticks, then)) = track.hold {
         track.hold = match ticks.checked_sub(1) {
             Some(ticks) => Some((ticks, then)),
@@ -413,9 +449,13 @@ fn turn(song: &Song, synth: &Synth, voice: &mut Voice, index: usize) {
         };
     }
     'turn: {
+        if track.sustain != 0 {
+            track.sustain -= 1;
+            break 'turn;
+        }
         // A level slide holds its track up until it is done.
         if track.slides_left != 0 {
-            track.slide_on(&mut voice.synth.volume);
+            track.slide_on(&mut voice.synth.volume, replay);
             break 'turn;
         }
         if track.pace == 0 {
@@ -469,6 +509,10 @@ fn turn(song: &Song, synth: &Synth, voice: &mut Voice, index: usize) {
                     track.wait = turns;
                     break;
                 }
+                Step::Sustain(ticks) => {
+                    track.sustain = ticks;
+                    break;
+                }
                 Step::Pace(ticks) => {
                     track.pace = ticks;
                     track.countdown = ticks.wrapping_sub(1);
@@ -512,7 +556,7 @@ fn turn(song: &Song, synth: &Synth, voice: &mut Voice, index: usize) {
                 Step::VolumeSlide { step, ticks } => {
                     track.slide = step;
                     track.slides_left = ticks;
-                    track.slide_on(&mut voice.synth.volume);
+                    track.slide_on(&mut voice.synth.volume, replay);
                     break;
                 }
                 Step::Mark(_) | Step::ArpeggioNote(_) => {}
@@ -552,6 +596,17 @@ impl Player {
     /// the instant change of pitch that goes with them.
     pub(super) fn auto_slides(&mut self) {
         let row_start = self.tick == 0;
+        // Future Composer counts off every other tick from the song's start.
+        // Its first row comes a row less one tick after that.
+        let module = &self.song.module;
+        self.other_tick = (self.script_ticks + module.initial_speed as u64) & 1 == 1;
+        self.script_ticks += 1;
+        // Version 1.4 slides on those ticks; the older ones on every tick.
+        let porta_on = match module.type_name.as_str() {
+            "smod" => Some(true),
+            "fc" => Some(self.other_tick),
+            _ => None,
+        };
         for state in &mut self.channels {
             if row_start {
                 let has_note = (1..=120).contains(&state.cell.note);
@@ -567,9 +622,13 @@ impl Player {
             }
             let slide = &mut state.auto_slide;
             if slide.amount != 0 {
-                slide.moving = !slide.moving;
+                slide.moving = porta_on.unwrap_or(!slide.moving);
                 if slide.moving {
-                    state.period = (state.period - slide.amount as i32 * 4).clamp(SLIDE_RANGE.0, SLIDE_RANGE.1);
+                    // Future Composer keeps what it has slid apart from the
+                    // note, and limits only the sum: the channel's share
+                    // may go anywhere a word of periods can.
+                    let range = if porta_on.is_some() { (i16::MIN as i32 * 4, i16::MAX as i32 * 4) } else { SLIDE_RANGE };
+                    state.period = (state.period - slide.amount as i32 * 4).clamp(range.0, range.1);
                 }
             }
         }
@@ -589,6 +648,7 @@ impl Player {
         let Some(synth) = &instrument.synth else { return };
         voice.synth.on = true;
         voice.synth.rest = synth.rest;
+        voice.synth.replay = synth.replay;
         let channel = self.channels.get(voice.channel).filter(|_| voice.foreground);
         // A synth jump on the row's first tick.
         if let Some(channel) = channel.filter(|channel| channel.cell.effect == EFFECT_SYNTH_JUMP && self.tick == 0 && self.pass == 0) {
@@ -597,7 +657,7 @@ impl Player {
         for index in 0..synth.tracks.len().min(MAX_TRACKS) {
             turn(song, synth, voice, index);
         }
-        voice.synth.sway();
+        voice.synth.sway(self.other_tick);
         voice.synth.wobble_on(song, synth);
         voice.synth.resting = synth.rest != 0 && voice.sample + 1 == synth.rest as usize;
 
@@ -607,7 +667,7 @@ impl Player {
         let state = &mut voice.synth;
         state.shortest = synth.period_range.0 as i32 * 4;
         state.longest = synth.period_range.1 as i32 * 4;
-        state.limited = state.bend != 0;
+        state.limited = state.bend != 0 || synth.replay == Replay::FutureComposer;
         state.shift = state.bend;
         state.note_shift = 0;
         if state.wobble_depth != 0 {
@@ -642,6 +702,42 @@ impl Player {
                 reach += 24;
             }
             state.shift += swing * 4;
+        }
+    }
+
+    /// What a note on a channel takes over from the one before it there,
+    /// `before` (its voice, if any). `voice` is the new note's, not yet run.
+    pub(super) fn carry_synth(&self, song: &Song, voice: &mut Voice, before: (SynthVoice, usize)) {
+        let module = &song.module;
+        let synth = voice.instrument.checked_sub(1).and_then(|index| module.instruments.get(index)?.synth.as_ref());
+        let Some(synth) = synth.filter(|synth| synth.replay == Replay::FutureComposer) else { return };
+        let (old, sample) = before;
+        let state = &mut voice.synth;
+        state.volume = if old.on { old.volume } else { 0 };
+        state.pitch = old.pitch;
+        (state.bend_step, state.bends_left) = (old.bend_step, old.bends_left);
+        let pace = match synth.tracks.get(1).and_then(|steps| steps.first()) {
+            Some(Step::Pace(ticks)) => *ticks,
+            _ => return,
+        };
+        let level = old.tracks[1];
+        state.tracks[1] = Track {
+            next: 1,
+            pace,
+            countdown: pace.saturating_sub(1),
+            slide: level.slide,
+            slides_left: level.slides_left,
+            sliding: level.sliding,
+            ..Track::default()
+        };
+        // A script that names no wave at first leaves the channel going
+        // round the loop it was on.
+        if synth.rest != 0 && voice.sample + 1 == synth.rest as usize && old.on {
+            let last = (old.queued as usize).checked_sub(1).unwrap_or(sample);
+            if let Some(wave) = song.waves.get(last).filter(|wave| wave.main.loops()) {
+                voice.sample = last;
+                voice.cursor.position = (wave.main.loop_start as u64) << FRAC_BITS;
+            }
         }
     }
 
@@ -754,7 +850,7 @@ mod tests {
         ];
         module.instruments.push(Instrument {
             keymap: (1..=120).map(|note| (note, first)).collect(),
-            synth: Some(Synth { tracks, periods: periods(), period_range: (113, 3424), rest: REST }),
+            synth: Some(Synth { tracks, periods: periods(), period_range: (113, 3424), rest: REST, ..Synth::default() }),
             ..Instrument::default()
         });
         module.use_instruments = true;
@@ -856,11 +952,11 @@ mod tests {
         let mut voice = SynthVoice { vibrato_speed: 1, vibrato_depth: 2, vibrato_delay: 2, vibrato_set: true, vibrato_value: 2, ..SynthVoice::default() };
         let swing: Vec<i32> = (0..14)
             .map(|_| {
-                voice.sway();
+                voice.sway(false);
                 voice.vibrato_value - voice.vibrato_depth as i32
             })
             .collect();
-        assert_eq!(swing, [0, 0, -1, -2, -2, -1, 0, 1, 2, 2, 1, 0, -1, -2]);
+        assert_eq!(swing, [0, 0, -1, -2, -2, -1, 0, 1, 2, 1, 0, -1, -2, -2]);
 
         // In a note: the pitch stays put through the delay, then moves.
         let track = vec![Step::Vibrato { speed: 4, depth: 8, delay: 10 }, Step::Transpose(0), Step::End];
@@ -919,6 +1015,67 @@ mod tests {
         let left = render(module(vec![hold, level], HIGH as u8, vec![note()]), 8 * TICK);
         let heard: Vec<i32> = levels(&left, 8).iter().map(|level| level * 10 / 64).collect();
         assert_eq!(heard, [10, 2, 2, 0, 4, 4, 4, 4]);
+    }
+
+    #[test]
+    fn future_composer_slides_a_level_past_full_and_drops_it_to_nothing_off_the_scale() {
+        let slide = |from: u16, step: i8| {
+            let mut track = Track { slide: step, slides_left: 1, ..Track::default() };
+            let mut volume = from * 256;
+            track.slide_on(&mut volume, Replay::FutureComposer);
+            (volume / 256, track.slides_left)
+        };
+        assert_eq!(slide(60, 8), (68, 0));
+        assert_eq!(slide(124, 8), (0, 0));
+        assert_eq!(slide(4, -8), (0, 0));
+    }
+
+    #[test]
+    fn future_composer_bends_on_the_songs_every_other_tick() {
+        let mut voice = SynthVoice { replay: Replay::FutureComposer, bend_step: 1, bends_left: 3, ..SynthVoice::default() };
+        let bends: Vec<i32> = [false, false, true, false, true, true]
+            .into_iter()
+            .map(|other_tick| {
+                voice.sway(other_tick);
+                -voice.bend / 4
+            })
+            .collect();
+        assert_eq!(bends, [0, 0, 1, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_sustain_counts_ticks_whatever_the_pace() {
+        let hold = vec![Step::Transpose(0), Step::End];
+        let level = vec![Step::Pace(3), Step::Volume(48), Step::Sustain(2), Step::Volume(32), Step::End];
+        let left = render(module(vec![hold, level], HIGH as u8, vec![note()]), 9 * TICK);
+        let heard: Vec<i32> = levels(&left, 9).iter().map(|level| level * 48 / 64).collect();
+        assert_eq!(heard[..4], [48, 48, 48, 48]);
+        assert_eq!(heard[8], 32);
+    }
+
+    #[test]
+    fn a_future_composer_note_takes_over_the_level_of_the_one_before() {
+        let play = |replay: Replay| {
+            let hold = vec![Step::Transpose(0), Step::End];
+            // The level script waits a whole pace before it first moves.
+            let level = vec![Step::Pace(4), Step::Volume(16), Step::End];
+            let mut cells = vec![note()];
+            cells.resize(2, Cell::default());
+            cells[1] = note();
+            let mut module = module(vec![hold, level], HIGH as u8, cells);
+            module.instruments[0].synth.as_mut().unwrap().replay = replay;
+            let mut player = Player::new(Song::new(module), 48_000);
+            let mut heard = Vec::new();
+            for _ in 0..8 {
+                player.next_tick();
+                heard.push(player.voices[0].synth.volume / 256);
+            }
+            heard
+        };
+        // (The second note comes on tick 6.)
+        assert_eq!(play(Replay::Plain)[5..], [16, 16, 16]);
+        assert_eq!(play(Replay::FutureComposer)[..3], [0, 0, 0]);
+        assert_eq!(play(Replay::FutureComposer)[5..], [16, 16, 16]);
     }
 
     #[test]

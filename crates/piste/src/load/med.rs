@@ -1860,7 +1860,7 @@ fn synth(script: &Script, samples: usize, rest: u16, shortest: u16) -> Synth {
             }
         }
     }
-    Synth { tracks, periods: Vec::new(), period_range: (shortest, u16::MAX), rest }
+    Synth { tracks, periods: Vec::new(), period_range: (shortest, u16::MAX), rest, ..Synth::default() }
 }
 
 /// `round(8363 * 2^(semitones / 12 + finetune / 96))`: the rate a sample

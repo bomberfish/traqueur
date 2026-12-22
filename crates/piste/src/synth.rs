@@ -29,6 +29,20 @@ pub enum Change {
     AtWaveEnd,
 }
 
+/// Whose replay routine runs a script, where their bookkeeping differs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Replay {
+    /// The steps mean what they say, and every note starts afresh.
+    #[default]
+    Plain,
+    /// Future Composer 1.0 to 1.3 and 1.4. A note leaves its level, its
+    /// pitch byte, its wave and its slides to the next on the channel; the
+    /// level script (the second track) first moves a whole pace after the
+    /// note begins; every other tick is counted from the song's start, not
+    /// the note's; and a recording asked for starts from its beginning.
+    FutureComposer,
+}
+
 /// One step of a script.
 ///
 /// A track runs its steps one after another within a tick until one of
@@ -44,6 +58,10 @@ pub enum Step {
     Jump(u16),
     /// Sit out this many turns after this one. Ends the turn.
     Wait(u16),
+    /// Sit out this many ticks after this one, whatever the pace, which
+    /// counts on from where it was afterwards. A restart does not cut it
+    /// short. Ends the turn. (Future Composer's level sustain.)
+    Sustain(u8),
     /// From now on the track takes a turn only every so many ticks,
     /// counted from this one: 1 is every tick.
     Pace(u8),
@@ -156,4 +174,6 @@ pub struct Synth {
     /// wave runs out, so its scripts carry on and may start another wave;
     /// without one, the voice ends with its wave.
     pub rest: u16,
+    /// The routine that runs the scripts.
+    pub replay: Replay,
 }
