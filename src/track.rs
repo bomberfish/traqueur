@@ -1,9 +1,10 @@
 //! Loading modules: the engine's [`LoadedTrack`] and the interface's
 //! [`TrackInfo`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
 use piste::module::Module;
@@ -160,32 +161,82 @@ pub struct Loaded {
     pub info: Arc<TrackInfo>,
 }
 
-/// Files that exist only in memory. A browser hands the app a file's bytes
-/// and never a path, so such files stand in the playlist under made-up
-/// paths and are read from here.
-static HELD: parking_lot::Mutex<std::collections::BTreeMap<PathBuf, Arc<[u8]>>> =
-    parking_lot::Mutex::new(std::collections::BTreeMap::new());
+/// Files that are not on a disk this process can see. A browser hands the
+/// app a file and never a path, so such files stand in the playlist under
+/// made-up paths, and their bytes are here only while somebody is using them
+/// (see `lend`).
+static HELD: parking_lot::Mutex<BTreeMap<PathBuf, Held>> = parking_lot::Mutex::new(BTreeMap::new());
 
-/// Keeps a file's bytes in memory and returns the path it will answer to.
-pub fn hold(name: &str, bytes: Vec<u8>) -> PathBuf {
-    let mut held = HELD.lock();
-    // A folder per file, so two files of one name stay apart.
-    let name = Path::new(name).file_name().map_or_else(|| "module".into(), |name| name.to_os_string());
-    let path = Path::new("/held").join(held.len().to_string()).join(name);
-    held.insert(path.clone(), bytes.into());
-    path
+struct Held {
+    size: u64,
+    bytes: Option<Weak<[u8]>>,
+}
+
+/// Records a file of `size` bytes under a made-up path.
+pub fn hold(path: PathBuf, size: u64) {
+    HELD.lock().insert(path, Held { size, bytes: None });
+}
+
+/// The bytes of a held file, if somebody is using them.
+pub fn lent(path: &Path) -> Option<Arc<[u8]>> {
+    HELD.lock().get(path)?.bytes.as_ref()?.upgrade()
+}
+
+/// Makes a held file's bytes readable for as long as what is returned lives.
+pub fn lend(path: &Path, bytes: Vec<u8>) -> Arc<[u8]> {
+    let bytes: Arc<[u8]> = bytes.into();
+    if let Some(held) = HELD.lock().get_mut(path) {
+        held.bytes = Some(Arc::downgrade(&bytes));
+    }
+    bytes
 }
 
 fn is_held(path: &Path) -> bool {
     HELD.lock().contains_key(path)
 }
 
-/// A file's contents, from memory if it is held there, else from disk.
+/// The held files under the directory `path`, in the order a walk of a
+/// directory on disk would find them.
+fn held_under(path: &Path) -> Vec<PathBuf> {
+    let held = HELD.lock();
+    let after = held.range::<Path, _>((Bound::Excluded(path), Bound::Unbounded));
+    let mut under: Vec<PathBuf> =
+        after.map(|(file, _)| file).take_while(|file| file.starts_with(path)).cloned().collect();
+    under.sort_by_cached_key(|file| {
+        file.iter().map(|name| name.to_string_lossy().to_lowercase()).collect::<Vec<_>>()
+    });
+    under
+}
+
+/// Whether `path` is a directory, on disk or among the held files.
+pub fn is_dir(path: &Path) -> bool {
+    if path.is_dir() {
+        return true;
+    }
+    let held = HELD.lock();
+    let mut after = held.range::<Path, _>((Bound::Excluded(path), Bound::Unbounded));
+    after.next().is_some_and(|(file, _)| file.starts_with(path))
+}
+
+/// A file's contents, from the page if it is held, else from disk.
 fn read(path: &Path) -> std::io::Result<Arc<[u8]>> {
-    if let Some(bytes) = HELD.lock().get(path) {
-        return Ok(bytes.clone());
+    if let Some(held) = HELD.lock().get(path) {
+        return held.bytes.as_ref().and_then(Weak::upgrade).ok_or_else(|| std::io::Error::other("the browser did not give it up"));
     }
     std::fs::read(path).map(Into::into)
+}
+
+/// The paths that are of the same length as another: the only ones that
+/// could be copies.
+pub fn same_length(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut lengths: HashMap<u64, Vec<&PathBuf>> = HashMap::new();
+    for path in paths {
+        let held = HELD.lock().get(path).map(|held| held.size);
+        if let Some(length) = held.or_else(|| std::fs::metadata(path).ok().map(|file| file.len())) {
+            lengths.entry(length).or_default().push(path);
+        }
+    }
+    lengths.into_values().filter(|alike| alike.len() > 1).flatten().cloned().collect()
 }
 
 /// Whether there is no longer a file to load at `path`.
@@ -196,21 +247,14 @@ pub fn is_missing(path: &Path) -> bool {
 /// The paths whose contents are the same as an earlier one's: the copies a
 /// playlist can do without. Files that cannot be read are never among them.
 pub fn duplicates(paths: &[PathBuf]) -> Vec<PathBuf> {
-    // Only files of one length need reading.
-    let mut lengths: HashMap<u64, Vec<&PathBuf>> = HashMap::new();
-    for path in paths {
-        let held = HELD.lock().get(path).map(|bytes| bytes.len() as u64);
-        if let Some(length) = held.or_else(|| std::fs::metadata(path).ok().map(|file| file.len())) {
-            lengths.entry(length).or_default().push(path);
-        }
-    }
+    // Only files of one length need reading. Those are compared in the
+    // order they came in, so the first of each set is the one kept.
+    let alike: HashSet<PathBuf> = same_length(paths).into_iter().collect();
+    let mut seen = HashSet::new();
     let mut copies = Vec::new();
-    for alike in lengths.into_values().filter(|alike| alike.len() > 1) {
-        let mut seen = std::collections::HashSet::new();
-        for path in alike {
-            if read(path).is_ok_and(|bytes| !seen.insert(bytes)) {
-                copies.push(path.clone());
-            }
+    for path in paths.iter().filter(|path| alike.contains(*path)) {
+        if read(path).is_ok_and(|bytes| !seen.insert(bytes)) {
+            copies.push(path.clone());
         }
     }
     copies
@@ -316,20 +360,24 @@ pub fn overview(song: &Arc<Song>, buckets: usize) -> Option<Vec<[f32; 2]>> {
 /// File extensions of the formats piste plays.
 pub const EXTENSIONS: &[&str] = piste::EXTENSIONS;
 
+/// Whether a file is named like a module.
+pub fn is_module(path: &Path) -> bool {
+    let name = path.file_name().map(|name| name.to_string_lossy().to_ascii_lowercase());
+    let Some(name) = name else { return false };
+    // Amiga-style names put the format first: `mod.spacedebris`.
+    let suffix = path.extension().map(|ext| ext.to_string_lossy().to_ascii_lowercase());
+    let prefix = name.split('.').next().unwrap_or("").to_string();
+    suffix.is_some_and(|suffix| EXTENSIONS.contains(&suffix.as_str()))
+        || (name.contains('.') && EXTENSIONS.contains(&prefix.as_str()))
+}
+
+/// How many folders down from the one opened modules are looked for.
+pub const MAX_DEPTH: usize = 8;
+
 /// Recursively collects loadable modules from files and folders.
 pub fn collect_modules(paths: &[PathBuf]) -> Vec<PathBuf> {
-    let supported = |path: &Path| {
-        let name = path.file_name().map(|name| name.to_string_lossy().to_ascii_lowercase());
-        let Some(name) = name else { return false };
-        // Amiga-style names put the format first: `mod.spacedebris`.
-        let suffix = path.extension().map(|ext| ext.to_string_lossy().to_ascii_lowercase());
-        let prefix = name.split('.').next().unwrap_or("").to_string();
-        suffix.is_some_and(|suffix| EXTENSIONS.contains(&suffix.as_str()))
-            || (name.contains('.') && EXTENSIONS.contains(&prefix.as_str()))
-    };
-
-    fn walk(path: &Path, depth: usize, supported: &dyn Fn(&Path) -> bool, out: &mut Vec<PathBuf>) {
-        if depth > 8 {
+    fn walk(path: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        if depth > MAX_DEPTH {
             return;
         }
         let Ok(entries) = std::fs::read_dir(path) else { return };
@@ -343,8 +391,8 @@ pub fn collect_modules(paths: &[PathBuf]) -> Vec<PathBuf> {
                 continue;
             }
             if entry.is_dir() {
-                walk(&entry, depth + 1, supported, out);
-            } else if supported(&entry) {
+                walk(&entry, depth + 1, out);
+            } else if is_module(&entry) {
                 out.push(entry);
             }
         }
@@ -353,10 +401,13 @@ pub fn collect_modules(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for path in paths {
         if path.is_dir() {
-            walk(path, 0, &supported, &mut out);
+            walk(path, 0, &mut out);
         } else if path.is_file() || is_held(path) {
             // Explicitly chosen files are always tried, whatever their name.
             out.push(path.clone());
+        } else {
+            // A folder from a browser: only modules were held from it.
+            out.extend(held_under(path));
         }
     }
     out
@@ -379,5 +430,33 @@ mod duplicate_tests {
         assert_eq!(duplicates(&paths), [paths[2].clone()]);
         assert!(is_missing(&paths[3]) && !is_missing(&paths[0]));
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::*;
+
+    #[test]
+    fn a_held_folder_is_walked_like_one_on_disk() {
+        let root = Path::new("/held/test-walk/Tunes");
+        for name in ["b.mod", "A/z.xm", "a.it", "C/d/e.s3m"] {
+            hold(root.join(name), 4);
+        }
+        hold(Path::new("/held/test-walk/Tunes 2/x.mod").into(), 4);
+        assert!(is_dir(root) && !is_dir(&root.join("a.it")));
+        let found = collect_modules(&[root.to_path_buf()]);
+        assert_eq!(found, ["A/z.xm", "a.it", "b.mod", "C/d/e.s3m"].map(|name| root.join(name)));
+    }
+
+    #[test]
+    fn held_bytes_are_there_only_while_lent() {
+        let path = Path::new("/held/test-lend/a.mod");
+        hold(path.into(), 4);
+        assert!(read(path).is_err() && !is_missing(path));
+        let lease = lend(path, b"song".to_vec());
+        assert_eq!(read(path).unwrap(), lease);
+        drop(lease);
+        assert!(lent(path).is_none() && read(path).is_err());
     }
 }

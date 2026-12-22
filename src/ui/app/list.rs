@@ -306,12 +306,17 @@ impl Traqueur {
         if let Some(current) = self.current.filter(|&current| current < paths.len()) {
             paths[..=current].rotate_right(1);
         }
-        self.remove_found(cx, "duplicate", move || track::duplicates(&paths));
+        // A browser's files have to be read here, ahead of the looking.
+        #[cfg(target_family = "wasm")]
+        let wanted = track::same_length(&paths);
+        #[cfg(not(target_family = "wasm"))]
+        let wanted = Vec::new();
+        self.remove_found(cx, "duplicate", wanted, move || track::duplicates(&paths));
     }
 
     pub(super) fn remove_missing(&mut self, cx: &mut Context<Self>) {
         let paths: Vec<PathBuf> = self.playlist.iter().map(|entry| entry.path.clone()).collect();
-        self.remove_found(cx, "missing file", move || {
+        self.remove_found(cx, "missing file", Vec::new(), move || {
             paths.into_iter().filter(|path| track::is_missing(path)).collect()
         });
     }
@@ -321,9 +326,18 @@ impl Traqueur {
         &mut self,
         cx: &mut Context<Self>,
         what: &'static str,
+        wanted: Vec<PathBuf>,
         find: impl FnOnce() -> Vec<PathBuf> + Send + 'static,
     ) {
         cx.spawn(async move |this, cx| {
+            #[cfg(target_family = "wasm")]
+            let mut bytes = Vec::new();
+            #[cfg(target_family = "wasm")]
+            for path in &wanted {
+                bytes.push(crate::web::fetch(path).await);
+            }
+            #[cfg(not(target_family = "wasm"))]
+            drop(wanted);
             let found = cx.background_executor().spawn(async move { find() }).await;
             this.update(cx, |this, cx| {
                 // The list may have changed meanwhile: go by path. And the

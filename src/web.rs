@@ -1,15 +1,25 @@
 //! The browser's way in: the page loads the module and this runs. Also
 //! how files reach the app there, since a page has no file system to open.
+//!
+//! What is chosen or dropped is kept as the browser's own handles, which
+//! cost next to nothing; a file's bytes are read when something needs them
+//! (`fetch`) and let go afterwards.
 
-use std::cell::RefCell;
-use std::path::PathBuf;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use wasm_bindgen::prelude::*;
-use wasm_bindgen_futures::JsFuture;
-use web_sys::{DragEvent, Event, FileList, HtmlInputElement};
+use wasm_bindgen_futures::{JsFuture, spawn_local};
+use web_sys::{
+    DragEvent, Event, FileList, FileSystemDirectoryHandle, FileSystemFileHandle, FileSystemHandle,
+    FileSystemHandleKind, HtmlInputElement,
+};
 
 use crate::config::ConfigFile;
+use crate::track;
 
 #[wasm_bindgen(start)]
 pub fn start() {
@@ -19,61 +29,207 @@ pub fn start() {
     crate::launch::run(gpui_platform::single_threaded_web(), ConfigFile::load(), Vec::new());
 }
 
-thread_local! {
-    /// The page's hidden file chooser.
-    static CHOOSER: RefCell<Option<HtmlInputElement>> = const { RefCell::new(None) };
+#[wasm_bindgen]
+extern "C" {
+    /// The File System Access API's folder chooser: Chromium only.
+    #[wasm_bindgen(catch, js_namespace = window, js_name = showDirectoryPicker)]
+    fn show_directory_picker() -> Result<js_sys::Promise, JsValue>;
 }
 
-/// Reads the files of a chooser or a drop into memory and passes on the
-/// paths they are held under.
-fn take(files: Option<FileList>, sender: UnboundedSender<Vec<PathBuf>>) {
-    let Some(files) = files else { return };
-    let files: Vec<web_sys::File> = (0..files.length()).filter_map(|index| files.get(index)).collect();
-    if files.is_empty() {
-        return;
+/// Where a held file's bytes are to be had.
+#[derive(Clone)]
+enum Source {
+    File(web_sys::File),
+    Handle(FileSystemFileHandle),
+}
+
+thread_local! {
+    static SOURCES: RefCell<HashMap<PathBuf, Source>> = RefCell::default();
+    /// The folders picked so far, and the paths their files are under.
+    static FOLDERS: RefCell<Vec<(FileSystemDirectoryHandle, PathBuf)>> = RefCell::default();
+    static PLACES: Cell<u32> = const { Cell::new(0) };
+    static INTAKE: RefCell<Option<UnboundedSender<Vec<PathBuf>>>> = const { RefCell::new(None) };
+    /// The page's hidden choosers, of files and of a folder.
+    static CHOOSERS: RefCell<Option<[HtmlInputElement; 2]>> = const { RefCell::new(None) };
+}
+
+/// A made-up directory of its own, so that two things of one name stay
+/// apart.
+fn new_place() -> PathBuf {
+    let place = PLACES.replace(PLACES.get() + 1);
+    Path::new("/held").join(place.to_string())
+}
+
+fn hold(path: PathBuf, size: f64, source: Source) {
+    track::hold(path.clone(), size as u64);
+    SOURCES.with_borrow_mut(|sources| sources.insert(path, source));
+}
+
+/// Reads a held file, which can then be loaded for as long as what is
+/// returned lives. `None` for a file the browser will not give up (changed
+/// or gone since it was chosen).
+pub async fn fetch(path: &Path) -> Option<Arc<[u8]>> {
+    if let Some(bytes) = track::lent(path) {
+        return Some(bytes);
     }
-    wasm_bindgen_futures::spawn_local(async move {
-        let mut paths = Vec::new();
-        for file in files {
-            let Ok(buffer) = JsFuture::from(file.array_buffer()).await else { continue };
-            let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
-            paths.push(crate::track::hold(&file.name(), bytes));
-        }
-        if !paths.is_empty() {
+    let file = match SOURCES.with_borrow(|sources| sources.get(path).cloned())? {
+        Source::File(file) => file,
+        Source::Handle(handle) => JsFuture::from(handle.get_file()).await.ok()?.unchecked_into(),
+    };
+    let buffer = JsFuture::from(file.array_buffer()).await.ok()?;
+    Some(track::lend(path, js_sys::Uint8Array::new(&buffer).to_vec()))
+}
+
+fn send(paths: Vec<PathBuf>) {
+    INTAKE.with_borrow(|intake| {
+        if let Some(sender) = intake {
             let _ = sender.unbounded_send(paths);
         }
     });
 }
 
+fn listed(files: Option<FileList>) -> Vec<web_sys::File> {
+    let Some(files) = files else { return Vec::new() };
+    (0..files.length()).filter_map(|index| files.get(index)).collect()
+}
+
+/// Takes the files of a chooser or a drop and passes on the paths they are
+/// held under.
+fn take_files(files: Option<FileList>) {
+    let paths: Vec<PathBuf> = listed(files)
+        .into_iter()
+        .map(|file| {
+            let name = file.name();
+            let name = Path::new(&name).file_name().map_or_else(|| "module".into(), |name| name.to_os_string());
+            let path = new_place().join(name);
+            hold(path.clone(), file.size(), Source::File(file));
+            path
+        })
+        .collect();
+    if !paths.is_empty() {
+        send(paths);
+    }
+}
+
+/// Whether the walk of a folder passes over this name, as the one on disk
+/// does.
+fn hidden(name: &str) -> bool {
+    name.starts_with('.')
+}
+
+/// Takes the folder chosen through a file input, which lists every file in
+/// it with its path from the folder.
+fn take_folder(files: Option<FileList>) {
+    let place = new_place();
+    let mut root = None;
+    for file in listed(files) {
+        // Not in web-sys.
+        let relative = js_sys::Reflect::get(&file, &"webkitRelativePath".into()).ok().and_then(|path| path.as_string());
+        let Some(relative) = relative else { continue };
+        let names: Vec<&str> = relative.split('/').collect();
+        let [folder, rest @ ..] = names.as_slice() else { continue };
+        root.get_or_insert_with(|| place.join(folder));
+        if rest.len() > track::MAX_DEPTH + 1 || rest.iter().any(|name| hidden(name)) {
+            continue;
+        }
+        let path = place.join(&relative);
+        if track::is_module(&path) {
+            hold(path, file.size(), Source::File(file));
+        }
+    }
+    if let Some(root) = root {
+        send(vec![root]);
+    }
+}
+
+/// Holds the modules in a picked directory and those inside it. What cannot
+/// be read is passed over.
+async fn walk(directory: FileSystemDirectoryHandle, path: PathBuf) {
+    let mut left = vec![(directory, path, 0)];
+    while let Some((directory, path, depth)) = left.pop() {
+        let entries = directory.values();
+        loop {
+            let Ok(next) = entries.next() else { break };
+            let Ok(next) = JsFuture::from(next).await else { break };
+            let next: js_sys::IteratorNext = next.unchecked_into();
+            if next.done() {
+                break;
+            }
+            let entry: FileSystemHandle = next.value().unchecked_into();
+            let name = entry.name();
+            if hidden(&name) {
+                continue;
+            }
+            let path = path.join(&name);
+            if entry.kind() == FileSystemHandleKind::Directory {
+                if depth < track::MAX_DEPTH {
+                    left.push((entry.unchecked_into(), path, depth + 1));
+                }
+            } else if track::is_module(&path) {
+                let handle: FileSystemFileHandle = entry.unchecked_into();
+                // For its size; the contents stay where they are.
+                let Ok(file) = JsFuture::from(handle.get_file()).await else { continue };
+                let file: web_sys::File = file.unchecked_into();
+                hold(path, file.size(), Source::Handle(handle));
+            }
+        }
+    }
+}
+
+/// The paths a picked directory is held under: the same as before if it has
+/// been picked already, so that its songs are not added twice.
+async fn place_of(directory: &FileSystemDirectoryHandle) -> PathBuf {
+    for (other, path) in FOLDERS.with_borrow(Vec::clone) {
+        let same = JsFuture::from(directory.is_same_entry(&other)).await;
+        if same.is_ok_and(|same| same.is_truthy()) {
+            return path;
+        }
+    }
+    // The root of a disk has no name of its own.
+    let name = directory.name();
+    let name = if name.is_empty() || name.contains('/') { "folder" } else { &name };
+    let path = new_place().join(name);
+    FOLDERS.with_borrow_mut(|folders| folders.push((directory.clone(), path.clone())));
+    path
+}
+
 /// Sets the page up to take files, chosen or dropped, and returns where
-/// they arrive: each batch as paths `track::load` can read.
+/// they arrive: each batch as paths that can be added to the playlist, of
+/// files or of a folder.
 pub fn intake() -> UnboundedReceiver<Vec<PathBuf>> {
     let (sender, receiver) = unbounded();
+    INTAKE.with_borrow_mut(|intake| *intake = Some(sender));
     let Some(window) = web_sys::window() else { return receiver };
     let Some(document) = window.document() else { return receiver };
 
-    // A file input is the one way a page may ask for files; it stays out
-    // of sight and is clicked on the app's behalf.
-    if let Some(input) = document.create_element("input").ok().and_then(|element| element.dyn_into::<HtmlInputElement>().ok())
-    {
+    // A file input is how any page may ask for files; it stays out of
+    // sight and is clicked on the app's behalf.
+    let chooser = |name: &str, folder: bool| {
+        let input: HtmlInputElement = document.create_element("input").ok()?.dyn_into().ok()?;
         input.set_type("file");
         input.set_multiple(true);
+        input.set_webkitdirectory(folder);
         input.set_hidden(true);
-        input.set_name("modules");
+        input.set_name(name);
         let chosen = {
-            let (input, sender) = (input.clone(), sender.clone());
+            let input = input.clone();
             Closure::<dyn FnMut(Event)>::new(move |_| {
-                take(input.files(), sender.clone());
-                // So that choosing the same file again is still a change.
+                if folder {
+                    take_folder(input.files());
+                } else {
+                    take_files(input.files());
+                }
+                // So that choosing the same again is still a change.
                 input.set_value("");
             })
         };
         let _ = input.add_event_listener_with_callback("change", chosen.as_ref().unchecked_ref());
         chosen.forget();
-        if let Some(body) = document.body() {
-            let _ = body.append_child(&input);
-        }
-        CHOOSER.with(|chooser| *chooser.borrow_mut() = Some(input));
+        let _ = document.body()?.append_child(&input);
+        Some(input)
+    };
+    if let (Some(files), Some(folder)) = (chooser("modules", false), chooser("folder", true)) {
+        CHOOSERS.with_borrow_mut(|choosers| *choosers = Some([files, folder]));
     }
 
     // Files dropped on the page. Without the first handler the browser
@@ -81,20 +237,51 @@ pub fn intake() -> UnboundedReceiver<Vec<PathBuf>> {
     let over = Closure::<dyn FnMut(DragEvent)>::new(|event: DragEvent| event.prevent_default());
     let _ = window.add_event_listener_with_callback("dragover", over.as_ref().unchecked_ref());
     over.forget();
-    let dropped = Closure::<dyn FnMut(DragEvent)>::new(move |event: DragEvent| {
+    let dropped = Closure::<dyn FnMut(DragEvent)>::new(|event: DragEvent| {
         event.prevent_default();
-        take(event.data_transfer().and_then(|transfer| transfer.files()), sender.clone());
+        take_files(event.data_transfer().and_then(|transfer| transfer.files()));
     });
     let _ = window.add_event_listener_with_callback("drop", dropped.as_ref().unchecked_ref());
     dropped.forget();
     receiver
 }
 
+fn click_chooser(which: usize) {
+    CHOOSERS.with_borrow(|choosers| {
+        if let Some(choosers) = choosers {
+            choosers[which].click();
+        }
+    });
+}
+
 /// Opens the browser's file chooser.
 pub fn choose_files() {
-    CHOOSER.with(|chooser| {
-        if let Some(input) = chooser.borrow().as_ref() {
-            input.click();
+    click_chooser(0);
+}
+
+/// Asks for a folder to read. This has to be called while the page is
+/// handling a click or a key, or the browser refuses.
+pub fn choose_folder() {
+    let has_picker = web_sys::window()
+        .is_some_and(|window| js_sys::Reflect::has(&window, &"showDirectoryPicker".into()).unwrap_or(false));
+    if !has_picker {
+        return click_chooser(1);
+    }
+    let picked = show_directory_picker();
+    spawn_local(async move {
+        let picked = match picked {
+            Ok(promise) => JsFuture::from(promise).await,
+            Err(error) => Err(error),
+        };
+        match picked {
+            Ok(directory) => {
+                let directory: FileSystemDirectoryHandle = directory.unchecked_into();
+                let path = place_of(&directory).await;
+                walk(directory, path.clone()).await;
+                send(vec![path]);
+            }
+            // Cancelling is one of these, and wants no remark.
+            Err(error) => log::debug!("no folder picked: {error:?}"),
         }
     });
 }

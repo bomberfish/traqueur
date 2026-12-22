@@ -518,27 +518,32 @@ impl Traqueur {
                 .child(line("format", t).child(formats))
                 .child(line("quality", t).child(quality))
         };
-        let panel = panel
-            .children(video)
-            .child(section("session", t))
-            .child(
-                line("on launch", t).child(
-                    chips()
-                        .child(toggle(
-                            "restore playlist",
-                            config.playback.restore_session,
-                            Some("bring back the last session's playlist, without playing it"),
-                            t,
-                            cx,
-                            |config| config.playback.restore_session = !config.playback.restore_session,
-                        ))
-                        .child(self.chip("open config.toml", false, t).on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| this.on_open_config(&OpenConfig, window, cx)),
-                        )),
-                ),
-            );
-
+        let panel = panel.children(video);
+        // A browser page's files do not outlive it, and it has no
+        // config.toml to open.
+        let panel = if cfg!(target_family = "wasm") {
+            panel
+        } else {
+            panel
+                .child(section("session", t))
+                .child(
+                    line("on launch", t).child(
+                        chips()
+                            .child(toggle(
+                                "restore playlist",
+                                config.playback.restore_session,
+                                Some("bring back the last session's playlist, without playing it"),
+                                t,
+                                cx,
+                                |config| config.playback.restore_session = !config.playback.restore_session,
+                            ))
+                            .child(self.chip("open config.toml", false, t).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| this.on_open_config(&OpenConfig, window, cx)),
+                            )),
+                    ),
+                )
+        };
         // It hangs from the gear, and scrolls where the window is too short
         // for it all.
         let top = super::chrome::bar_height(t) + px(2.);

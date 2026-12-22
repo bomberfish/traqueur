@@ -624,9 +624,11 @@ impl Traqueur {
             (format!("{m}-o"), "add modules"),
             (format!("{m}-shift-o"), "add a folder"),
             (format!("{m}-backspace"), "clear the playlist"),
+            #[cfg(not(target_family = "wasm"))]
             (format!("{m}-e"), "export audio"),
             #[cfg(not(target_family = "wasm"))]
             (format!("{m}-shift-e"), "export the scopes as a video"),
+            #[cfg(not(target_family = "wasm"))]
             (format!("{m}-shift-r"), "reveal the module on disk"),
             (format!("{m}-b"), "playlist"),
             ("v".into(), "oscilloscopes"),
@@ -638,7 +640,7 @@ impl Traqueur {
             ("esc".into(), "close"),
         ];
         let mouse: Vec<(String, &str)> = vec![
-            ("drop files".into(), "open modules or folders"),
+            ("drop files".into(), if cfg!(target_family = "wasm") { "open modules" } else { "open modules or folders" }),
             ("click a channel".into(), "mute it"),
             ("alt-click a channel".into(), "solo it"),
             ("right-click a channel".into(), "solo it"),

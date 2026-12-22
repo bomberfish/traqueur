@@ -98,6 +98,8 @@ impl Traqueur {
         let (analyses, rate) = (self.automix.analyses.clone(), self.shared.rate());
         let (playing, song) = (track.path.clone(), track.song.clone());
         cx.spawn(async move |this, cx| {
+            #[cfg(target_family = "wasm")]
+            let _bytes = crate::web::fetch(&path).await;
             let ready = cx
                 .background_executor()
                 .spawn(async move {

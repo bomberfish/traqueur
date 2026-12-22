@@ -832,7 +832,7 @@ impl Traqueur {
                 .background_executor()
                 .spawn(async move {
                     let found = paths.into_iter().map(|path| {
-                        let root = path.is_dir().then(|| path.clone());
+                        let root = track::is_dir(&path).then(|| path.clone());
                         (root, track::collect_modules(&[path]))
                     });
                     found.collect::<Vec<_>>()
@@ -920,6 +920,8 @@ impl Traqueur {
             let mut places: (Option<u64>, HashMap<PathBuf, usize>) = Default::default();
             for path in paths {
                 let probe_path = path.clone();
+                #[cfg(target_family = "wasm")]
+                let _bytes = crate::web::fetch(&path).await;
                 let probe = cx
                     .background_executor()
                     .spawn(async move { track::probe(&probe_path) })
@@ -1026,6 +1028,8 @@ impl Traqueur {
 
         cx.spawn(async move |this, cx| {
             let loading = path.clone();
+            #[cfg(target_family = "wasm")]
+            let _bytes = crate::web::fetch(&loading).await;
             let result = cx
                 .background_executor()
                 .spawn(async move { track::load(&loading, generation) })
@@ -1709,11 +1713,14 @@ impl Traqueur {
         self.config_changed(cx);
     }
 
-    /// In a browser the page's own file chooser stands in; it has no
-    /// notion of choosing a folder.
+    /// In a browser the page's own choosers stand in.
     #[cfg(target_family = "wasm")]
-    pub(crate) fn open_dialog(&mut self, _folders: bool, _cx: &mut Context<Self>) {
-        crate::web::choose_files();
+    pub(crate) fn open_dialog(&mut self, folders: bool, _cx: &mut Context<Self>) {
+        if folders {
+            crate::web::choose_folder();
+        } else {
+            crate::web::choose_files();
+        }
     }
 
     #[cfg(not(target_family = "wasm"))]

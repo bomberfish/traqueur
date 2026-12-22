@@ -73,6 +73,7 @@ js-sys = "0.3"
 web-time = "1"
 web-sys = { version = "0.3", features = [
     "DataTransfer", "Document", "DragEvent", "Element", "Event", "EventTarget", "File", "FileList",
+    "FileSystemDirectoryHandle", "FileSystemFileHandle", "FileSystemHandle", "FileSystemHandleKind",
     "HtmlElement", "HtmlInputElement", "Storage", "Window",
 ] }
 

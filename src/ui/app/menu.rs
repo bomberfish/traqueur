@@ -35,7 +35,6 @@ pub(super) enum MenuCmd {
     #[cfg(not(target_family = "wasm"))]
     GroupByFolder,
     AddFiles,
-    #[cfg(not(target_family = "wasm"))]
     AddFolder,
     #[cfg(not(target_family = "wasm"))]
     Reveal(PathBuf),
@@ -194,7 +193,6 @@ impl Traqueur {
             #[cfg(not(target_family = "wasm"))]
             MenuCmd::GroupByFolder => self.group_by_folder(cx),
             MenuCmd::AddFiles => self.open_dialog(false, cx),
-            #[cfg(not(target_family = "wasm"))]
             MenuCmd::AddFolder => self.open_dialog(true, cx),
             #[cfg(not(target_family = "wasm"))]
             MenuCmd::Reveal(path) => cx.reveal_path(&path),
@@ -242,11 +240,12 @@ impl Traqueur {
         ];
         #[cfg(not(target_family = "wasm"))]
         items.push(MenuItem::new(REVEAL, MenuCmd::Reveal(clicked_path)));
+        #[cfg(not(target_family = "wasm"))]
+        items.push(MenuItem::new(
+            if many { "Copy Paths" } else { "Copy Path" },
+            MenuCmd::Copy(lines(|entry| entry.path.to_string_lossy().into_owned()), "path"),
+        ));
         items.extend([
-            MenuItem::new(
-                if many { "Copy Paths" } else { "Copy Path" },
-                MenuCmd::Copy(lines(|entry| entry.path.to_string_lossy().into_owned()), "path"),
-            ),
             MenuItem::new(
                 if many { "Copy Titles" } else { "Copy Title" },
                 MenuCmd::Copy(lines(|entry| entry.title().to_string()), "title"),
@@ -298,7 +297,6 @@ impl Traqueur {
     /// For the playlist pane away from any entry.
     pub(super) fn playlist_menu(&self) -> Vec<MenuItem> {
         let mut items = vec![MenuItem::new("Add Modules...", MenuCmd::AddFiles).key(mod_key!("-o"))];
-        #[cfg(not(target_family = "wasm"))]
         items.push(MenuItem::new("Add Folder...", MenuCmd::AddFolder).key(mod_key!("-shift-o")));
         if !self.playlist.is_empty() {
             items.push(MenuItem::separator());
@@ -331,10 +329,10 @@ impl Traqueur {
     /// For the song playing: its title in the top bar.
     pub(super) fn song_menu(&self) -> Vec<MenuItem> {
         let Some(track) = &self.track else { return Vec::new() };
-        let mut items = vec![
-            MenuItem::new("Copy Title", MenuCmd::Copy(track.display_title().to_string(), "title")),
-            MenuItem::new("Copy Path", MenuCmd::Copy(track.path.to_string_lossy().into_owned(), "path")),
-        ];
+        let mut items =
+            vec![MenuItem::new("Copy Title", MenuCmd::Copy(track.display_title().to_string(), "title"))];
+        #[cfg(not(target_family = "wasm"))]
+        items.push(MenuItem::new("Copy Path", MenuCmd::Copy(track.path.to_string_lossy().into_owned(), "path")));
         #[cfg(not(target_family = "wasm"))]
         items.push(MenuItem::new(REVEAL, MenuCmd::Reveal(track.path.clone())).key(mod_key!("-shift-r")));
         if self.current.is_some() {
@@ -427,8 +425,9 @@ impl Traqueur {
         let mut items = vec![MenuItem::new("Open", MenuCmd::OpenRecent(path.into()))];
         #[cfg(not(target_family = "wasm"))]
         items.push(MenuItem::new(REVEAL, MenuCmd::Reveal(path.into())));
+        #[cfg(not(target_family = "wasm"))]
+        items.push(MenuItem::new("Copy Path", MenuCmd::Copy(path.to_string_lossy().into_owned(), "path")));
         items.extend([
-            MenuItem::new("Copy Path", MenuCmd::Copy(path.to_string_lossy().into_owned(), "path")),
             MenuItem::separator(),
             MenuItem::new("Remove from Recent", MenuCmd::ForgetRecent(Some(path.into()))),
             MenuItem::new("Clear Recent", MenuCmd::ForgetRecent(None)),

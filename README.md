@@ -54,11 +54,15 @@ python3 -m http.server -d web                       # then open localhost:8000
 ```
 
 The same app, compiled to WebAssembly and drawn with WebGPU. Files come
-from the page: drop them on it, or use "open modules". A page has one
-thread and no file system, so the audio is rendered from the sound
-callback and the frame loop rather than a thread of its own, settings are
-kept in the page's storage, and opening folders, revealing files and audio
-export are not there.
+from the page: drop them on it, or use "open modules" or "open a folder".
+Chromium browsers open a folder with their own folder picker, asking only
+to read it; others use a folder upload field, which the browser may word
+as an upload though nothing leaves the machine. A file is read when it is
+needed rather than kept in memory. A page has one thread and no file
+system, so the audio is rendered from the sound callback and the frame
+loop rather than a thread of its own, settings are kept in the page's
+storage, the playlist is not brought back after a reload, and dropping
+folders, revealing files, copying paths and export are not there.
 
 It will be at <https://bomberfish.github.io/traqueur/>, published by hand
 (the `pages` workflow) rather than on every commit, so it may be behind
