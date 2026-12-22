@@ -767,6 +767,10 @@ impl Traqueur {
     }
 
     pub(crate) fn info(&mut self, text: impl Into<SharedString>) {
+        // An error only just up is worth more than a passing remark.
+        if self.notice.as_ref().is_some_and(|notice| notice.level == NoticeLevel::Error && notice.fresh()) {
+            return;
+        }
         self.notice = Some(Notice::new(text.into(), NoticeLevel::Info));
     }
 

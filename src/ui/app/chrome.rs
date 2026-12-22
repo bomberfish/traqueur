@@ -525,7 +525,7 @@ impl Traqueur {
                     t.fg_dim,
                     t,
                 ))
-                .child(self.stat(format!("{:>2}", snap.speed), "spd", t.fg_dim, t))
+                .child(self.stat(format!("{}", snap.speed), "spd", t.fg_dim, t))
                 .child(self.stat(format!("{:>3.0}", snap.bpm), "bpm", t.fg_dim, t))
                 .child(self.stat(
                     format!("{:>2}/{}", snap.playing_channels, track.channels),
