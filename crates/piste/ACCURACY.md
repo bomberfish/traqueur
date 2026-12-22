@@ -12,8 +12,8 @@ render. "Closer" means a score at least 0.02 higher.
 | Format | Reference | Files | piste closer | Tied | libopenmpt closer |
 |---|---|---|---|---|---|
 | MOD | pt2-clone (ProTracker 2.3D), A1200 Paula emulation | 31 | 30 | 1 | 0 |
-| XM | ft2play (FastTracker 2.09) | 64 | 32 | 32 | 0 |
-| IT | it2play (Impulse Tracker 2.15, SB16 or SB16 MMX driver) | 116 | 48 | 68 | 0 |
+| XM | ft2play (FastTracker 2.09) | 66 | 39 | 27 | 0 |
+| IT | it2play (Impulse Tracker 2.15, SB16 or SB16 MMX driver) | 117 | 48 | 69 | 0 |
 | S3M | st3play (Scream Tracker 3.21) | 22 | 10 | 12 | 0 |
 
 The same comparison on the XM, S3M and IT files outside the core corpus,
@@ -21,9 +21,9 @@ mostly OpenMPT's and libxmp's test files, scored on sixth-octave spectra:
 
 | Format | Reference | Files | piste closer | Tied | libopenmpt closer |
 |---|---|---|---|---|---|
-| XM | ft2play | 142 | 86 | 56 | 0 |
+| XM | ft2play | 142 | 90 | 52 | 0 |
 | S3M | st3play | 43 | 12 | 31 | 0 |
-| IT | it2play | 226 | 93 | 133 | 0 |
+| IT | it2play | 226 | 94 | 132 | 0 |
 
 A song that never ends plays on in the original players until their
 time limit; piste and libopenmpt are both scored up to the earlier of
@@ -31,6 +31,18 @@ their own ends, so that both are judged on the same stretch. A stretch
 where neither player's output moves counts as silence even if it sits
 off zero: Scream Tracker's Sound Blaster leaves a steady DC offset there,
 which is not heard.
+
+A Scream Tracker song sounds the way its author's sound card played it,
+and the file says which card that was. Songs saved on a Gravis
+Ultrasound are compared with st3play's emulation of one, and piste gives
+them the card's own pitch steps, logarithmic volumes, 16 pan positions
+and tick timer, and its habit of restarting a held note that is panned.
+The rest are compared with st3play's Sound Blaster: there every channel
+is hard left or hard right, and panning commands do nothing. Two known
+differences from st3play are deliberate. It puts the left channels on
+the right for a Sound Blaster, and it reads the file's panning table by
+sound channel, where Scream Tracker's own files write it by pattern
+column.
 
 The IT tests count two files with random swing (swing4, swing5) as ties:
 piste scores 1.000 on both, but libopenmpt's own score moves from run to
@@ -74,8 +86,8 @@ Tracker's, so it is not used as a reference.)
 
 Like the trackers themselves, piste steps through IT, XM and S3M samples
 in 16.16 fixed point, from whole-hertz frequencies. IT notes and linear
-slides come from Impulse Tracker's own tables, and S3M samples are stepped
-at Scream Tracker's own Sound Blaster rate, then played at the rate the
+slides come from Impulse Tracker's own tables, and S3M samples (but for
+the Ultrasound's) are stepped at Scream Tracker's own Sound Blaster rate, then played at the rate the
 card really ran at (in stereo about 1.2% slower than Scream Tracker
 counted on), with ticks of a whole number of its samples. So long notes stay in phase
 with the original players instead of drifting ahead. Schism Tracker's IT
@@ -85,9 +97,9 @@ On the 32 of those other files that render, piste scores 0.871 on spectra
 and 0.832 on correlation, against libopenmpt's 0.840 and 0.746.
 
 Both players are rendered with the same settings: linear interpolation
-with volume ramping for XM, nearest-neighbour for S3M, and linear for IT,
-without ramping against the SB16 driver and with it against SB16 MMX,
-which ramps.
+with volume ramping for XM, nearest-neighbour for S3M (linear with ramping
+for the Ultrasound, which did both), and linear for IT, without ramping
+against the SB16 driver and with it against SB16 MMX, which ramps.
 
 Row orders match FastTracker 2, Scream Tracker 3 and Impulse Tracker
 on every file not made with ModPlug Tracker.
