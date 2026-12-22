@@ -1549,7 +1549,6 @@ impl Traqueur {
                         "entry" => (self.entry_menu(), (60., 110.)),
                         "playlist" => (self.playlist_menu(), (60., 300.)),
                         "song" => (self.song_menu(), (330., 16.)),
-                        "scopes" => (self.scope_menu(Some(0)), (420., 140.)),
                         "pattern" => (self.pattern_menu(), (480., 460.)),
                         "master" => (self.master_menu(), (1100., 700.)),
                         // The first folder's, as if right-clicked.
