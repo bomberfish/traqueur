@@ -5,10 +5,42 @@
 use super::Player;
 use super::voice::{EnvelopeCursor, Voice};
 use crate::module::{Envelope, Format, Module, NOTE_MAX, NOTE_NONE, Sample};
+use crate::tables::OCTAVE_PERIODS;
 
 /// Whether ChibiTracker saved the song.
 pub(super) fn made(module: &Module) -> bool {
     module.format == Format::It && module.tracker == "ChibiTracker"
+}
+
+/// A key's period: with linear slides 768 to the octave, the same for every
+/// sample, and falling as the pitch rises; without, an Amiga one in quarters
+/// for the sample's own rate.
+pub(super) fn note_period(key: i32, c5_speed: u32, linear: bool) -> i32 {
+    if linear {
+        return 9216 - key * 64;
+    }
+    let base = (OCTAVE_PERIODS[(key % 12) as usize] as u64) << 4;
+    ((8363 * base >> (key / 12)) / u64::from((c5_speed >> 1).max(1))).clamp(1, 1 << 30) as i32
+}
+
+/// The rate a sample plays at for a period, which the player holds between
+/// 40 and 50000. It works in whole numbers: the period's frequency, then that
+/// against C-5's in 256ths of middle C's hertz, each with the remainder
+/// dropped, which is heard on the lowest notes.
+pub(super) fn frequency(period: f64, c5_speed: u32, linear: bool) -> f64 {
+    const MIDDLE_C: u64 = 66_976;
+    let whole = |period: u64| {
+        if linear {
+            let step = (535_232.0 * (-((period % 768) as f64) / 768.0).exp2()) as u64;
+            let octave = (period / 768) as i64 - 2;
+            if octave > 0 { step >> octave.min(63) } else { step << -octave }
+        } else {
+            8363 * 1712 / period.max(1)
+        }
+    };
+    let c5 = whole(note_period(60, c5_speed, linear) as u64).max(1);
+    let played = whole(period.clamp(40.0, 50_000.0) as u64) * MIDDLE_C / c5;
+    f64::from(c5_speed) * played as f64 / MIDDLE_C as f64
 }
 
 /// What a `Dxy` of its does as the row starts. Only `xF` and `Fy` act then:
@@ -158,7 +190,7 @@ pub(super) fn auto_vibrato(voice: &mut Voice, sample: &Sample) -> i32 {
 
 impl Player {
     /// The random part of a started instrument's volume and panning, which
-    /// ChibiTracker adds to the channel's own panning for good.
+    /// lasts until the next instrument.
     pub(super) fn vary_chibi(&mut self, module: &Module, channel: usize) {
         let draws = [(); 2].map(|_| crate::tables::impulse_random(&mut self.impulse_seed) as i8 as i32);
         let state = &mut self.channels[channel];
@@ -166,8 +198,9 @@ impl Player {
         let Some(definition) = module.instruments.get(voice.instrument.wrapping_sub(1)) else { return };
         let (quieter, shift) = swings(definition.volume_swing, definition.pan_swing, draws);
         voice.volume_swing = quieter;
+        // (The offset is the voice's, so the next note starts clean.)
         if !state.surround {
-            state.pan = (state.pan + shift).clamp(0, 255);
+            voice.pan_offset += shift;
         }
     }
 

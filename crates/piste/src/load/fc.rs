@@ -25,8 +25,11 @@
 //! row, with one pattern made for each position of the sequence: the four
 //! voices' patterns side by side, transposes applied. A voice's pattern
 //! may end early from 1.4 on (the older routine has no mark for that, and
-//! plays the byte as a note); the reference breaks all four at the first
-//! such row, and so does this. Two things have no ProTracker effect and get numbers of
+//! plays the byte as a note), and only that voice moves on. The rows and
+//! positions shown are the first voice's; the other voices' cells are laid
+//! in at the row they are heard. Where later passes over the sequence differ
+//! from the first, they are written out and the song loops among them.
+//! Two things have no ProTracker effect and get numbers of
 //! their own: the portamento a pattern's info bytes switch on and off
 //! ([`EFFECT_SYNTH_PORTA`]), and the change of pitch when the transpose
 //! changes under a note still sounding, which the replay routine brings
@@ -106,12 +109,15 @@ const WRAP_SHIFT: i32 = 84;
 /// thousand; one built to make every sound's script span every sequence
 /// asks for millions.
 const MAX_STEPS: usize = 1 << 18;
+/// The most times over the sequence is followed, looking for where it
+/// repeats, and the most positions that may come to.
+const MAX_PASSES: usize = 8;
+const MAX_ORDERS: usize = 4096;
 /// The most silence, in frames, that samples the file lacks are filled
 /// out with.
 const MAX_PADDING: usize = 1 << 20;
 
-/// ProTracker's effect numbers for a pattern break and a speed.
-const EFFECT_BREAK: u8 = 13;
+/// ProTracker's effect number for a speed.
 const EFFECT_SPEED: u8 = 15;
 
 /// The period table of the replay routine, which a note number (after
@@ -284,7 +290,7 @@ impl Header {
 }
 
 /// One voice's part of a position in the sequence.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct VoiceStep {
     pattern: u8,
     transpose: i8,
@@ -587,6 +593,199 @@ impl Translator<'_> {
     }
 }
 
+/// Where one voice of the replay routine has got to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Voice {
+    position: usize,
+    /// The row of its pattern that comes next.
+    row: usize,
+    /// Its share of the position it is at.
+    step: VoiceStep,
+    last_note: u8,
+}
+
+/// One row as the routine plays it: what each voice reads, the speed it
+/// sets, and the speed in force.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Row {
+    cells: [Cell; VOICES],
+    speed: Option<u8>,
+    in_force: u8,
+}
+
+/// The rows the first voice spends at one position.
+#[derive(Debug, Default, PartialEq)]
+struct Stretch {
+    rows: Vec<Row>,
+}
+
+/// The replay routine's way through the sequence. Each voice keeps its own
+/// place: from 1.4 a pattern may end early, and each voice that reaches such
+/// an end moves on by itself, leaving the others where they are.
+struct Routine<'a> {
+    data: &'a [u8],
+    fc14: bool,
+    sequence_at: usize,
+    positions: usize,
+    patterns: &'a [u8],
+    /// Sounds, not counting the copies for wrapped notes.
+    sounds: usize,
+    /// The sounds played by notes written lower than they are, each of
+    /// which gets a copy that makes up for it.
+    shifted_sounds: Vec<u8>,
+    voices: [Voice; VOICES],
+    /// Moves of any voice to its next position, counted round four.
+    moves: u8,
+    speed: u8,
+}
+
+impl Routine<'_> {
+    fn byte(&self, pattern: u8, row: usize, column: usize) -> Option<u8> {
+        self.patterns.get((pattern as usize * ROWS + row) * 2 + column).copied()
+    }
+
+    /// Whether a voice goes to its next position before reading a row.
+    /// (Only 1.4 has the marker; to the older versions it is a note.)
+    fn ended(&self, voice: usize) -> bool {
+        let Voice { row, step, .. } = self.voices[voice];
+        row >= ROWS || self.fc14 && self.byte(step.pattern, row, 0) == Some(PATTERN_END)
+    }
+
+    fn step_at(&self, position: usize, voice: usize) -> VoiceStep {
+        let at = self.sequence_at + position * POSITION_SIZE + voice * 3;
+        let byte = |offset: usize| self.data.get(at + offset).copied().unwrap_or(0);
+        VoiceStep { pattern: byte(0), transpose: byte(1) as i8, sound_transpose: byte(2) as i8 }
+    }
+
+    /// Plays the song over until it starts a pass as it has started one
+    /// before. Returns each pass, a stretch per position, and which of them
+    /// follows the last.
+    fn play_through(&mut self) -> (Vec<Vec<Stretch>>, usize) {
+        let mut passes = vec![Vec::new()];
+        if self.positions == 0 {
+            return (passes, 0);
+        }
+        let most = (MAX_ORDERS / self.positions).clamp(1, MAX_PASSES);
+        let mut starts = Vec::new();
+        let mut stretch = Stretch::default();
+        loop {
+            if !stretch.rows.is_empty() && self.ended(0) {
+                let pass = passes.last_mut().expect("there is always a pass");
+                pass.push(std::mem::take(&mut stretch));
+                if self.voices[0].position + 1 == self.positions {
+                    let start = (self.voices, self.moves, self.speed);
+                    if let Some(before) = starts.iter().position(|state| *state == start) {
+                        return (passes, before + 1);
+                    }
+                    if passes.len() >= most {
+                        let last = passes.len() - 1;
+                        return (passes, last);
+                    }
+                    starts.push(start);
+                    passes.push(Vec::new());
+                }
+            }
+            stretch.rows.push(self.row());
+        }
+    }
+
+    fn row(&mut self) -> Row {
+        let mut row = Row { cells: [Cell::default(); VOICES], speed: None, in_force: 0 };
+        for index in 0..VOICES {
+            let mut moved_from = None;
+            if self.ended(index) {
+                let voice = self.voices[index];
+                let position = (voice.position + 1) % self.positions;
+                moved_from = Some(voice.step.transpose);
+                self.voices[index] = Voice { position, row: 0, step: self.step_at(position, index), ..voice };
+                // A speed is taken on the fifth move and every fourth after
+                // it, from wherever the moving voice's share of the
+                // sequence puts the speed's byte.
+                self.moves += 1;
+                if self.moves == 5 {
+                    self.moves = 1;
+                    let at = self.sequence_at + position * POSITION_SIZE + index * 3 + 12;
+                    let speed = self.data.get(at).copied().unwrap_or(0);
+                    if speed != 0 {
+                        self.speed = speed.min(31);
+                        row.speed = Some(self.speed);
+                    }
+                }
+            }
+            row.cells[index] = self.cell(index, moved_from);
+        }
+        row.in_force = self.speed;
+        row
+    }
+
+    /// Reads a voice's row, which it has just moved to from a position with
+    /// the transpose `moved_from`.
+    fn cell(&mut self, index: usize, moved_from: Option<i8>) -> Cell {
+        let Voice { row, step, last_note, .. } = self.voices[index];
+        self.voices[index].row += 1;
+        let mut cell = Cell::default();
+        let (Some(note), Some(info)) = (self.byte(step.pattern, row, 0), self.byte(step.pattern, row, 1)) else {
+            return cell;
+        };
+        // The note at a transposed number: entry 0 of the period table is
+        // note 1. Those that wrap past 119 move to the table's lower run of
+        // the same period; the second value says so.
+        let note_for = |value: u8| {
+            let index = (step.transpose as i32 + value as i32) & 0x7F;
+            let wrapped = index >= WRAPPED_NOTES;
+            ((if wrapped { index - WRAP_SHIFT } else { index }) as u8 + 1, wrapped)
+        };
+        if note & 0x7F != 0 {
+            self.voices[index].last_note = note;
+            let wrapped;
+            (cell.note, wrapped) = note_for(note);
+            cell.instrument = sound_number(info, step.sound_transpose) as u8 + 1;
+            if wrapped {
+                let copy = self.shifted_sounds.iter().position(|sound| *sound == cell.instrument).or_else(|| {
+                    (self.sounds + self.shifted_sounds.len() < 255).then(|| {
+                        self.shifted_sounds.push(cell.instrument);
+                        self.shifted_sounds.len() - 1
+                    })
+                });
+                if let Some(copy) = copy {
+                    cell.instrument = (self.sounds + copy + 1) as u8;
+                }
+            }
+        } else if moved_from.is_some_and(|before| before != step.transpose) && last_note > 0 {
+            // The transpose changes under a note that sounds on: the replay
+            // routine works every note's pitch out afresh each tick, so the
+            // note moves with it.
+            cell.note = note_for(last_note).0;
+            if info & 0xC0 != 0 {
+                (cell.vol_cmd, cell.vol) = (VolCmd::TonePorta, 9);
+            } else {
+                cell.effect = EFFECT_RETUNE;
+            }
+        }
+        // Portamento: on with the amount in the next row's info byte (five
+        // bits and a sign), or off.
+        if info & 0xC0 != 0 {
+            cell.effect = EFFECT_SYNTH_PORTA;
+            cell.param = 0;
+        }
+        if info & 0x80 != 0 {
+            let amount = self.byte(step.pattern, row + 1, 1).unwrap_or(0);
+            let mut slide = (amount & 0x1F) as i8;
+            if amount > 0x1F {
+                slide = -slide;
+            }
+            cell.param = slide as u8;
+        }
+        cell
+    }
+}
+
+/// The number of the sound a note's info byte and a position's sound
+/// transpose name.
+fn sound_number(info: u8, transpose: i8) -> usize {
+    (info & 0x3F).wrapping_add(transpose as u8).min(254) as usize
+}
+
 /// Puts an effect that concerns the whole song on `row`, in the first
 /// voice with no effect, or failing that on a later row; a row that has
 /// the effect already needs no other.
@@ -611,6 +810,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
 
     // The sequence.
     let positions = header.sequence_size / POSITION_SIZE;
+    let sequence_at = reader.pos();
     let sequence = reader.bytes(positions * POSITION_SIZE)?;
     let voice_step = |position: usize, voice: usize| {
         let at = position * POSITION_SIZE + voice * 3;
@@ -625,7 +825,6 @@ pub fn load(data: &[u8]) -> Result<Module> {
     let frequencies = reader.at(header.frequencies_offset)?.bytes(header.frequencies_size)?;
     let volumes = reader.at(header.volumes_offset)?.bytes(header.volumes_size)?;
     // The sounds: those of the table, and any the patterns name past it.
-    let sound_number = |info: u8, transpose: i8| (info & 0x3F).wrapping_add(transpose as u8).min(254) as usize;
     let mut sounds = (header.volumes_size / SEQUENCE_SIZE + 1).min(255);
     for position in 0..positions {
         for voice in 0..VOICES {
@@ -657,103 +856,56 @@ pub fn load(data: &[u8]) -> Result<Module> {
     module.amiga = true;
     module.use_instruments = true;
 
-    // One pattern for each position of the sequence.
-    module.orders = (0..positions as u16).collect();
-    let row_bytes = |pattern: usize, row: usize| -> Option<(u8, u8)> {
-        let at = (pattern * ROWS + row) * 2;
-        Some((*patterns.get(at)?, *patterns.get(at + 1)?))
+    let mut routine = Routine {
+        data,
+        fc14,
+        sequence_at,
+        positions,
+        patterns,
+        sounds,
+        shifted_sounds: Vec::new(),
+        voices: std::array::from_fn(|voice| {
+            let step = if positions > 0 { voice_step(0, voice) } else { VoiceStep::default() };
+            Voice { position: 0, row: 0, step, last_note: 0 }
+        }),
+        moves: 0,
+        speed: module.initial_speed as u8,
     };
-    let mut last_note = [0u8; VOICES];
-    // The sounds played by notes written lower than they are, each of
-    // which gets a copy that makes up for it.
-    let mut shifted_sounds: Vec<u8> = Vec::new();
-    for position in 0..positions {
-        let mut cells = vec![Cell::default(); ROWS * VOICES];
-        let mut end_row = ROWS;
-        for voice in 0..VOICES {
-            let step = voice_step(position, voice);
-            let pattern = step.pattern as usize;
-            if row_bytes(pattern, 0).is_none() {
+    let (mut passes, again) = routine.play_through();
+    // The first position's speed is in force from the start, and is shown
+    // there too.
+    if let Some(row) = passes[0].first_mut().and_then(|stretch| stretch.rows.first_mut())
+        && let Some(&speed) = sequence.get(12).filter(|speed| **speed != 0)
+    {
+        row.speed = Some(speed.min(31));
+    }
+    // Where the song goes round again just as it began, the file's own
+    // positions are all there is to show. Where it does not, the passes
+    // that differ follow, and the song loops within them.
+    let same = |pass: &[Stretch]| {
+        pass.iter().zip(&passes[0]).all(|(a, b)| {
+            a.rows.iter().map(|row| (row.cells, row.in_force)).eq(b.rows.iter().map(|row| (row.cells, row.in_force)))
+        })
+    };
+    let shown = if passes[1..].iter().all(|pass| same(pass)) { 1 } else { passes.len() };
+    module.restart = if shown > 1 { passes[..again].iter().map(Vec::len).sum() } else { 0 };
+    for (pass, stretches) in passes[..shown].iter().enumerate() {
+        for (position, stretch) in stretches.iter().enumerate() {
+            if pass > 0 && *stretch == passes[0][position] {
+                module.orders.push(position as u16);
                 continue;
             }
-            // The note at a transposed number: entry 0 of the period
-            // table is note 1. Those that wrap past 119 move to the
-            // table's lower run of the same period; the second value
-            // says so.
-            let note_for = |value: u8| {
-                let index = (step.transpose as i32 + value as i32) & 0x7F;
-                let wrapped = index >= WRAPPED_NOTES;
-                ((if wrapped { index - WRAP_SHIFT } else { index }) as u8 + 1, wrapped)
-            };
-            for row in 0..ROWS {
-                let Some((note, info)) = row_bytes(pattern, row) else { break };
-                let cell = &mut cells[row * VOICES + voice];
-                // (Only 1.4 has the marker; to the older versions it is a
-                // note.)
-                let marker = fc14 && note == PATTERN_END;
-                if marker {
-                    end_row = end_row.min(row);
-                }
-                if note & 0x7F != 0 && !marker {
-                    last_note[voice] = note;
-                    let wrapped;
-                    (cell.note, wrapped) = note_for(note);
-                    cell.instrument = sound_number(info, step.sound_transpose) as u8 + 1;
-                    if wrapped {
-                        let copy = shifted_sounds.iter().position(|sound| *sound == cell.instrument).or_else(|| {
-                            (sounds + shifted_sounds.len() < 255).then(|| {
-                                shifted_sounds.push(cell.instrument);
-                                shifted_sounds.len() - 1
-                            })
-                        });
-                        if let Some(copy) = copy {
-                            cell.instrument = (sounds + copy + 1) as u8;
-                        }
-                    }
-                } else if row == 0
-                    && position > 0
-                    && voice_step(position - 1, voice).transpose != step.transpose
-                    && last_note[voice] > 0
-                {
-                    // The transpose changes under a note that sounds on:
-                    // the replay routine works every note's pitch out
-                    // afresh each tick, so the note moves with it.
-                    cell.note = note_for(last_note[voice]).0;
-                    if info & 0xC0 != 0 {
-                        (cell.vol_cmd, cell.vol) = (VolCmd::TonePorta, 9);
-                    } else {
-                        cell.effect = EFFECT_RETUNE;
-                    }
-                }
-                // Portamento: on with the amount in the next row's info
-                // byte (five bits and a sign), or off.
-                if info & 0xC0 != 0 {
-                    cell.effect = EFFECT_SYNTH_PORTA;
-                    cell.param = 0;
-                }
-                if info & 0x80 != 0 {
-                    let amount = row_bytes(pattern, row + 1).map_or(0, |(_, info)| info);
-                    let mut slide = (amount & 0x1F) as i8;
-                    if amount > 0x1F {
-                        slide = -slide;
-                    }
-                    cell.param = slide as u8;
+            let mut cells: Vec<Cell> = stretch.rows.iter().flat_map(|row| row.cells).collect();
+            for (at, row) in stretch.rows.iter().enumerate() {
+                if let Some(speed) = row.speed {
+                    song_effect(&mut cells, at, EFFECT_SPEED, speed);
                 }
             }
+            module.orders.push(module.patterns.len() as u16);
+            module.patterns.push(Pattern { rows: stretch.rows.len(), cells });
         }
-        let speed = sequence[position * POSITION_SIZE + 12];
-        // The routine counts the voices' moves to their next position, and
-        // takes a speed every fourth after the fifth: the second
-        // position's is passed over.
-        if speed != 0 && position != 1 {
-            song_effect(&mut cells, 0, EFFECT_SPEED, speed.min(31));
-        }
-        // The pattern ends on the row before the marker.
-        if end_row < ROWS {
-            song_effect(&mut cells, end_row.max(1) - 1, EFFECT_BREAK, 0);
-        }
-        module.patterns.push(Pattern { rows: ROWS, cells });
     }
+    let shifted_sounds = routine.shifted_sounds;
 
     // Samples: the file's ten, some of which may be packs of ten.
     let sample_count = if fc14 { FILE_SAMPLES + WAVEFORMS } else { FILE_SAMPLES + 47 };
@@ -812,15 +964,19 @@ pub fn load(data: &[u8]) -> Result<Module> {
 
     // 1.0 to 1.3 stop their table at entry 83. The entries after it are
     // read from what follows in the routine: its list of samples, five
-    // words each (where it starts, which depends on where the file was
-    // loaded and is taken as 0 here, then the length, a 0 and the loop's
-    // length).
+    // words each: the address it starts at, then the length, the loop's
+    // start and the loop's length. The address depends on where the file
+    // was loaded. Its high word is small enough in the Amiga's chip
+    // memory to play as 0 does; its low word lies past the longest period
+    // for all but 1 load address in 40, so it is taken to.
     let mut periods = PERIODS.to_vec();
     if !fc14 {
         for (entry, period) in periods.iter_mut().enumerate().skip(84) {
             let word = entry - 84;
             *period = header.samples.get(word / 5).map_or(0, |info| match word % 5 {
+                1 => LONGEST_PERIOD_13,
                 2 => info.length,
+                3 => info.loop_start,
                 4 => info.loop_length,
                 _ => 0,
             });
@@ -1158,8 +1314,9 @@ mod tests {
         assert!(module.samples[10].loop_.is_active());
         assert!(module.samples[11].data.is_empty());
         assert_eq!(cell(&module, 0, 2, 0).param as i8, -5);
-        // 1.4 ends a pattern early.
-        assert_eq!(cell(&module, 0, 4, 0), Cell { effect: EFFECT_BREAK, ..Cell::default() });
+        // 1.4 ends a pattern early: the first voice moves on after five
+        // rows.
+        assert_eq!(module.patterns[0].rows, 5);
 
         // The note starts on the recording; the byte after a bend is a
         // pitch.
@@ -1222,6 +1379,37 @@ mod tests {
         // this file lacks, so the loop leads nowhere.
         let level = &tracks(&module, 0)[1];
         assert_eq!(level[..4], [Step::Pace(1), Step::Volume(64), Step::Volume(64), Step::Jump(u16::MAX)]);
+    }
+
+    #[test]
+    fn each_voice_ends_its_own_pattern() {
+        let mut parts = tiny(true);
+        // Voice 0 plays a pattern of three rows, the others whole ones; all
+        // of them a note on their first row.
+        parts.patterns = vec![vec![(0, 0x0D, 0x00), (3, PATTERN_END, 0)], vec![(0, 0x01, 0x00)]];
+        parts.sequence = vec![
+            ([(0, 0, 0), (1, 0, 0), (1, 0, 0), (1, 0, 0)], 6),
+            ([(0, 0, 0), (1, 2, 0), (1, 0, 0), (1, 0, 0)], 7),
+        ];
+        let module = load(&parts.build()).unwrap();
+        // The view follows the first voice. The others are still in their
+        // first pattern when it comes to its second.
+        assert_eq!(module.patterns[module.orders[0] as usize].rows, 3);
+        assert_eq!(module.patterns[module.orders[1] as usize].rows, 3);
+        assert!((0..3).all(|row| (1..VOICES).all(|voice| cell(&module, 1, row, voice).is_empty())));
+        // The first pass is two positions; round again, the others are
+        // somewhere else, so more orders follow and the song loops in them.
+        assert!(module.orders.len() > 2);
+        assert!(module.restart >= 2 && module.restart < module.orders.len());
+    }
+
+    #[test]
+    fn a_song_that_repeats_exactly_keeps_to_its_positions() {
+        let mut parts = tiny(true);
+        parts.patterns = vec![vec![(0, 0x0D, 0x00)]];
+        parts.sequence = vec![([(0, 0, 0); 4], 6); 3];
+        let module = load(&parts.build()).unwrap();
+        assert_eq!((module.orders.len(), module.restart), (3, 0));
     }
 
     #[test]

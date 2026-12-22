@@ -322,10 +322,15 @@ impl Player {
             return self.protracker_row(song, channel, cell);
         }
         let rule = self.slides(module);
+        // ChibiTracker reads an instrument number only beside a note.
+        let cell = if chibi && !(1..=120).contains(&cell.note) { crate::module::Cell { instrument: 0, ..cell } } else { cell };
         let cell = if format == Format::It { self.impulse_cell(module, channel, cell) } else { cell };
         let state = &mut self.channels[channel];
         state.after_blank = (state.cell.note, state.cell.effect, state.cell.param) == (0, 0, 0);
         state.cell = cell;
+        if chibi && cell.note == crate::module::NOTE_CUT {
+            state.volume = 0;
+        }
         if chibi && (matches!(cell.effect, 7 | 12) || cell.vol_cmd == VolCmd::TonePorta) {
             // ChibiTracker's glide sets out from the pitch last heard, and
             // so keeps what a vibrato had bent it by.
@@ -801,6 +806,8 @@ impl Player {
                 }
             }
             // (Scream Tracker counts down from it, and 0 is no count.)
+            // (ChibiTracker's `SC0` cuts as the row starts.)
+            Fx::NoteCut(0) if self.chibi => state.volume = 0,
             Fx::NoteCut(0) if format == Format::S3m => {}
             Fx::NoteCut(0) if format != Format::It => state.volume = 0,
             Fx::SetMacro(p) if format == Format::It => state.active_macro = p,
@@ -1283,6 +1290,11 @@ impl Player {
                 // and stops the note for good: a volume command after it
                 // has nothing to bring back.
                 if tick == (at as u32).max(1) {
+                    // ChibiTracker's cut takes the channel's volume too:
+                    // a note with no instrument stays silent after it.
+                    if self.chibi {
+                        state.volume = 0;
+                    }
                     if format == Format::It {
                         self.voices[channel].cut();
                     } else {

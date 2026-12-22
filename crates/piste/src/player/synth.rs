@@ -165,6 +165,8 @@ pub(super) struct SynthVoice {
     vibrato_set: bool,
     /// The swing, from 0 to twice the depth; the note is at the middle.
     vibrato_value: i32,
+    /// This tick's pitch has the vibrato in it.
+    swinging: bool,
     vibrato_rising: bool,
 
     bend_step: i8,
@@ -229,6 +231,7 @@ impl Default for SynthVoice {
             vibrato_delay: 0,
             vibrato_set: false,
             vibrato_value: 0,
+            swinging: false,
             vibrato_rising: false,
             bend_step: 0,
             bends_left: 0,
@@ -298,14 +301,17 @@ impl SynthVoice {
     /// `other_tick` is whether this is one of the song's every other ticks,
     /// by which Future Composer bends.
     fn sway(&mut self, other_tick: bool) {
+        // (The delay's last tick still plays the note as it is.)
+        self.swinging = self.vibrato_delay == 0;
         if self.vibrato_set && self.vibrato_delay > 0 {
             self.vibrato_delay -= 1;
         } else if self.vibrato_set {
             // The swing turns on reaching the top, but stays a second tick
             // at the bottom. (A depth of 0 brings it back to the middle.)
-            let top = self.vibrato_depth as i32 * 2;
+            // The routine does it all in bytes: depths past 127 wrap.
+            let top = self.vibrato_depth.wrapping_mul(2) as i32;
             if self.vibrato_rising {
-                self.vibrato_value += self.vibrato_speed as i32;
+                self.vibrato_value = (self.vibrato_value + self.vibrato_speed as i32) & 0xFF;
                 if self.vibrato_value >= top {
                     self.vibrato_value = top;
                     self.vibrato_rising = false;
@@ -693,8 +699,8 @@ impl Player {
             state.note_shift = table[entry as usize] as i32 * 4 - own;
             state.shift += state.note_shift;
         }
-        let mut swing = state.vibrato_value - state.vibrato_depth as i32;
-        if swing != 0 && state.vibrato_delay == 0 {
+        let mut swing = state.vibrato_value - (state.vibrato_depth & 0x7F) as i32;
+        if swing != 0 && state.swinging {
             // Twice as wide for each octave below the table's fifth.
             let mut reach = entry * 2 + 160;
             while reach < 256 {
@@ -1076,6 +1082,19 @@ mod tests {
         assert_eq!(play(Replay::Plain)[5..], [16, 16, 16]);
         assert_eq!(play(Replay::FutureComposer)[..3], [0, 0, 0]);
         assert_eq!(play(Replay::FutureComposer)[5..], [16, 16, 16]);
+    }
+
+    #[test]
+    fn a_vibrato_deeper_than_127_wraps_as_a_byte() {
+        // Depth 178 swings up to 2 * 178 - 256 = 100.
+        let mut voice = SynthVoice { vibrato_speed: 60, vibrato_depth: 178, vibrato_set: true, vibrato_value: 178, ..SynthVoice::default() };
+        let values: Vec<i32> = (0..6)
+            .map(|_| {
+                voice.sway(false);
+                voice.vibrato_value
+            })
+            .collect();
+        assert_eq!(values, [118, 58, 0, 60, 100, 40]);
     }
 
     #[test]

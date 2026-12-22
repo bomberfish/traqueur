@@ -1000,7 +1000,7 @@ impl Player {
         }
         let state = &mut self.channels[channel];
         if let (Some(definition), false) = (definition, glides_on) {
-            if definition.pitch_pan_separation != 0 {
+            if definition.pitch_pan_separation != 0 && !self.chibi {
                 // Pitch-pan separation spreads notes across the stereo field.
                 if state.restore_pan.is_none() {
                     state.restore_pan = Some((state.pan, state.surround));
@@ -1019,6 +1019,12 @@ impl Player {
         if !glide {
             voice.volume_swing = 0;
             voice.pan_offset = 0;
+            // (ChibiTracker's pitch-pan separation is a quarter as wide, on
+            // top of the panning and not in it.)
+            if let Some(definition) = definition.filter(|_| self.chibi && is_note(note)) {
+                let distance = note as i32 - 1 - definition.pitch_pan_centre as i32;
+                voice.pan_offset = distance * definition.pitch_pan_separation as i32 / 8;
+            }
             if let Some(definition) = definition {
                 voice.new_note_action = definition.new_note_action;
                 if !definition.volume_envelope.carry {

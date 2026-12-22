@@ -1576,6 +1576,11 @@ impl Player {
     /// The song ran off the end of the order list. Returns true when it
     /// starts over.
     fn song_end(&mut self, module: &Module) -> bool {
+        // A Future Composer song with a restart order goes there to repeat
+        // what would sound different the second time: it has been played.
+        if !self.repeat && module.restart > 0 && matches!(module.type_name.as_str(), "smod" | "fc") {
+            return false;
+        }
         let mut restart = module.restart;
         if restart == 0 {
             // A file of several songs, divided by end markers: start this
@@ -1668,6 +1673,9 @@ impl Player {
     /// semitone: FastTracker's linear table. (Impulse Tracker's linear
     /// slides work on hertz, ModPlug Tracker's on Amiga periods.)
     fn linear(&self, module: &Module) -> bool {
+        if self.chibi {
+            return module.linear_slides;
+        }
         module.linear_slides && module.format == Format::Xm
     }
 
@@ -1690,6 +1698,8 @@ impl Player {
     /// song with Amiga slides, its own for linear ones.)
     fn hertz(&self, module: &Module) -> bool {
         module.format == Format::It && module.pitch == Pitch::Family && !self.quirks.has(Quirk::ModPlugPeriods)
+            // (ChibiTracker counts in periods, though it writes the files.)
+            && !self.chibi
     }
 
     fn slides(&self, module: &Module) -> Slides {
@@ -1742,6 +1752,7 @@ impl Player {
                 Some((((OCTAVE_PERIODS[(key % 12) as usize] << 5) >> (key / 12)) as i32).max(1))
             }
             Format::It if self.hertz(module) => Some(-hertz_note(key, c5_speed)),
+            Format::It if self.chibi => Some(chibi::note_period(key, c5_speed, module.linear_slides)),
             Format::Mod => Some(protracker_period(key, finetune, module.type_name == "mod")),
             Format::S3m => Some(screamtracker::period(module, key, c5_speed)),
             _ => {
@@ -1767,6 +1778,7 @@ impl Player {
         }
         match module.format {
             Format::Xm if module.linear_slides => 8363.0 * 2f64.powf((4608.0 - period) / 768.0),
+            Format::It if self.chibi => chibi::frequency(period, c5_speed, module.linear_slides),
             Format::It if self.modplug_periods(module) => {
                 if period <= 0.0 { 0.0 } else { c5_speed as f64 * 1712.0 / period }
             }
@@ -1799,6 +1811,10 @@ impl Player {
     }
 
     fn clamp_period(&self, module: &Module, period: i32) -> i32 {
+        if self.chibi && module.linear_slides {
+            // (The channel's own period is not held in bounds.)
+            return period;
+        }
         if self.linear(module) {
             return period.clamp(-32768, 32767);
         }
@@ -2542,7 +2558,7 @@ impl Player {
         // Slides that carry on from row to row (synthetic formats).
         self.auto_slides();
 
-        let impulse = impulse::exactly(module) && self.hertz(module);
+        let impulse = impulse::exactly(module) && (self.hertz(module) || self.chibi);
 
         // Channels pass their state on to the notes they still control.
         for (index, state) in self.channels.iter_mut().enumerate() {
@@ -2744,23 +2760,25 @@ impl Player {
             if voice.arpeggio != 0 {
                 period = self.transpose(module, period, voice.arpeggio as f64);
             }
-            if impulse {
+            if self.chibi {
+                // The envelope and the automatic vibrato are both amounts
+                // taken off the period.
+                let slid = period - f64::from(pitch_slide);
+                let vibrato = chibi::auto_vibrato(&mut voice, sample);
+                period = slid - f64::from(vibrato);
+                // ChibiTracker writes a channel's pitch to its note anew
+                // each tick, but a note left behind keeps what its vibrato
+                // did to it, tick upon tick.
+                if !voice.foreground {
+                    voice.period -= vibrato;
+                }
+            } else if impulse {
                 // The envelope and the automatic vibrato are both slides, by
                 // Impulse Tracker's own tables and on whole hertz.
                 let mut pitch = period.ceil().clamp(-i32::MAX as f64, -1.0) as i32;
                 pitch = crate::tables::hertz_linear_slide(pitch, pitch_slide);
-                let vibrato = if self.chibi {
-                    chibi::auto_vibrato(&mut voice, sample)
-                } else {
-                    voice.auto_vibrato_impulse(sample, &mut self.impulse_seed)
-                };
+                let vibrato = voice.auto_vibrato_impulse(sample, &mut self.impulse_seed);
                 pitch = crate::tables::hertz_linear_slide(pitch, vibrato);
-                // ChibiTracker writes a channel's pitch to its note anew
-                // each tick, but a note left behind keeps what its vibrato
-                // did to it, tick upon tick.
-                if self.chibi && !voice.foreground {
-                    voice.period = crate::tables::hertz_linear_slide(voice.period, vibrato);
-                }
                 period = pitch as f64;
             } else if pitch_semitones != 0.0 {
                 period = self.transpose(module, period, pitch_semitones);
