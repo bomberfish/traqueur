@@ -2725,6 +2725,8 @@ impl Player {
         let ramp_normal = if self.ramping { (self.rate / normal).max(1) } else { 0 };
         let ramp_fresh = if self.ramping { (self.rate / fresh).max(1) } else { 0 };
         let tick_frames = self.tick_frames();
+        // Words sent to an Ultrasound so far, and the voices it is to start.
+        let (mut card_busy, mut card_starts) = (0u32, 0u64);
 
         // Slides that carry on from row to row (synthetic formats).
         self.auto_slides();
@@ -3197,7 +3199,18 @@ impl Player {
                 (left, right) = gains(volume);
                 // A note comes in from the quietest volumes.
                 let from = if voice.fresh { if volume == 1 { 2 } else { 1 } } else { voice.volume_set };
-                if self.ramping && from != volume {
+                let slides = from != volume;
+                if voice.fresh && own && index < 64 {
+                    card_busy += ultrasound::SET_UP;
+                    card_starts |= 1 << index;
+                    voice.late = card_busy;
+                } else if !voice.dying {
+                    card_busy += ultrasound::KEEP_UP;
+                } else if slides {
+                    card_busy += ultrasound::LET_GO;
+                }
+                card_busy += if slides { ultrasound::RAMP } else { 0 };
+                if self.ramping && slides {
                     let (ratio, frames) = ultrasound::slide(card, from, volume, self.rate);
                     let start = ultrasound::gains(from as u32, balance);
                     let start = (start.0 * master / 32768.0, start.1 * master / 32768.0);
@@ -3287,6 +3300,18 @@ impl Player {
             }
 
             self.voices[index] = voice;
+        }
+        // The Ultrasound's new notes start together, once every channel has
+        // been seen to. Their volumes were already on their way.
+        while card_starts != 0 {
+            let voice = &mut self.voices[card_starts.trailing_zeros() as usize];
+            card_starts &= card_starts - 1;
+            card_busy += ultrasound::START;
+            let frames = |words: u32| words as f64 * ultrasound::WORD * self.rate as f64;
+            let late = frames(card_busy);
+            voice.gains.skip(frames(card_busy - voice.late) as u32);
+            voice.late = late.ceil() as u32;
+            voice.cursor.position += ((late.ceil() - late) * voice.cursor.increment as f64) as u64;
         }
     }
 
@@ -5712,6 +5737,24 @@ mod tests {
         let mut player = Player::new(Song::new(scream), 48_000);
         render(&mut player, tick * 7);
         assert_eq!(player.channels[0].pan, 128);
+    }
+
+    #[test]
+    fn notes_on_an_ultrasound_wait_for_each_other() {
+        // Scream Tracker 3.21, recorded: three notes on a row come about 9
+        // frames in 48,000 late, and seven about 25.
+        for (channels, late) in [(3, 9..=13), (7, 24..=29)] {
+            let mut scream = module(Format::S3m, vec![note(61)]);
+            (scream.channels, scream.channel_settings) = (channels, vec![Default::default(); channels]);
+            scream.patterns[0].cells = vec![Cell::default(); 64 * channels];
+            scream.patterns[0].cells[..channels].fill(note(61));
+            scream.patterns[0].rows = 64;
+            scream.ultrasound = Some(crate::module::Ultrasound { voices: 16, stereo: true });
+            let mut player = Player::new(Song::new(scream), 48_000);
+            let (left, _) = render(&mut player, 100);
+            let first = left.iter().position(|&sample| sample != 0.0).unwrap();
+            assert!(late.contains(&first), "{channels} notes after {first} frames");
+        }
     }
 
     #[test]

@@ -22,6 +22,18 @@ const VOLUMES: [u8; 64] = [
 /// away from, in 256ths of a doubling.
 pub(super) const PAN_OFFSETS: [i32; 16] = [0, 13, 26, 41, 57, 75, 94, 116, 141, 169, 203, 244, 297, 372, 500, 4095];
 
+/// How long a word to the card or from it takes, in seconds: about what the
+/// bus it was in gives it.
+pub(super) const WORD: f64 = 1e-6;
+/// How many words Scream Tracker's driver takes to set a note up, without its
+/// volume; to see to one that goes on; to let one go; to send a volume on its
+/// way; and to start a voice that is set up. (Many are only there to wait.)
+pub(super) const SET_UP: u32 = 44;
+pub(super) const KEEP_UP: u32 = 7;
+pub(super) const LET_GO: u32 = 1;
+pub(super) const RAMP: u32 = 28;
+pub(super) const START: u32 = 11;
+
 /// How far a voice moves through its sample per frame at `rate`, in the
 /// mixer's fixed point. The card steps in 512ths of a sample.
 pub(super) fn increment(card: Ultrasound, period: u32, starting: bool, rate: u32) -> u64 {

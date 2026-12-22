@@ -160,7 +160,7 @@ pub(super) struct Voice {
     pub reached: u64,
     /// The volume it was last set to there, 0 to 64.
     pub volume_set: u8,
-    /// Frames until it starts to sound (X-Tracker).
+    /// Frames until it starts to sound, on a card that takes its time.
     pub late: u32,
     /// The card's own volume an X-Tracker track's voice was last sent to.
     pub card_volume: u16,

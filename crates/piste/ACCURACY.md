@@ -182,10 +182,11 @@ windows over about the first half minute.
 | FastTracker 2.09, Sound Blaster 16 at 44,000 Hz | 13 | 0.990 to 1.000 |
 | Impulse Tracker 2.14, Sound Blaster 16 at 45,454 Hz | 13 | 0.981 to 1.000 |
 | Impulse Tracker 2.14 patch 3, the same | 2 | 0.977 and 0.997 |
-| Scream Tracker 3.21, Gravis Ultrasound | 7 | 0.851 to 0.996 |
+| Scream Tracker 3.21, Gravis Ultrasound | 9 | 0.975 to 0.999 |
 | Scream Tracker 3.21, Sound Blaster Pro | 5 | 0.973 to 0.993 |
-| Scream Tracker 3.01, on the card each song was made for | 8 | 0.877 to 0.991 |
-| Scream Tracker 3.03, Gravis Ultrasound | 2 | 0.912 and 0.963 |
+| Scream Tracker 3.01, Gravis Ultrasound | 6 | 0.959 to 0.993 |
+| Scream Tracker 3.01, Sound Blaster Pro | 6 | 0.972 to 0.994 |
+| Scream Tracker 3.03, Gravis Ultrasound | 2 | 0.976 and 0.997 |
 | MultiTracker 1.01b, Sound Blaster Pro at 20,000 Hz | 19 | 0.793 to 0.982 |
 | MultiTracker 1.01b, Gravis Ultrasound | 15 | 0.570 to 0.978 |
 | Scream Tracker 2.3, Sound Blaster at 15,909 Hz | 24 | 0.695 to 0.976 |
@@ -318,11 +319,17 @@ Version 3.00 was not to be found: piste treats it as 3.01, with the volume
 slides on every tick that 3.20's notes say it had.
 
 On an Ultrasound, rows keep the time piste gives them, to within four frames
-in 48,000. But the more channels start a note on a row, the later their notes
-are heard: about 9 frames for three, 25 for seven. On an emulated PC three
-times as fast it was 21 for seven, so most of it is not the processor's speed.
-Piste starts them all at once, which is why a song of doubled notes scores
-lowest. How long it took on a real PC is not known. (DOSBox-X pans an
+in 48,000. The more channels start a note on a row, the later their notes are
+heard: about 9 frames for three, 25 for seven. The code says why, and piste
+does the same. The driver sees to the channels in turn, and only then starts
+their new notes, all together; by then their volumes are on their way up. A
+note takes it 83 words to the card, many of them only there to wait, at about
+a millionth of a second each. Since then every one of the 17 recordings in
+the table is matched better than before, the most from 0.734 to 0.833. (That
+song ends within the half minute, and silence counts as nothing; the table has
+its first twelve seconds, 0.987, which were 0.898.) On an emulated PC three times as fast it was
+still 21 frames for seven, so it is the card's bus that counts, not the
+processor. How fast a real PC's bus was is not measured. (DOSBox-X pans an
 Ultrasound twice as far as the table it takes from the chip's manual says;
 piste uses the same table as it stands. The scores add the two sides up, and
 hardly change with it.)

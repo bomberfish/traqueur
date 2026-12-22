@@ -218,6 +218,16 @@ impl Gains {
         }
     }
 
+    /// Goes so many frames along a ramp of even ratio.
+    pub fn skip(&mut self, frames: u32) {
+        if frames >= self.ramp {
+            (self.left, self.right, self.ramp) = (self.target_left, self.target_right, 0);
+        } else {
+            let gone = self.ratio.powi(frames as i32);
+            (self.left, self.right, self.ramp) = (self.left * gone, self.right * gone, self.ramp - frames);
+        }
+    }
+
     /// Aims for new gains, each frame going 1/128 of the way left, as in
     /// Impulse Tracker's Sound Blaster 16 MMX driver.
     pub fn close_in(&mut self, left: f32, right: f32) {
