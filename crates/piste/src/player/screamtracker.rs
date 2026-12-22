@@ -109,6 +109,26 @@ pub(super) fn period(module: &Module, key: i32, c5_speed: u32) -> i32 {
     period.clamp(1, 1 << 30) as i32
 }
 
+/// The pitch of the note nearest `pitch`, for glides in semitones. Scream
+/// Tracker looks through eleven notes of the octave and so never finds a B:
+/// those become the A sharp below or the C above.
+fn whole_note(pitch: u16, c5_speed: u32) -> u16 {
+    const MIDDLE: u32 = 8363;
+    const OCTAVE: [u16; 11] = [27392, 25856, 24384, 23040, 21696, 20480, 19328, 18240, 17216, 16256, 15360];
+    // (Halfway from the B to the C above.)
+    const END: u32 = (14512 + 13696) / 2;
+    let speed = c5_speed.clamp(1, 65535);
+    let plain = pitch as u32 * speed;
+    if plain >> 16 >= MIDDLE {
+        return pitch;
+    }
+    let plain = plain / MIDDLE;
+    let octave = (0..8).find(|octave| END >> octave < plain).unwrap_or(7);
+    let nearest = OCTAVE.iter().map(|note| (note >> octave) as u32).min_by_key(|note| note.abs_diff(plain));
+    let tuned = nearest.unwrap_or(plain) * MIDDLE;
+    if tuned >> 16 >= speed { pitch } else { (tuned / speed) as u16 }
+}
+
 impl State {
     /// The wave where it stands, 255 at its fullest, then moved on.
     fn swing(&mut self, wave: u8, speed: u8, random: u16) -> i32 {
@@ -565,7 +585,6 @@ impl Player {
 
     /// `Gxx`, and `Lxy`'s glide, which goes at the last `Gxx`'s rate.
     fn scream_glide(&mut self, song: &Song, channel: usize, beside_slide: bool) {
-        let module = &song.module;
         let state = &mut self.channels[channel];
         let st3 = &mut state.st3;
         if !beside_slide {
@@ -595,11 +614,7 @@ impl Player {
         }
         st3.pitch = st3.own_pitch;
         if st3.glissando {
-            let wanted = st3.own_pitch as u16 as i32;
-            let nearest = (0..120)
-                .map(|key| period(module, key, state.c5_speed))
-                .min_by_key(|period| (period - wanted).abs());
-            state.st3.pitch = nearest.unwrap_or(wanted).min(32767) as i16;
+            st3.pitch = whole_note(st3.own_pitch as u16, state.c5_speed) as i16;
         }
         self.scream_pitch(song, channel);
     }
@@ -684,6 +699,16 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glides_in_semitones_miss_every_b() {
+        // The C, the A sharp, and a B on its way to each.
+        assert_eq!(whole_note(856, 8363), 856);
+        assert_eq!(whole_note(960, 8363), 960);
+        assert_eq!(whole_note(919, 8363), 960);
+        assert_eq!(whole_note(907, 8363), 960);
+        assert_eq!(whole_note(1712, 8363), 1712);
+    }
 
     #[test]
     fn octaves_are_halved_before_the_sample_is_fitted() {
