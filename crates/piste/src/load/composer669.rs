@@ -1,8 +1,9 @@
 //! Composer 669 and UNIS 669 `.669` files.
 //!
 //! Eight channels, 64-row patterns, and a handful of effects that work in
-//! hertz rather than in periods or semitones. Notes play at their exact
-//! pitch, and slides add hertz.
+//! hertz rather than in periods or semitones. Composer 669's own songs keep
+//! its effects' numbers as they are, for [`crate::player`] to play its way;
+//! UNIS 669's are turned into slides in hertz.
 
 use crate::load::common::{Cmd, Grid, MAX_PADDING, Retry, Rules, orders, padded_text, read_sample};
 use crate::load::reader::{LoadError, Pcm, Reader, Result, decode_text};
@@ -57,9 +58,21 @@ pub fn load(data: &[u8]) -> Result<Module> {
     module.message = lines.join("\n").trim_end().to_string();
     module.channels = CHANNELS;
     module.channel_settings = (0..CHANNELS)
-        .map(|channel| ChannelSetting { pan: if channel & 1 != 0 { 0xD0 } else { 0x30 }, ..ChannelSetting::default() })
+        .map(|channel| {
+            // On a Sound Blaster Pro, all the way to the sides.
+            let pan = match (channel & 1 != 0, extended) {
+                (false, true) => 0x30,
+                (true, true) => 0xD0,
+                (false, false) => 0,
+                (true, false) => 0xFF,
+            };
+            ChannelSetting { pan, ..ChannelSetting::default() }
+        })
         .collect();
     module.initial_speed = 4;
+    if !extended {
+        module.pattern_speeds = speeds[..pattern_count].to_vec();
+    }
     module.initial_tempo = 78;
     module.linear_slides = true;
     module.old_effects = true;
@@ -89,7 +102,8 @@ pub fn load(data: &[u8]) -> Result<Module> {
         if length >= 0x400_0000 {
             return Err(LoadError::NotThisFormat);
         }
-        if !(loop_end > length && loop_start == 0) && loop_end != 0 {
+        // (Composer 669 plays to the end of a sample whose loop ends past it.)
+        if !(loop_end > length && (loop_start == 0 || !extended)) && loop_end != 0 {
             sample.loop_ = Loop { kind: LoopKind::Forward, start: loop_start, end: loop_end.min(length) };
         }
         lengths.push(length as usize);
@@ -97,7 +111,9 @@ pub fn load(data: &[u8]) -> Result<Module> {
     }
 
     for pattern in 0..pattern_count {
-        let mut grid = Grid::new(ROWS, CHANNELS);
+        // The break is after its row, so the pattern may as well end there.
+        let rows = if extended { ROWS } else { breaks[pattern] as usize + 1 };
+        let mut grid = Grid::new(rows, CHANNELS);
         let bytes = reader.bytes(PATTERN_LENGTH)?;
         // A panning slide goes on until the channel's next note or effect.
         let mut effect = [0xFFu8; CHANNELS];
@@ -119,6 +135,19 @@ pub fn load(data: &[u8]) -> Result<Module> {
                 continue;
             }
             let (command, param) = (effect[channel] >> 4, effect[channel] & 0x0F);
+            if !extended {
+                effect[channel] = 0xFF;
+                (event.cmd, event.param) = match command {
+                    0 => (Cmd::PortaUp, param),
+                    1 => (Cmd::PortaDown, param),
+                    2 => (Cmd::TonePorta, param),
+                    3 => (Cmd::S3mEx, 0x20 | param),
+                    4 => (Cmd::Vibrato, param | param << 4),
+                    5 => (Cmd::Speed, param),
+                    _ => (Cmd::None, 0),
+                };
+                continue;
+            }
             if command != 6 {
                 effect[channel] = 0xFF;
             }
@@ -142,10 +171,12 @@ pub fn load(data: &[u8]) -> Result<Module> {
                 (event.cmd, event.param) = (Cmd::None, 0);
             }
         }
-        if breaks[pattern] < 63 {
-            grid.write_effect(breaks[pattern] as usize, Cmd::Break, 0, Retry::NextRow);
+        if extended {
+            if breaks[pattern] < 63 {
+                grid.write_effect(breaks[pattern] as usize, Cmd::Break, 0, Retry::NextRow);
+            }
+            grid.write_effect(0, Cmd::Speed, speeds[pattern], Retry::NextRow);
         }
-        grid.write_effect(0, Cmd::Speed, speeds[pattern], Retry::NextRow);
         module.patterns.push(grid.pattern(&rules));
     }
 
@@ -237,7 +268,21 @@ mod tests {
         // Composer 669 itself has no retrigger.
         let module = load(&demo(b"if")).unwrap();
         assert_eq!(module.tracker, "Composer 669");
-        assert_eq!(module.patterns[0].cells[0].effect, 1);
+        assert_eq!((module.channel_settings[0].pan, module.channel_settings[1].pan), (0, 0xFF));
+        // Its effects keep their numbers, and nothing is added to the cells:
+        // the pattern ends at its break, and its speed is beside it.
+        let pattern = &module.patterns[0];
+        assert_eq!((pattern.rows, module.pattern_speeds), (3, vec![5]));
+        assert_eq!((pattern.cells[0].effect, pattern.cells[0].param), (0, 0));
+        assert_eq!((pattern.cells[1].effect, pattern.cells[1].param), (6, 2));
+        assert!(pattern.cells[2..8].iter().all(|cell| cell.is_empty()));
+    }
+
+    #[test]
+    fn a_loop_that_ends_past_its_sample_is_none() {
+        let mut file = demo(b"if");
+        file[HEADER_LENGTH + 21] = 7;
+        assert_eq!(load(&file).unwrap().samples[0].loop_, Loop::default());
     }
 
     #[test]

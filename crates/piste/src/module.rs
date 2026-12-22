@@ -605,6 +605,9 @@ pub struct Module {
     pub orders: Vec<u16>,
     /// The order playback returns to after the last one.
     pub restart: usize,
+    /// The speed each pattern starts at, in a format that has it beside the
+    /// pattern (Composer 669).
+    pub pattern_speeds: Vec<u8>,
     pub patterns: Vec<Pattern>,
     /// `samples[0]` is sample 1.
     pub samples: Vec<Sample>,
@@ -770,6 +773,7 @@ impl Module {
             channels: 0,
             orders: Vec::new(),
             restart: 0,
+            pattern_speeds: Vec::new(),
             patterns: Vec::new(),
             samples: Vec::new(),
             instruments: Vec::new(),

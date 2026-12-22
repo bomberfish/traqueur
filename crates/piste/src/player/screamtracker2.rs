@@ -98,20 +98,21 @@ fn period(note: u8, rate: u32) -> u16 {
 /// How far its mixer goes through a sample from a place in it, in some
 /// frames of its own, all in 65536ths. It goes back to a loop's start
 /// exactly, whatever it was past the end by but for the fraction.
-fn distance(wave: &Wave, place: u64, step: u64, mut frames: u64) -> u64 {
+pub(super) fn distance(wave: &Wave, place: u64, step: u64, mut frames: u64) -> u64 {
     if !wave.loops() || step == 0 {
         return step * frames;
     }
     let (start, end) = ((wave.loop_start as u64) << 16, (wave.loop_end as u64) << 16);
-    let (mut place, mut way) = (place, 0);
+    let (mut place, mut way) = (place, 0u64);
     loop {
         let taken = end.saturating_sub(place).div_ceil(step).max(1);
         if taken > frames {
-            return way + frames * step;
+            return way.wrapping_add(frames * step);
         }
         frames -= taken;
         let past = (place + taken * step).saturating_sub(end);
-        way += taken * step - (past >> 16 << 16);
+        // (Less than nothing, if the place given was past the end already.)
+        way = way.wrapping_add(taken * step).wrapping_sub(past >> 16 << 16);
         place = start + (past & 0xFFFF);
     }
 }

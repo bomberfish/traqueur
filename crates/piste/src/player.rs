@@ -12,6 +12,7 @@ mod echo;
 mod effects;
 mod fasttracker;
 mod impulse;
+mod composer669;
 mod polytracker;
 mod protracker;
 mod screamtracker;
@@ -210,6 +211,8 @@ struct Channel {
     xt: xtracker::State,
     /// ...and PolyTracker.
     poly: polytracker::State,
+    /// ...and Composer 669.
+    composer: composer669::State,
     /// ...which a vibrato or a tone portamento takes up from its second
     /// tick, the first still playing the arpeggio's.
     st3_restore_due: bool,
@@ -259,7 +262,7 @@ struct Channel {
 /// Whether the song's tracker has a player of its own here, which hands its
 /// voices their pitches and levels.
 fn own_way(module: &Module) -> bool {
-    multitracker::made(module) || screamtracker2::made(module) || polytracker::made(module)
+    multitracker::made(module) || screamtracker2::made(module) || polytracker::made(module) || composer669::made(module)
 }
 
 /// Whether any of a module's effects play samples backwards, so that its
@@ -368,6 +371,8 @@ pub struct Player {
     xt: xtracker::Clock,
     /// PolyTracker's in another.
     poly: polytracker::Clock,
+    /// Composer 669's in another.
+    composer: composer669::Clock,
     /// Samples ProTracker's `EFx` has changed, as they now are.
     inverted: Vec<(usize, Vec<i16>)>,
     /// Where the row after this one is, as things stand.
@@ -582,6 +587,7 @@ impl Player {
             st2: Default::default(),
             xt: Default::default(),
             poly: Default::default(),
+            composer: Default::default(),
             inverted: Vec::new(),
             next_order: 0,
             next_row: 0,
@@ -929,6 +935,7 @@ impl Player {
             st2: self.st2.clone(),
             xt: self.xt.clone(),
             poly: self.poly.clone(),
+            composer: self.composer.clone(),
             inverted: self.inverted.clone(),
             next_order: self.next_order,
             next_row: self.next_row,
@@ -1087,6 +1094,7 @@ impl Player {
         if polytracker::made(module) {
             self.poly_reset(module);
         }
+        self.composer = Default::default();
         self.voices = (0..module.channels + BACKGROUND_VOICES).map(|_| Voice::default()).collect();
         if module.format == Format::Xm {
             // A FastTracker channel's voice is the channel's for good.
@@ -1416,6 +1424,9 @@ impl Player {
         }
         if polytracker::made(module) {
             return self.poly_tick(&song);
+        }
+        if composer669::made(module) {
+            return self.composer_tick(&song);
         }
         self.scream_random = ((self.scream_random as u32 * 0xCDEF) >> 16).wrapping_add(0x1727) as u16;
         if !self.row_started {
@@ -2930,7 +2941,7 @@ impl Player {
             let own = voice.foreground && voice.channel < self.channels.len();
             let (multi, st2) = (own && multitracker::made(module), own && screamtracker2::made(module));
             let xt = xtracker::made(module) && (voice.channel < self.channels.len());
-            let poly = own && polytracker::made(module);
+            let (poly, composer) = (own && polytracker::made(module), own && composer669::made(module));
             voice.cursor.increment = if voice.halted.is_some() {
                 0
             } else if xt {
@@ -2941,6 +2952,8 @@ impl Player {
                 self.st2_increment(song, &voice)
             } else if poly {
                 self.poly_increment(&voice)
+            } else if composer {
+                self.composer_increment(song, &voice)
             } else if voice.dying && !voice.foreground && (fasttracker::own(module) || own_way(module)) {
                 // FastTracker 2 lets a note it has stopped fade out at the
                 // pitch it had. (The trackers with a way of their own have
@@ -3039,6 +3052,8 @@ impl Player {
                 self.xt_level(voice.channel)
             } else if poly {
                 self.poly_level(voice.channel)
+            } else if composer {
+                self.composer_level(voice.channel)
             } else {
                 level
             };
@@ -3076,7 +3091,7 @@ impl Player {
                 pan = (pan + envelope_pan * room / 32).clamp(0, 255);
             }
             // (All the way to a side is all the way.)
-            let pan = if (module.fixed_panning || poly) && pan == 255 { 256 } else { pan };
+            let pan = if (module.fixed_panning || poly || composer) && pan == 255 { 256 } else { pan };
             let position = (0.5 + (pan as f32 - 128.0) / 256.0 * separation).clamp(0.0, 1.0);
             let (pan_left, pan_right) = match module.pan_law {
                 // FastTracker keeps power constant across the field.

@@ -191,6 +191,7 @@ windows over about the first half minute.
 | Scream Tracker 2.3, Sound Blaster at 15,909 Hz | 24 | 0.695 to 0.976 |
 | X-Tracker 1.03, Gravis Ultrasound | 23 | 0.837 to 0.998 |
 | PolyTracker 2.03, Gravis Ultrasound | 25 | 0.469 to 0.920 |
+| Composer 669 1.3, Sound Blaster Pro at 21,739 Hz | 26 | 0.863 to 0.996 |
 
 FastTracker 2.09 is also compared sample by sample, with the emulator's mixer
 set to its 44,000 Hz and the emulator's own filters undone. That explains the
@@ -511,6 +512,44 @@ What remains:
   speed of PC. With that copied, they match the small song exactly;
 - a stopped voice holds its last value, as a step in the output. piste ends it;
 - sounds a card with less memory would have had to leave out.
+
+### Composer 669
+
+Composer 669 1.3 was played on a Sound Blaster Pro, with 26 of Modland's 172
+songs picked at random, each for its first 46 seconds, and a small one made
+to try its effects at their edges. (It
+runs only from plain DOS with Num Lock on.) It goes into protected mode, so its
+code was read from memory while it played. The mean went from 0.464 to 0.982,
+and the small song from 0.450 to 0.982. What it does, read from
+that code, which the recordings bear out:
+
+- A tick is two buffers of 350 frames, 32.2 ms, and every effect moves on every
+  tick, the row's first too. On a plain Sound Blaster it is the same.
+- A pitch is how far two frames go through the sample, in 256ths, so 42.5 Hz
+  to a step. Slides go by odd numbers of them: 1, 3, 5. They last until the
+  channel's next note or effect; a volume does not end them.
+- A slide to a note stops there, unless it was already within one tick's slide:
+  then it goes on past. The cell's instrument is ignored.
+- `d` raises a note until the next effect, which takes that back first.
+- A vibrato goes to one side of the note only and back, on alternate ticks:
+  down, or up after an odd number of vibrato ticks on that channel.
+- The volumes are even, and the channels all the way to the sides. The program's
+  manual has the odd ones on the left; DOSBox-X has them on the right, and piste
+  follows the manual.
+- A loop starts again exactly at its start, which puts short ones out of tune,
+  and one that ends past its sample is no loop.
+
+What remains:
+
+- two of the above that no test singled out: the instrument ignored in a slide
+  to a note, and the vibrato that goes up;
+- its mixing, in eight bits and with no smoothing. The lowest score is a quiet
+  song of short loops; with that mixing copied it goes from 0.863 to 0.950;
+- a pitch taken below nothing, which plays backwards into whatever sample is
+  before it in memory. By the code's rules 12 of the 172 songs do it, most for
+  a few seconds. piste stands still;
+- UNIS 669, another program, for the Ultrasound. The two songs known to be from
+  it play as they did before, and have not been compared.
 
 ### Future Composer
 
