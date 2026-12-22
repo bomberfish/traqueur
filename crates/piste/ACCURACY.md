@@ -182,7 +182,6 @@ windows over about the first half minute.
 | FastTracker 2.09, Sound Blaster 16 at 44,000 Hz | 13 | 0.990 to 1.000 |
 | Impulse Tracker 2.14, Sound Blaster 16 at 45,454 Hz | 11 | 0.962 to 1.000 |
 | Scream Tracker 3.21, Gravis Ultrasound | 7 | 0.851 to 0.996 |
-
 | Scream Tracker 3.21, Sound Blaster Pro | 5 | 0.643 to 0.913 |
 
 ft2play, it2play and st3play were checked the same way on a few of the songs,
