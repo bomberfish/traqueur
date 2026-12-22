@@ -35,6 +35,11 @@ use crate::tables::{
     hertz_note,
 };
 
+/// How many bytes Scream Tracker mixes at a time for a Sound Blaster, and how
+/// a song's first tick falls among them: both measured from the program.
+const BLASTER_BLOCK: i32 = 64;
+const BLASTER_START: i32 = -54;
+
 /// Voices kept beyond one per channel, for notes still ringing after their
 /// channel has moved on (new-note actions, fade-outs).
 const BACKGROUND_VOICES: usize = 128;
@@ -303,6 +308,9 @@ pub struct Player {
     tempo_fraction: u32,
     /// The part of a frame ProTracker's timer has run past the last tick.
     tick_carry: f64,
+    /// When the tick was due on Scream Tracker's Sound Blaster, in bytes from
+    /// when it began: 0 or less.
+    blaster_due: i32,
     global_volume: i32,
     /// A tempo waiting for the next tick (ProTracker).
     pending_tempo: Option<u32>,
@@ -504,6 +512,7 @@ impl Player {
             tempo: 125,
             tempo_fraction: 0,
             tick_carry: 0.0,
+            blaster_due: BLASTER_START,
             global_volume: 128,
             pending_tempo: None,
             pattern_delay: 0,
@@ -798,6 +807,7 @@ impl Player {
         self.row_started = false;
         self.row_done = false;
         self.frames_left = 0;
+        self.blaster_due = BLASTER_START;
         self.rows_begun = 0;
         self.row_frames = 0;
         self.seconds = 0.0;
@@ -1169,6 +1179,7 @@ impl Player {
             }
             None => self.tick_frames() as f64,
         };
+        self.blaster_due += self.blaster_tick() - self.blaster_blocks() * BLASTER_BLOCK;
         self.seconds += frames / self.rate as f64 * self.tempo_factor;
 
         self.tick_heard = self.tick;
@@ -1198,15 +1209,14 @@ impl Player {
         if self.tempo_fraction != 0 {
             return None;
         }
-        // Scream Tracker's own files on a Sound Blaster: a tick is a whole
-        // number of samples at the rate it counts on, 125 / 50 of it over
-        // the tempo, cut short.
-        if let (Format::S3m, Some(mix_rate)) = (module.format, module.mix_rate) {
+        // Scream Tracker's own files on a Sound Blaster, which is sent a
+        // million over 23 bytes a second, in mono and in stereo.
+        if module.format == Format::S3m && module.mix_rate.is_some() {
             if !self.quirks.has(Quirk::St3PeriodLimits) {
                 return None;
             }
-            let samples = (mix_rate * 125 / (self.tempo.max(1) * 50)).max(1);
-            return Some(self.rate as f64 * samples as f64 / mix_rate as f64 / self.tempo_factor);
+            let bytes = self.blaster_blocks() * BLASTER_BLOCK;
+            return Some(self.rate as f64 * bytes as f64 * 23e-6 / self.tempo_factor);
         }
         // On a Gravis Ultrasound the PC's own timer, at 1193182 Hz, counts
         // the ticks: Scream Tracker asks it for a whole number a second.
@@ -1225,6 +1235,17 @@ impl Player {
             CIA_CLOCK / ((1_773_447 / self.tempo.max(1)) + 1) as f64
         };
         Some(self.rate as f64 / (hertz * self.tempo_factor))
+    }
+
+    /// How many bytes Scream Tracker counts to a tick on a Sound Blaster.
+    fn blaster_tick(&self) -> i32 {
+        (43_478 * 125 / (self.tempo.max(1) * 50)).max(1) as i32
+    }
+
+    /// How many blocks the tick lasts there. It mixes a block at a time, so
+    /// a tick starts with the first block after it is due.
+    fn blaster_blocks(&self) -> i32 {
+        ((self.blaster_due + self.blaster_tick() + BLASTER_BLOCK - 1) / BLASTER_BLOCK).max(1)
     }
 
     /// How many frames the coming tick lasts.
@@ -4681,6 +4702,23 @@ mod tests {
         let mut player = Player::new(Song::new(quiet), 48_000);
         let (left, _) = render(&mut player, 4800);
         assert!(left.iter().any(|&sample| sample != 0.0));
+    }
+
+    #[test]
+    fn scream_tracker_starts_ticks_on_the_sound_blaster_s_blocks() {
+        // The gaps between rows of three ticks at tempo 125, in blocks of 64
+        // bytes, as the program itself played them in mono and in stereo.
+        for mix_rate in [43_478, 22_000] {
+            let mut scream = module(Format::S3m, vec![Cell::default(); 64]);
+            scream.mix_rate = Some(mix_rate);
+            (scream.initial_speed, scream.initial_tempo) = (3, 125);
+            let mut player = Player::new(Song::new(scream), 1_000_000);
+            let gaps: Vec<u32> = (0..12)
+                .map(|_| (0..3).map(|_| player.skip_tick()).sum::<u32>())
+                .map(|micros| (micros as f64 / (64.0 * 23.0)).round() as u32)
+                .collect();
+            assert_eq!(gaps, [40, 41, 41, 41, 40, 41, 41, 41, 40, 41, 41, 40]);
+        }
     }
 
     #[test]
