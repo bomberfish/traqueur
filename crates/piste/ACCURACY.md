@@ -184,6 +184,8 @@ windows over about the first half minute.
 | Impulse Tracker 2.14 patch 3, the same | 2 | 0.977 and 0.997 |
 | Scream Tracker 3.21, Gravis Ultrasound | 7 | 0.851 to 0.996 |
 | Scream Tracker 3.21, Sound Blaster Pro | 5 | 0.973 to 0.993 |
+| Scream Tracker 3.01, on the card each song was made for | 8 | 0.877 to 0.991 |
+| Scream Tracker 3.03, Gravis Ultrasound | 2 | 0.912 and 0.963 |
 
 ft2play and it2play were checked the same way on a few of the songs, and score
 the same as piste. The two in patch 3
@@ -210,6 +212,24 @@ rule gives the gap before every one of 1,531 rows. st3play counts at 22,000 Hz
 in stereo and has no blocks, as piste did when these songs scored 0.643 to
 0.913. Its left and right come out the other way round in the emulator. Real
 cards are said to differ in that, so piste keeps to the sides the manual gives.
+
+Scream Tracker 3.01 and 3.03 play some effects unlike 3.21, which st3play
+follows, and of 300 S3M files picked at random from Modland 64 were saved by
+3.01 and 3 by 3.03. What differs was read from the code of 3.01, 3.03 and
+3.20, and then played: eight small songs, each using one or two of the
+differences over and over, now match 3.01 to about 0.9 or better in every
+window until they end, nearly all to 0.98, where before each was far off for
+much of its length. They match 3.03 as well. In 3.01 a pattern loop with no start given comes back to its own row,
+and a break does not wait for it; `Oxx` has no memory; `S1x` and `Uxy` do
+nothing; and slides and glides after a vibrato start from other pitches.
+Up to 3.03 `I00` is a tremor of no length, `Cxx` takes hexadecimal digits,
+and `SB0` beside a row delay marks the next row. `S1x` rounds differently in
+3.03, and counts for every channel. Of the 68 early songs found in that sample,
+11 play differently for it in their first four minutes. Six of those were
+played in 3.01, and each comes closer to it, the most from 0.815 to 0.950.
+libxmp's two tests of 3.01's loops now come out as long as it says too.
+Version 3.00 was not to be found: piste treats it as 3.01, with the volume
+slides on every tick that 3.20's notes say it had.
 
 On an Ultrasound, rows keep the time piste gives them, to within four frames
 in 48,000. But the more channels start a note on a row, the later their notes

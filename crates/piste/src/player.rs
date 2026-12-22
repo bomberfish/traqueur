@@ -1318,9 +1318,17 @@ impl Player {
             self.jump_order = None;
             self.break_row = None;
             self.loop_jump = None;
-            self.scream_flow.repeat();
+            // (Early versions of Scream Tracker went back to the row only
+            // once its effects were done.)
+            let late = self.quirks.has(Quirk::ScreamTracker303);
+            if !late {
+                self.scream_flow.repeat();
+            }
             for channel in 0..self.channels.len() {
                 self.channel_again(&song, channel);
+            }
+            if late {
+                self.scream_flow.repeat();
             }
             self.decide_next(module);
         } else {

@@ -160,10 +160,21 @@ pub enum Quirk {
     /// passes over the last tick before each of its points, so that it runs
     /// fast. (Not with old effects on.)
     EnvelopesSkipTicks,
+    /// Scream Tracker up to 3.01. A pattern loop with no start given comes
+    /// back to its own row, one that has finished keeps its start, and a
+    /// break does not wait for it. `Oxx` has no memory; `S1x`, `S8x` and
+    /// `Uxy` do nothing. A slide after a vibrato moves the channel's own
+    /// pitch rather than taking up the one heard, a glide goes on from the
+    /// one heard, and neither stops at the ends of the range.
+    ScreamTracker301,
+    /// Scream Tracker up to 3.03. `I00` is a tremor of no length, `Cxx`
+    /// takes any digits, `S1x` is for all the channels at once and rounds
+    /// another way, and `SB0` beside a row delay marks the next row.
+    ScreamTracker303,
 }
 
 impl Quirk {
-    pub const ALL: [Quirk; 44] = [
+    pub const ALL: [Quirk; 46] = [
         Quirk::VblankTiming,
         Quirk::VblankSuspect,
         Quirk::TempoOnSecondTick,
@@ -208,6 +219,8 @@ impl Quirk {
         Quirk::ChannelFinetune,
         Quirk::UnplayedDelaySetsPeriod,
         Quirk::EnvelopesSkipTicks,
+        Quirk::ScreamTracker301,
+        Quirk::ScreamTracker303,
     ];
 
     /// A short name for display.
@@ -257,6 +270,8 @@ impl Quirk {
             Quirk::ChannelFinetune => "finetune per channel",
             Quirk::UnplayedDelaySetsPeriod => "unplayed delays set the period",
             Quirk::EnvelopesSkipTicks => "envelopes skip ticks",
+            Quirk::ScreamTracker301 => "effects as before version 3.03",
+            Quirk::ScreamTracker303 => "effects as before version 3.20",
         }
     }
 }

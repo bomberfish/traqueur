@@ -6,6 +6,7 @@
 //! tied to the saving tracker follow libopenmpt.
 
 use crate::load::reader::{LoadError, Pcm, Reader, Result, decode_text};
+use crate::quirks::Quirk;
 use crate::module::{
     Cell, ChannelSetting, Format, Loop, LoopKind, Module, NOTE_CUT, NOTE_MAX, NOTE_MIN, NOTE_NONE, ORDER_END,
     ORDER_SKIP, Pattern, Sample, VolCmd,
@@ -295,6 +296,13 @@ pub fn load(data: &[u8]) -> Result<Module> {
     module.amiga_limits = header.flags & 0x10 != 0;
     module.st2_vibrato = header.flags & 1 != 0;
     module.fast_volume_slides = header.flags & 0x40 != 0 || header.cwtv == 0x1300;
+    // Its first versions played some effects otherwise.
+    if st3 && header.cwtv < 0x1320 {
+        module.quirks.set(Quirk::ScreamTracker303);
+        if header.cwtv < 0x1303 {
+            module.quirks.set(Quirk::ScreamTracker301);
+        }
+    }
     // Scream Tracker accepts neither speed 255 nor tempo 32 on loading,
     // though it plays both.
     module.initial_speed = match header.speed {
@@ -833,6 +841,10 @@ mod tests {
         assert_eq!(module.global_volume, 128);
         assert_eq!(module.tracker, "Scream Tracker 3.00 (GUS)");
         assert!(load_with(&|file| file.flags = 0x40).fast_volume_slides);
+        for (cwtv, before_3_03, before_3_20) in [(0x1300, true, true), (0x1301, true, true), (0x1303, false, true), (0x1320, false, false)] {
+            let quirks = load_with(&|file| file.cwtv = cwtv).quirks;
+            assert_eq!((quirks.has(Quirk::ScreamTracker301), quirks.has(Quirk::ScreamTracker303)), (before_3_03, before_3_20));
+        }
         // The channel count runs to the last channel mentioned, disabled or not.
         assert_eq!(load_with(&|file| file.channels = vec![0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x85]).channels, 6);
         assert_eq!(load_with(&|file| file.channels = vec![1]).channels, 1);

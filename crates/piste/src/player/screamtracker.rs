@@ -12,6 +12,7 @@ use super::voice::Voice;
 use super::Player;
 use crate::mixer::FRAC_BITS;
 use crate::module::{ORDER_END, ORDER_SKIP, Cell, Format, Module, NOTE_CUT, NOTE_OFF, VolCmd};
+use crate::quirks::Quirk;
 use crate::song::Song;
 
 /// The parameter an effect letter goes by in a cell.
@@ -128,7 +129,7 @@ impl Default for Flow {
         Flow {
             order: 0,
             row: 0,
-            loop_start: 0,
+            loop_start: -1,
             loop_count: 0,
             loop_jump: None,
             leaving: Leaving::No,
@@ -162,28 +163,30 @@ impl Flow {
         }
     }
 
-    fn row_break(&mut self, row: u8) {
+    fn row_break(&mut self, row: u8, any_digits: bool) {
         // The row is in decimal, and can be past the pattern's end: one
         // empty row is played there.
         let (tens, units) = (row >> 4, row & 15);
-        if tens <= 9 && units <= 9 {
+        if any_digits || (tens <= 9 && units <= 9) {
             (self.leaving, self.to_row) = (Leaving::Pattern, (tens * 10 + units) as i32);
         }
     }
 
-    fn pattern_loop(&mut self, count: u8) {
+    fn pattern_loop(&mut self, count: u8, before_3_03: bool) {
         if count == 0 {
             self.loop_start = self.row;
             return;
         }
         if self.loop_count == 0 {
             self.loop_count = count + 1;
-            self.loop_start = self.loop_start.max(0);
+            if self.loop_start < 0 {
+                self.loop_start = if before_3_03 { self.row } else { 0 };
+            }
         }
         self.loop_count -= 1;
         if self.loop_count > 0 {
             self.loop_jump = (self.loop_start >= 0).then_some(self.loop_start);
-        } else {
+        } else if !before_3_03 {
             self.loop_start = self.row + 1;
         }
     }
@@ -221,19 +224,31 @@ pub(super) fn period(module: &Module, key: i32, c5_speed: u32) -> i32 {
 /// The pitch of the note nearest `pitch`, for glides in semitones. Scream
 /// Tracker looks through eleven notes of the octave and so never finds a B:
 /// those become the A sharp below or the C above.
-fn whole_note(pitch: u16, c5_speed: u32) -> u16 {
+fn whole_note(pitch: u16, c5_speed: u32, below: bool) -> u16 {
     const MIDDLE: u32 = 8363;
     const OCTAVE: [u16; 11] = [27392, 25856, 24384, 23040, 21696, 20480, 19328, 18240, 17216, 16256, 15360];
     // (Halfway from the B to the C above.)
     const END: u32 = (14512 + 13696) / 2;
+    const B: u16 = 14512;
     let speed = c5_speed.clamp(1, 65535);
     let plain = pitch as u32 * speed;
     if plain >> 16 >= MIDDLE {
         return pitch;
     }
     let plain = plain / MIDDLE;
-    let octave = (0..8).find(|octave| END >> octave < plain).unwrap_or(7);
-    let nearest = OCTAVE.iter().map(|note| (note >> octave) as u32).min_by_key(|note| note.abs_diff(plain));
+    let end = if below { B as u32 } else { END };
+    let octave = (0..8).find(|octave| end >> octave < plain).unwrap_or(7);
+    let nearest = if below {
+        // (Before 3.20 it took the note before the first it had come up to,
+        // which for a C is the B under it, and a B where there was none.)
+        match OCTAVE.iter().position(|note| (note >> octave) as u32 <= plain) {
+            Some(0) => Some((B as u32 * 2) >> octave),
+            Some(place) => Some((OCTAVE[place - 1] >> octave) as u32),
+            None => Some((B >> octave) as u32),
+        }
+    } else {
+        OCTAVE.iter().map(|note| (note >> octave) as u32).min_by_key(|note| note.abs_diff(plain))
+    };
     let tuned = nearest.unwrap_or(plain) * MIDDLE;
     if tuned >> 16 >= speed { pitch } else { (tuned / speed) as u16 }
 }
@@ -282,6 +297,7 @@ fn retriggered(volume: i32, how: u8) -> i32 {
 impl Player {
     /// The end of the row, or of one of its repeats: settles what follows.
     pub(super) fn scream_next(&mut self, module: &Module) {
+        let waits = !self.quirks.has(Quirk::ScreamTracker301);
         let flow = &mut self.scream_flow;
         flow.row += 1;
         if let Some(row) = flow.loop_jump.take() {
@@ -289,7 +305,7 @@ impl Player {
             flow.ahead = 0;
         }
         self.fine_delay = 0;
-        let leaves = |flow: &Flow| flow.row >= 64 || (flow.loop_count == 0 && flow.leaving != Leaving::No);
+        let leaves = |flow: &Flow| flow.row >= 64 || ((flow.loop_count == 0 || !waits) && flow.leaving != Leaving::No);
         if leaves(flow) && flow.leaving == Leaving::Song {
             // The song goes on: the row lasts a tick longer and is counted
             // twice.
@@ -333,6 +349,8 @@ impl Player {
     /// repeats.
     pub(super) fn scream_first_tick(&mut self, song: &Song, channel: usize) {
         self.scream_catch_up(channel);
+        let before_3_03 = self.quirks.has(Quirk::ScreamTracker301);
+        let before_3_20 = self.quirks.has(Quirk::ScreamTracker303);
         let state = &mut self.channels[channel];
         let (effect, st3) = (state.cell.effect, &mut state.st3);
         if st3.parameter != 0 {
@@ -352,7 +370,7 @@ impl Player {
                     st3.tremor_on = true;
                 }
                 // (All but these have the next wave start over.)
-                if !matches!(effect, H | K | R | U) {
+                if !matches!(effect, H | K | R | U) || (effect == U && before_3_03) {
                     st3.wave |= RESTART;
                 }
             }
@@ -373,19 +391,21 @@ impl Player {
             S => {
                 let value = parameter & 15;
                 match parameter >> 4 {
+                    1 | 8 if before_3_03 => {}
+                    1 if before_3_20 => self.channels.iter_mut().for_each(|state| state.st3.glissando = value != 0),
                     1 => state.st3.glissando = value != 0,
                     2 => state.c5_speed = FINETUNES[value as usize],
                     3 => state.vibrato_wave = value & 7,
                     4 => state.tremolo_wave = value & 7,
                     0xC => state.st3.cut = value,
                     0xD => state.st3.delay = value,
-                    0xB => self.scream_flow.pattern_loop(value),
+                    0xB => self.scream_flow.pattern_loop(value, before_3_03),
                     8 | 0xA | 0xE => self.first_tick(song, channel),
                     _ => {}
                 }
             }
             2 => self.scream_flow.jump(parameter),
-            3 => self.scream_flow.row_break(parameter),
+            3 => self.scream_flow.row_break(parameter, before_3_20),
             // Speed and tempo are the song's.
             1 | 20 => self.first_tick(song, channel),
             _ => {}
@@ -429,7 +449,7 @@ impl Player {
                     self.scream_note(song, channel);
                 }
             }
-            U => self.scream_vibrato(song, channel, true, false),
+            U if !self.quirks.has(Quirk::ScreamTracker301) => self.scream_vibrato(song, channel, true, false),
             // (Heard on each channel only as its own volume is next set.)
             22 if state.st3.parameter <= 64 => self.global_volume = state.st3.parameter as i32 * 2,
             _ => {}
@@ -453,7 +473,7 @@ impl Player {
             return;
         }
         if cell.effect == O {
-            if cell.param != 0 {
+            if cell.param != 0 || self.quirks.has(Quirk::ScreamTracker301) {
                 st3.offset_memory = (cell.param as u32) << 8;
             }
             st3.offset = st3.offset_memory;
@@ -628,7 +648,8 @@ impl Player {
     /// gives it one if it should be sounding.
     fn scream_settle(&mut self, song: &Song, channel: usize) {
         let state = &mut self.channels[channel];
-        state.period = state.st3.pitch as i32;
+        // (Sixteen bits without a sign, of which this much is heard.)
+        state.period = (state.st3.pitch as u16).min(32767) as i32;
         state.volume = state.st3.volume;
         let st3 = state.st3;
         if !st3.playing && st3.open && st3.running {
@@ -714,6 +735,13 @@ impl Player {
         };
         let state = &mut self.channels[channel];
         let up = state.cell.effect == 6;
+        if self.quirks.has(Quirk::ScreamTracker301) {
+            let step = if up { -step } else { step } as i16;
+            state.st3.pitch = state.st3.pitch.wrapping_add(step);
+            state.st3.own_pitch = state.st3.own_pitch.wrapping_add(step);
+            self.scream_pitch(song, channel);
+            return;
+        }
         let pitch = state.st3.pitch as i32 + if up { -step } else { step };
         // (Downwards the check is of the sixteen bits without a sign.)
         state.st3.pitch = if up { pitch.max(0) } else { (pitch as u16).min(32767) as i32 } as i16;
@@ -738,6 +766,16 @@ impl Player {
                 st3.glide = st3.parameter;
             }
         }
+        if self.quirks.has(Quirk::ScreamTracker301) {
+            let (pitch, target, step) = (st3.pitch as u16, st3.target as u16, (st3.glide as u16) << 2);
+            if pitch == target {
+                return;
+            }
+            let pitch = if pitch < target { pitch.wrapping_add(step).min(target) } else { pitch.saturating_sub(step).max(target) };
+            (st3.pitch, st3.own_pitch) = (pitch as i16, pitch as i16);
+            self.scream_pitch(song, channel);
+            return;
+        }
         if st3.own_pitch == st3.target {
             return;
         }
@@ -752,7 +790,7 @@ impl Player {
         }
         st3.pitch = st3.own_pitch;
         if st3.glissando {
-            st3.pitch = whole_note(st3.own_pitch as u16, state.c5_speed) as i16;
+            st3.pitch = whole_note(st3.own_pitch as u16, state.c5_speed, self.quirks.has(Quirk::ScreamTracker303)) as i16;
         }
         self.scream_pitch(song, channel);
     }
@@ -798,7 +836,8 @@ impl Player {
     }
 
     fn scream_tremor(&mut self, channel: usize) {
-        let parameter = self.scream_parameter(channel);
+        let forgets = self.quirks.has(Quirk::ScreamTracker303);
+        let parameter = if forgets { self.channels[channel].st3.parameter } else { self.scream_parameter(channel) };
         let st3 = &mut self.channels[channel].st3;
         if st3.tremor > 0 {
             st3.tremor -= 1;
@@ -841,11 +880,36 @@ mod tests {
     #[test]
     fn glides_in_semitones_miss_every_b() {
         // The C, the A sharp, and a B on its way to each.
-        assert_eq!(whole_note(856, 8363), 856);
-        assert_eq!(whole_note(960, 8363), 960);
-        assert_eq!(whole_note(919, 8363), 960);
-        assert_eq!(whole_note(907, 8363), 960);
-        assert_eq!(whole_note(1712, 8363), 1712);
+        assert_eq!(whole_note(856, 8363, false), 856);
+        assert_eq!(whole_note(960, 8363, false), 960);
+        assert_eq!(whole_note(919, 8363, false), 960);
+        assert_eq!(whole_note(907, 8363, false), 960);
+        assert_eq!(whole_note(1712, 8363, false), 1712);
+        // Before 3.20 it stops on the last note not yet reached, but on the B
+        // all the way from the A sharp to the C.
+        assert_eq!(whole_note(856, 8363, true), 907);
+        assert_eq!(whole_note(900, 8363, true), 907);
+        assert_eq!(whole_note(907, 8363, true), 907);
+        assert_eq!(whole_note(959, 8363, true), 907);
+        assert_eq!(whole_note(961, 8363, true), 1016);
+    }
+
+    #[test]
+    fn a_loop_without_a_start_comes_back_to_its_own_row_before_3_03() {
+        // The rows Scream Tracker 3.01 and 3.03 played of a pattern with an
+        // `SB2` on its row 2 and no `SB0`.
+        for (early, rows) in [(true, [0, 1, 2, 2, 2, 3, 4, 5, 6]), (false, [0, 1, 2, 0, 1, 2, 0, 1, 2])] {
+            let mut flow = Flow::default();
+            let mut played = Vec::new();
+            for _ in 0..rows.len() {
+                played.push(flow.row);
+                if flow.row == 2 {
+                    flow.pattern_loop(2, early);
+                }
+                flow.row = flow.loop_jump.take().unwrap_or(flow.row + 1);
+            }
+            assert_eq!(played, rows);
+        }
     }
 
     #[test]
