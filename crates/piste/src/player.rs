@@ -144,11 +144,20 @@ struct Channel {
     tremolo_last: i32,
     slide_step: i32,
     slide_runs: bool,
+    /// The volume column's has run past an end.
+    column_stopped: bool,
+    /// The volume the last row left, for a note this one lets go of.
+    left_volume: i32,
     /// Impulse Tracker: the last glide with a speed went up.
     glide_up: bool,
+    /// ...and one runs on this row.
+    glide_runs: bool,
     /// Impulse Tracker: the note that sounds as it is remembered, after a
     /// glide the one the instrument's keymap gave.
     sounding_note: u8,
+    /// Impulse Tracker: this row's glide goes to another instrument or
+    /// sample, whose panning and envelopes it takes up.
+    glide_changes: bool,
     /// Impulse Tracker: the last tick's tremolo changed the volume.
     tremolo_bent: bool,
     /// Impulse Tracker, without instruments: the panning that `Pxy` and
@@ -2163,6 +2172,8 @@ impl Player {
         // Slides that carry on from row to row (synthetic formats).
         self.auto_slides();
 
+        let impulse = impulse::exactly(module) && self.hertz(module);
+
         // Channels pass their state on to the notes they still control.
         for (index, state) in self.channels.iter_mut().enumerate() {
             let voice = &mut self.voices[index];
@@ -2204,6 +2215,9 @@ impl Player {
             voice.volume = if state.tremor_muted { 0 } else { (state.volume + state.tremolo_delta).clamp(0, 64) };
             voice.channel_volume = state.channel_volume;
             voice.pan = state.pan + state.panbrello_delta;
+            if impulse {
+                voice.pan = (impulse::whole_pan(state.pan) + state.panbrello_delta).clamp(0, 256);
+            }
             voice.surround = state.surround;
             voice.cutoff = state.cutoff;
             voice.resonance = state.resonance;
@@ -2214,7 +2228,6 @@ impl Player {
         let global = self.global_volume as f32 / 128.0;
         let latching = self.latches_global(module);
         let separation = self.separation * module.pan_separation as f32 / 128.0;
-        let impulse = impulse::exactly(module) && self.hertz(module);
         for index in 0..self.voices.len() {
             if !self.voices[index].active {
                 if module.format == Format::Xm && index < self.channels.len() {
@@ -2412,6 +2425,13 @@ impl Player {
                 None => instrument,
             };
             let instrument_volume = level_instrument.map_or(1.0, |instrument| instrument.global_volume as f32 / 128.0);
+            // (Impulse Tracker makes one whole number of the two volumes.)
+            let own_volume = if impulse && level_instrument.is_some() {
+                let both = sample.global_volume as i32 * (instrument_volume * 128.0) as i32;
+                (both >> 6) as f32 / 128.0
+            } else {
+                sample.global_volume as f32 / 64.0 * instrument_volume
+            };
             let swing = (64 + voice.volume_swing).clamp(0, 128) as f32 / 64.0;
             // Impulse Tracker's swing may also raise a note, as far as the
             // sample's and instrument's own volumes leave room.
@@ -2425,8 +2445,7 @@ impl Player {
                 * voice.channel_volume as f32 / 64.0
                 * envelope_volume
                 * (fade.max(0) as f32 / 65536.0)
-                * (sample.global_volume as f32 / 64.0)
-                * instrument_volume
+                * own_volume
                 * swing
                 * voice.synth.gain()
                 * self
@@ -2472,7 +2491,7 @@ impl Player {
             let level = if silenced || stopped { 0.0 } else { level };
 
             // Panning, with the envelope pulling towards either side.
-            let mut pan = (voice.pan + voice.pan_offset).clamp(0, 255);
+            let mut pan = (voice.pan + voice.pan_offset).clamp(0, if impulse { 256 } else { 255 });
             if let Some(envelope) = ft2_pan {
                 // FastTracker 2: the envelope's swing scaled to the room
                 // on the nearer side, wrapping as its bytes do.
@@ -2482,9 +2501,8 @@ impl Player {
             }
             if envelope_pan != 0 && impulse {
                 // In sixty-fourths, rounded down.
-                let sixth = pan.min(255) / 4 + (pan == 255) as i32;
-                let room = 32 - (sixth - 32).abs();
-                pan = (pan + ((room * envelope_pan) >> 5) * 4).clamp(0, 255);
+                let room = 32 - (pan / 4 - 32).abs();
+                pan = (pan + ((room * envelope_pan) >> 5) * 4).clamp(0, 256);
             } else if envelope_pan != 0 {
                 let room = if pan >= 128 { 256 - pan } else { pan };
                 pan = (pan + envelope_pan * room / 32).clamp(0, 255);
@@ -3891,6 +3909,61 @@ mod tests {
         };
         assert!(!restarts(0));
         assert!(restarts(12));
+    }
+
+    #[test]
+    fn impulse_tracker_stops_a_slide_past_its_end_and_the_glide_with_it() {
+        // L20 up to a far note from volume 63: past 64 on its first tick,
+        // so one step of the glide (at G01's speed) is all there is.
+        let steps = |volume: u8| {
+            let start = Cell { vol_cmd: VolCmd::Volume, vol: volume, ..note(61) };
+            let aim = Cell { note: 73, effect: 7, param: 1, ..Cell::default() };
+            let mut player = Player::new(Song::new(module(Format::It, vec![start, aim, effect(12, 0x20)])), 48_000);
+            run(&mut player, 13);
+            let mut last = player.channels[0].period;
+            (0..5)
+                .filter(|_| {
+                    run(&mut player, 1);
+                    std::mem::replace(&mut last, player.channels[0].period) != player.channels[0].period
+                })
+                .count()
+        };
+        assert_eq!(steps(63), 1);
+        assert_eq!(steps(10), 5);
+    }
+
+    #[test]
+    fn impulse_tracker_waves_wait_where_nothing_sounds() {
+        // H88 on a channel whose note was cut leaves the wave where it was.
+        let cut = Cell { note: NOTE_CUT, ..Cell::default() };
+        let mut player = Player::new(Song::new(module(Format::It, vec![note(61), cut, effect(8, 0x88)])), 48_000);
+        run(&mut player, 18);
+        assert_eq!(player.channels[0].vibrato_position, 0);
+    }
+
+    #[test]
+    fn impulse_tracker_glides_restart_only_another_instruments_envelopes() {
+        use crate::module::{Envelope, EnvelopePoint, Instrument};
+        let position = |second: u8| {
+            let cells = vec![note(61), Cell { note: 73, instrument: second, effect: 7, param: 1, ..Cell::default() }];
+            let mut module = module(Format::It, cells);
+            module.use_instruments = true;
+            let envelope = Envelope {
+                enabled: true,
+                points: vec![EnvelopePoint { tick: 0, value: 64 }, EnvelopePoint { tick: 99, value: 10 }],
+                ..Envelope::default()
+            };
+            let mut instrument = Instrument { volume_envelope: envelope, ..Instrument::default() };
+            for (key, entry) in instrument.keymap.iter_mut().enumerate() {
+                *entry = (key as u8 + 1, 1);
+            }
+            module.instruments = vec![instrument.clone(), instrument];
+            let mut player = Player::new(Song::new(module), 48_000);
+            run(&mut player, 8);
+            player.voices[0].volume_envelope.tick
+        };
+        assert_eq!(position(1), 8);
+        assert_eq!(position(2), 2);
     }
 
     #[test]

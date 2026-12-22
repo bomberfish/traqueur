@@ -29,6 +29,40 @@ pub(super) fn exactly(module: &Module) -> bool {
         && !module.by_modplug() && !module.by_openmpt()
 }
 
+impl super::Channel {
+    /// A tick of a glide as Impulse Tracker makes it: the way it set out,
+    /// until it is there or past, when the note it went to is forgotten.
+    pub(super) fn glide_exactly(&mut self, amount: u8, rule: super::effects::Slides) {
+        if !self.has_target {
+            return;
+        }
+        let step = amount as i32 * 4;
+        // (Pitches are minus their hertz here.)
+        self.period = super::effects::bend(self.period, if self.glide_up { step } else { -step }, rule);
+        let there = if self.glide_up { self.period <= self.target_period } else { self.period >= self.target_period };
+        if there {
+            self.period = self.target_period;
+            self.has_target = false;
+        }
+    }
+
+    /// The volume column's slides on a row's later ticks. One that would go
+    /// past either end stops for the row.
+    pub(super) fn slide_column(&mut self, amount: i32) {
+        if !self.column_stopped {
+            let volume = self.volume + amount;
+            self.volume = volume.clamp(0, 64);
+            self.column_stopped = volume != self.volume;
+        }
+    }
+}
+
+/// A panning position with all the way right as the whole 256 it stands
+/// for: Impulse Tracker's positions go from 0 to 64 of 64.
+pub(super) fn whole_pan(pan: i32) -> i32 {
+    if pan == 255 { 256 } else { pan }
+}
+
 fn is_note(note: u8) -> bool {
     (1..=NOTE_MAX).contains(&note)
 }
@@ -68,6 +102,8 @@ impl Player {
     pub(super) fn impulse_cell(&mut self, module: &Module, channel: usize, cell: crate::module::Cell) -> crate::module::Cell {
         // A tremor mutes only on rows that have one.
         self.channels[channel].tremor_muted = false;
+        self.channels[channel].column_stopped = false;
+        self.channels[channel].left_volume = self.channels[channel].volume;
         // `Lxy` does nothing at all where nothing sounds, not even play the
         // note beside it, though that is remembered.
         if cell.effect == 12 && exactly(module) && !self.sounding(channel) {
@@ -119,6 +155,7 @@ impl Player {
         // Whether a note was sounding as the row began: making way for a
         // new note does not change the answer.
         let playing = self.sounding(channel);
+        self.channels[channel].glide_changes = !playing;
 
         if number != 0 {
             self.channels[channel].waiting_instrument = number;
@@ -138,7 +175,12 @@ impl Player {
             // An instrument number on its own brings the default volume back.
             // (The one that the last note asked for would play.)
             let asked = self.channels[channel].asked_note;
-            let asked = if exactly(module) && instruments && is_note(asked) { self.sample_number(module, number, asked) } else { 0 };
+            let asked = match asked {
+                _ if !exactly(module) || !instruments => 0,
+                // After a note-off or cut, the number is a sample's.
+                NOTE_NONE => number,
+                asked => self.sample_number(module, number, asked),
+            };
             let state = &mut self.channels[channel];
             let sample = if asked != 0 { asked } else if instruments { state.sample_number } else { number };
             if let Some(sample) = module.samples.get(sample.wrapping_sub(1)) {
@@ -164,7 +206,11 @@ impl Player {
             if exactly(module) && !glide {
                 differs |= state.sounding_note != state.asked_note;
             }
-            if differs || ended {
+            // ("Compatible Gxx" starts the instrument over whichever it is.)
+            differs |= exactly(module) && glide && instruments && module.compatible_gxx;
+            // (Without instruments, a glide's number alone leaves its aim.)
+            let keeps_aim = glide && playing && !instruments && exactly(module);
+            if (differs || ended) && !keeps_aim {
                 note = if exactly(module) { state.asked_note } else { state.pattern_note };
             } else if !glide && exactly(module) {
                 // For the note that is playing, it is the volume and no more.
@@ -202,8 +248,15 @@ impl Player {
                 self.make_way(song, channel, number, note);
             }
             // The last note's own panning gives way to the channel's.
+            let new = if number != 0 { self.sample_number(module, number, note) } else { 0 };
             let state = &mut self.channels[channel];
-            if let Some((pan, surround)) = state.restore_pan.take() {
+            state.glide_changes = !playing
+                || instruments
+                    && number != 0
+                    && (module.compatible_gxx || state.instrument != number || state.sample_number != new);
+            let stays = glide && exactly(module) && !state.glide_changes;
+            if let (false, Some((pan, surround))) = (stays, state.restore_pan) {
+                state.restore_pan = None;
                 state.pan = pan;
                 state.surround = surround;
             }
@@ -225,7 +278,17 @@ impl Player {
         }
         if number != 0 {
             let before = self.channels[channel].sample_number;
+            let aim = self.channels[channel].has_target;
             self.change_instrument(song, channel, number, glide, true, playing);
+            if glide && playing && exactly(module) {
+                self.channels[channel].has_target = aim;
+                if before != self.channels[channel].sample_number {
+                    self.voices[channel].cursor.position = 0;
+                }
+                if instruments && self.channels[channel].glide_changes {
+                    self.start_instrument(module, channel, number);
+                }
+            }
             if forgotten {
                 self.channels[channel].asked_note = NOTE_NONE;
                 if before != self.channels[channel].sample_number {
@@ -271,6 +334,9 @@ impl Player {
                 state.waiting_instrument = 0;
             }
             self.change_note(song, channel, note, glide, playing);
+        } else if glide && playing && instruments && exactly(module) {
+            // With instruments, a glide aims at the last note every time.
+            self.aim_at_note(module, channel);
         }
 
         if matches!(fx, Fx::Offset(_)) || cell.vol_cmd == VolCmd::Offset {
@@ -380,7 +446,7 @@ impl Player {
                 DuplicateAction::Fade => voice.fading = true,
             }
         }
-        if silence_channel {
+        if silence_channel && !exactly(module) {
             // The cut reaches the channel's own volume, which the new note
             // inherits unless its instrument number or volume column sets it.
             self.channels[channel].volume = 0;
@@ -408,7 +474,15 @@ impl Player {
             NewNoteAction::Off => voice.release(song, &song.module),
             NewNoteAction::Fade => voice.fading = true,
         }
-        if self.channels[channel].volume == 0 {
+        let state = &self.channels[channel];
+        if exactly(&song.module) {
+            // Let go, it is back at its own pitch and volume, without the
+            // last tick's vibrato, arpeggio or tremolo.
+            voice.period = state.period;
+            voice.arpeggio = 0;
+            voice.volume = state.left_volume;
+            voice.dying |= state.left_volume == 0 || state.channel_volume == 0;
+        } else if state.volume == 0 {
             voice.dying = true;
         }
         self.voices[slot] = voice;
@@ -572,7 +646,9 @@ impl Player {
         // follow the new sample's tuning.
         state.c5_speed = data.c5_speed;
         state.has_target = false;
-        voice.vibrato_position = 0;
+        if !(glide && playing && exactly(module)) {
+            voice.vibrato_position = 0;
+        }
         voice.vibrato_depth = 0;
         // A note that had stopped is given its sample back, and picks up
         // where it stopped unless a note beside the number starts it over.
@@ -678,20 +754,29 @@ impl Player {
         let period = period.map(|period| self.clamp_period(module, period));
 
         // The instrument's and the sample's own panning hold for this note.
-        // (A glide without instruments leaves it alone.)
-        let glides_on = glide && exactly(module) && !module.use_instruments;
+        // (A glide leaves it alone, unless it goes to another instrument
+        // or sample.)
+        let glides_on = glide && exactly(module) && !self.channels[channel].glide_changes;
         if self.quirks.has(Quirk::NotePanning) && !glides_on {
+            // ("Compatible Gxx" keeps to the sample that sounds.)
+            let keeps = glide && playing && module.compatible_gxx && exactly(module);
+            let data = if keeps { module.samples.get(self.channels[channel].sample) } else { data };
             self.default_pan(module, channel, definition, data);
         }
         let state = &mut self.channels[channel];
-        if let Some(definition) = definition {
+        if let (Some(definition), false) = (definition, glides_on) {
             if definition.pitch_pan_separation != 0 {
                 // Pitch-pan separation spreads notes across the stereo field.
                 if state.restore_pan.is_none() {
                     state.restore_pan = Some((state.pan, state.surround));
                 }
                 let distance = note as i32 - 1 - definition.pitch_pan_centre as i32;
-                state.pan = (state.pan + distance * definition.pitch_pan_separation as i32 / 2).clamp(0, 255);
+                let spread = distance * definition.pitch_pan_separation as i32;
+                state.pan = if exactly(module) {
+                    (whole_pan(state.pan) + (spread >> 3) * 4).clamp(0, 255)
+                } else {
+                    (state.pan + spread / 2).clamp(0, 255)
+                };
             }
         }
 
@@ -871,6 +956,9 @@ impl Player {
         let parameter = if parameter == 0 { 1 } else { parameter };
         let interval = (parameter & 15) as u32;
         let first_tick = self.tick == 0 && self.pass == 0;
+        if exactly(&song.module) && !self.sounding(channel) {
+            return;
+        }
         let state = &mut self.channels[channel];
         let mut due = false;
         if first_tick && state.cell.note != NOTE_NONE {
@@ -916,7 +1004,8 @@ impl Player {
             };
         }
         let note = state.asked_note;
-        if is_note(note) {
+        // (Impulse Tracker only winds the sample back.)
+        if is_note(note) && !exactly(&song.module) {
             // The restarted note carries on at the level it had, with no
             // ramp up from silence.
             let gains = self.voices[channel].gains;
@@ -1062,6 +1151,10 @@ impl Player {
     pub(super) fn vibrato_impulse(&mut self, song: &Song, channel: usize) {
         let module = &song.module;
         let first_tick = self.tick == 0;
+        if exactly(module) && !self.sounding(channel) {
+            // Nor does the wave move where nothing sounds.
+            return;
+        }
         let state = &mut self.channels[channel];
         if let crate::module::Vibrato::Alternating { hertz } = module.vibrato {
             // In hertz, as slide units.
@@ -1232,7 +1325,10 @@ impl Player {
             Fx::TonePortaVol(_) => state.has_target && state.mem_tone_porta != 0 && state.period != state.target_period,
             _ => false,
         };
-        state.volume = (state.volume + now).clamp(0, 64);
+        let volume = state.volume + now;
+        state.volume = volume.clamp(0, 64);
+        // Past either end the slide stops, and a glide with it.
+        state.slide_runs &= volume == state.volume || matches!(fx, Fx::VibratoVol(_));
     }
 
     /// A slide in the effect column beside a vibrato in the volume column
@@ -1246,22 +1342,15 @@ impl Player {
         }
     }
 
-    /// `Lxy` gliding at no speed at all: the last glide's direction stands,
-    /// and if that was down, a higher note has already been reached.
-    pub(super) fn standing_glide(&mut self, channel: usize) {
-        let state = &mut self.channels[channel];
-        // (Pitches are minus their hertz here.)
-        if state.has_target && state.slide_runs && !state.glide_up && state.period >= state.target_period {
-            state.period = state.target_period;
-            state.has_target = false;
-        }
-    }
-
-    /// Notes a glide's direction as its row starts.
+    /// Settles a glide's direction as its row starts. One already where it
+    /// is going does not run on this row, whatever else moves the pitch.
     pub(super) fn aim_glide(&mut self, channel: usize) {
         let state = &mut self.channels[channel];
-        if state.has_target && state.mem_tone_porta != 0 && state.period != state.target_period {
+        let glides = matches!(state.fx, Fx::TonePorta(_) | Fx::TonePortaVol(_)) || state.cell.vol_cmd == VolCmd::TonePorta;
+        state.glide_runs = false;
+        if glides && state.has_target && state.mem_tone_porta != 0 && state.period != state.target_period {
             state.glide_up = state.period > state.target_period;
+            state.glide_runs = true;
         }
     }
 
@@ -1276,7 +1365,51 @@ impl Player {
     pub(super) fn continue_slide(&mut self, channel: usize) {
         if self.channels[channel].slide_runs && self.sounding(channel) {
             let state = &mut self.channels[channel];
-            state.volume = (state.volume + state.slide_step).clamp(0, 64);
+            let volume = state.volume + state.slide_step;
+            state.volume = volume.clamp(0, 64);
+            state.slide_runs = volume == state.volume || matches!(state.fx, Fx::VibratoVol(_));
+        }
+    }
+
+    /// What Impulse Tracker does as a glide takes up another instrument:
+    /// its envelopes and fade start over, as for a note.
+    fn start_instrument(&mut self, module: &Module, channel: usize, number: usize) {
+        let Some(definition) = module.instruments.get(number.wrapping_sub(1)) else { return };
+        let voice = &mut self.voices[channel];
+        if !definition.volume_envelope.carry {
+            voice.volume_envelope = EnvelopeCursor::default();
+        }
+        if !definition.panning_envelope.carry {
+            voice.panning_envelope = EnvelopeCursor::default();
+        }
+        if !definition.pitch_envelope.carry {
+            voice.pitch_envelope = EnvelopeCursor::default();
+        }
+        voice.volume_envelope_on = definition.volume_envelope.enabled;
+        voice.panning_envelope_on = definition.panning_envelope.enabled;
+        voice.pitch_envelope_on = definition.pitch_envelope.enabled;
+        voice.new_note_action = definition.new_note_action;
+        voice.key_off = false;
+        voice.was_key_off = false;
+        voice.fading = false;
+        voice.fade = 65536;
+    }
+
+    /// Points a glide at the last note asked for.
+    fn aim_at_note(&mut self, module: &Module, channel: usize) {
+        let state = &self.channels[channel];
+        let (asked, c5_speed, finetune) = (state.asked_note, state.c5_speed, state.finetune);
+        if !is_note(asked) {
+            return;
+        }
+        let Some(definition) = self.instrument_named(module, state.instrument) else { return };
+        let Some(sample) = module.samples.get(state.sample) else { return };
+        let play = definition.keymap[asked as usize - 1].0;
+        if let Some(period) = self.note_period(module, play, sample, c5_speed, finetune) {
+            let period = self.clamp_period(module, period);
+            let state = &mut self.channels[channel];
+            state.target_period = period;
+            state.has_target = true;
         }
     }
 

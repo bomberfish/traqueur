@@ -584,6 +584,10 @@ impl Player {
             }
             Fx::SetPan(p) => {
                 state.pan = p as i32;
+                if super::impulse::exactly(module) {
+                    // To the nearest sixty-fourth.
+                    state.pan = (((p as i32 + 2) >> 2) * 4).min(255);
+                }
                 state.surround = false;
                 state.restore_pan = None;
                 state.pan_base = None;
@@ -668,7 +672,7 @@ impl Player {
                 if step != 0 {
                     state.pan = state.pan_base.take().unwrap_or(state.pan);
                 }
-                state.pan = (state.pan - step * 4).clamp(0, 255);
+                state.pan = (super::impulse::whole_pan(state.pan) - step * 4).clamp(0, 255);
             }
             // Impulse Tracker has four waveforms and takes any other
             // number for the first.
@@ -835,7 +839,9 @@ impl Player {
             Fx::Tremolo(_) if every_tick => self.tremolo(song, channel),
             Fx::Panbrello(_) if every_tick => {
                 self.panbrello_base(channel);
-                self.panbrello_impulse(channel);
+                if !super::impulse::exactly(module) || self.sounding(channel) {
+                    self.panbrello_impulse(channel);
+                }
             }
             Fx::MultiRetrigger(p) if scream => self.multi_retrigger(song, channel, p, 0),
             Fx::Tremor(p) if format == Format::It => self.tremor_impulse(song, channel, p, true),
@@ -1038,6 +1044,9 @@ impl Player {
         if delay != 0 {
             if tick == delay {
                 self.trigger(song, channel);
+                if format == Format::It {
+                    self.aim_glide(channel);
+                }
                 // To Impulse Tracker the delayed tick is the cell's first:
                 // a volume-column vibrato starts on it.
                 if format == Format::It && self.channels[channel].cell.vol_cmd == VolCmd::VibratoDepth {
@@ -1072,7 +1081,11 @@ impl Player {
                     recall(&mut state.mem_volcol_slide, cell.vol) as i32
                 };
                 let delta = if cell.vol_cmd == VolCmd::SlideUp { amount } else { -amount };
-                state.volume = (state.volume + delta).clamp(0, 64);
+                if format == Format::It && super::impulse::exactly(module) {
+                    state.slide_column(delta);
+                } else {
+                    state.volume = (state.volume + delta).clamp(0, 64);
+                }
             }
             VolCmd::PanSlideLeft => state.pan = (state.pan - cell.vol as i32).max(0),
             VolCmd::PanSlideRight => state.pan = (state.pan + cell.vol as i32).min(255),
@@ -1086,6 +1099,11 @@ impl Player {
                 };
                 let amount = if cell.vol_cmd == VolCmd::PortaUp { amount } else { -amount };
                 state.period = bend(state.period, amount, rule);
+            }
+            VolCmd::TonePorta if format == Format::It && super::impulse::exactly(module) => {
+                if state.mem_tone_porta != 0 {
+                    state.glide_exactly(state.mem_tone_porta, rule);
+                }
             }
             VolCmd::TonePorta if format == Format::It => glide(state, state.mem_tone_porta, rule),
             VolCmd::TonePorta => {
@@ -1127,16 +1145,21 @@ impl Player {
                     state.period = bend(state.period, -(p as i32 * 4), rule);
                 }
             }
+            Fx::TonePorta(p) if format == Format::It && super::impulse::exactly(module) => {
+                if state.glide_runs {
+                    state.glide_exactly(p, rule);
+                }
+            }
             Fx::TonePorta(p) => glide(state, p, rule),
             Fx::TonePortaVol(p) => {
                 let amount = state.mem_tone_porta;
-                glide(state, amount, rule);
                 if format == Format::It && super::impulse::exactly(module) {
-                    if amount == 0 {
-                        self.standing_glide(channel);
+                    if state.slide_runs {
+                        state.glide_exactly(amount, rule);
                     }
                     self.continue_slide(channel);
                 } else {
+                    glide(state, amount, rule);
                     state.volume = (state.volume + slide(st3_priority(format, p), false, scream, fast)).clamp(0, 64);
                 }
             }
@@ -1157,7 +1180,7 @@ impl Player {
                 if p & 15 == 0 || p >> 4 == 0 {
                     state.pan = state.pan_base.take().unwrap_or(state.pan);
                 }
-                state.pan = (state.pan + step).clamp(0, 255);
+                state.pan = (if format == Format::It { super::impulse::whole_pan(state.pan) } else { state.pan } + step).clamp(0, 255);
             }
             Fx::MegaArpeggio(p) => state.mega_arpeggio(p),
             Fx::Arpeggio(p) if module.arpeggio != Arpeggio::Family => self.held_arpeggio(song, channel, p),
@@ -1209,7 +1232,11 @@ impl Player {
             Fx::Vibrato(_) | Fx::VibratoVol(_) => self.vibrato(song, channel, false),
             Fx::FineVibrato(_) => self.vibrato(song, channel, true),
             Fx::Tremolo(_) => self.tremolo(song, channel),
-            Fx::Panbrello(_) if format == Format::It => self.panbrello_impulse(channel),
+            Fx::Panbrello(_) if format == Format::It => {
+                if !super::impulse::exactly(module) || self.sounding(channel) {
+                    self.panbrello_impulse(channel);
+                }
+            }
             Fx::Panbrello(_) => self.panbrello(channel),
             Fx::Retrigger(every) => {
                 if every != 0 && tick % every as u32 == 0 {
