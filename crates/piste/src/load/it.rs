@@ -368,6 +368,11 @@ pub fn load(data: &[u8]) -> Result<Module> {
         module.quirks = super::modplug_quirks(Format::It);
     }
     module.tracker = origin.tracker;
+    if module.tracker == "ChibiTracker" {
+        // Its `Gxx` has a memory of its own whatever the file's flag says,
+        // and changes instrument as in the compatible mode.
+        module.compatible_gxx = true;
+    }
     if matches!(module.tracker.as_str(), "Impulse Tracker 2.13" | "Impulse Tracker 2.14") && !module.old_effects {
         module.quirks.set(crate::quirks::Quirk::EnvelopesSkipTicks);
     }

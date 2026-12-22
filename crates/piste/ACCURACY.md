@@ -338,44 +338,62 @@ What the comparison does not cover:
 
 Future Composer's own 68000 replay routines (1.3 and 1.4) are run in the same
 emulator, and the period, volume and sample of each voice compared with
-piste's on every tick. Over the first 12,000 ticks of 51 songs, one from the
-set at hand and 50 taken at random from Modland, 99.69% of voice-ticks agree
-and 45 songs agree throughout (75.64% and 3 songs before).
+piste's on every tick. Over the first 30,000 ticks of 51 songs, one from the
+set at hand and 50 taken at random from Modland, all 5,054,875 voice-ticks
+agree.
 
 In one thing piste leaves the routines on purpose. Future Composer saves its
 sound tables only up to the last sound in use, and 7 of 31 songs from 1.4 play
-a sound past the end. In the tracker that was an empty sound, all zeros (as
-the unused ones inside the tables nearly always are): the note takes its pitch
-and goes on with the channel's last waveform and level. The routines play the
-bytes that follow the table instead, which can be heard as a hiccup. piste
-plays the empty sound, as the routines do when the zeros are there. (The
-figures above are from before that change.)
+a sound past the end. In the tracker that was an empty sound, all zeros: the
+note takes its pitch and goes on with the channel's last waveform and level.
+The routines play the bytes that follow the table instead, which can be heard
+as a hiccup. A pattern past its table is taken as empty in the same way. For
+the comparison the tables were filled out with zeros for the routines too.
 
-What remains:
+From 1.4 each voice ends its own pattern, so the four can stand on different
+rows. The pattern view follows the first voice: its orders and rows are the
+song's, and the other voices' notes are laid in at the row where they are
+heard. Where a later pass of the song differs from the first, an end marker
+closes the first pass, which is the song's length, and the others follow it to
+loop within.
 
-- from 1.4, each voice ends its own pattern early. piste ends all four at the
-  first end, which puts one of the 51 songs out from tick 5,513;
-- a few ticks in five other songs, by their periods;
-- not compared: how long the sound chip takes to start a waveform of the same
-  length as the last, and what the original plays when a sample is empty or a
-  table entry of 1.3 depends on where it was loaded;
-- read from the routines and not ported: the speed beside position 1 on later
-  passes of the song, and a held note's pitch at the loop back to position 0.
+Not compared: how long the sound chip takes to start a waveform of the same
+length as the last. Not known: what the original plays when a sample is empty,
+or for a table entry of 1.3 that depends on where it was loaded.
 
 ### ChibiTracker
 
 ChibiTracker writes Impulse Tracker files and plays them its own way. Its
-source was built without its interface, and its player's pitch and level for
-each voice compared with piste's on every tick, on the three songs of its
-making that were found. Two agree on every tick (40,576 and 24,457
-voice-ticks); the third differs in pitch on 108 of 858,382. The rendered
-waves, with linear interpolation, correlate at 0.997 for the first song and
-0.985 for the third; some of the difference is phase that drifts over a held
-note, probably from ChibiTracker's coarser resampling steps, which piste does
-not copy. Also left out: its panning law, how its mixer stops a voice, and its
-reverb and chorus, which these songs send nothing to. Its pattern delay (which
-its player seems not to have) has not been compared, and nor have effects
-that the three songs do not use.
+source was built without its interface, and its player's pitch, level, panning,
+sample and position for each voice compared with piste's on every tick.
+
+On the three songs of its making that were found (40,576, 24,457 and 858,382
+voice-ticks) pitch, level and sample agree throughout. Positions in the sample
+drift apart over held notes (434, 232 and 243,244 voice-ticks by more than
+0.2%), probably from its coarser resampling steps, which piste does not copy;
+the random panning of the third differs on 20.
+
+Effects and instrument settings those songs do not use were compared on small
+generated files, of a few thousand voice-ticks each. These agree throughout:
+`Axx` to `Dxx`, `Hxy` to `Kxy`, `Mxx`, `Rxy`, `Txx` to `Xxx`, `Zxx`, `S1x` to
+`S7x`, `S8x`, `SCx`, `SEx`, `SFx`, new note actions and duplicate checks, and
+instrument panning, pitch-pan separation and filter. What differs:
+
+- `Exx` pushed below hearing (piste goes on playing very low), `Sxx` offsets
+  and `SAy` past the end of a sample, and an `SDx` delay as long as the row or
+  longer, after which ChibiTracker leaves the channel stuck until another `SDx`;
+- shorter delays, by a tick here and there;
+- synthetic envelopes with loops, carry and switches together (panning by a
+  step or two, a few dozen voice-ticks of level and pitch), and samples'
+  automatic vibrato on 13 of 4,899;
+- the rest is in how the two are read: a sample named beside a glide, voices
+  its mixer has already stopped, and a panning slide on a channel that had a
+  panning set before its first note.
+
+Read from the source and not ported: its panning law (under 0.4% from piste's
+with default settings), a volume-column glide with no instrument number whose
+note changes sample, which way a ping-pong sample runs after an offset past its
+end, and its reverb and chorus, which the three songs send nothing to.
 
 ## Before a change to the player goes in
 

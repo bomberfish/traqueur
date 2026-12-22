@@ -227,6 +227,8 @@ struct Channel {
     sample_number: usize,
     /// A tone portamento has somewhere to go.
     has_target: bool,
+    /// The note is the first the channel has had a pitch for.
+    first_pitch: bool,
     /// The panning and surround to return to at the next note, when an
     /// instrument's or sample's own panning has taken their place.
     restore_pan: Option<(i32, bool)>,
@@ -1576,13 +1578,18 @@ impl Player {
     /// The song ran off the end of the order list. Returns true when it
     /// starts over.
     fn song_end(&mut self, module: &Module) -> bool {
-        // A Future Composer song with a restart order goes there to repeat
-        // what would sound different the second time: it has been played.
-        if !self.repeat && module.restart > 0 && matches!(module.type_name.as_str(), "smod" | "fc") {
-            return false;
+        // In a Future Composer song an end marker closes the first time
+        // through, and what follows it sounds different the next.
+        let future = matches!(module.type_name.as_str(), "smod" | "fc");
+        if future && module.orders.get(self.order) == Some(&ORDER_END) {
+            if !self.repeat {
+                return false;
+            }
+            self.order += 1;
+            return self.settle_order(module);
         }
         let mut restart = module.restart;
-        if restart == 0 {
+        if restart == 0 && !future {
             // A file of several songs, divided by end markers: start this
             // one over, not the first.
             let before = self.order.min(module.orders.len());
@@ -2838,7 +2845,7 @@ impl Player {
                 // FastTracker's mixer steps in sixteenths of sixteen bits.
                 // (The hair more is for a step that came from there whole.)
                 ((frequency.max(0.0) * 65536.0 / self.rate as f64 * (1.0 + 1e-12)) as u64) << (FRAC_BITS - 16)
-            } else if module.format == Format::It && !self.quirks.has(Quirk::ModPlugPeriods) {
+            } else if module.format == Format::It && !self.quirks.has(Quirk::ModPlugPeriods) && !self.chibi {
                 // Impulse Tracker's mixers step through a sample in
                 // sixteenths of sixteen bits, from a frequency in whole
                 // hertz: over a long note the small shortfall adds up.
@@ -3705,6 +3712,168 @@ mod tests {
         let mut player = chibi(vec![note(61), cut, glide]);
         run(&mut player, 13);
         assert_eq!(sounding(&player), 0);
+    }
+
+    #[test]
+    fn chibitracker_ignores_a_lone_instrument_number() {
+        let lone = Cell { instrument: 1, ..Cell::default() };
+        let quiet = Cell { vol_cmd: VolCmd::Volume, vol: 10, ..Cell::default() };
+        let mut player = chibi(vec![note(61), quiet, lone]);
+        run(&mut player, 13);
+        assert_eq!(player.channels[0].volume, 10);
+    }
+
+    #[test]
+    fn chibitracker_cuts_the_channel_s_volume_with_the_note() {
+        // A note with no number takes the channel's volume, and after a
+        // cut there is none.
+        let again = Cell { instrument: 0, ..note(61) };
+        for cut in [Cell { note: NOTE_CUT, ..Cell::default() }, Cell { effect: 19, param: 0xC0, ..Cell::default() }] {
+            let mut player = chibi(vec![note(61), cut, again]);
+            run(&mut player, 13);
+            assert_eq!(player.channels[0].volume, 0, "{cut:?}");
+        }
+    }
+
+    #[test]
+    fn chibitracker_slides_a_volume_that_nothing_sounds_at() {
+        let cut = Cell { note: NOTE_CUT, ..Cell::default() };
+        let up = Cell { effect: 4, param: 0x30, ..Cell::default() };
+        let mut player = chibi(vec![note(61), cut, up]);
+        run(&mut player, 18);
+        assert_eq!(player.channels[0].volume, 15);
+    }
+
+    #[test]
+    fn chibitracker_glides_to_another_instrument_on_the_old_sample() {
+        use crate::module::Instrument;
+        let glide = Cell { instrument: 2, effect: 7, param: 0x01, ..note(65) };
+        let mut module = module(Format::It, vec![note(61), glide]);
+        module.tracker = "ChibiTracker".into();
+        module.compatible_gxx = true;
+        module.samples.push(Sample { volume: 20, global_volume: 32, ..module.samples[0].clone() });
+        let instrument = |sample: u8| Instrument { keymap: (0..120).map(|key| (key, sample)).collect(), ..Instrument::default() };
+        module.instruments = vec![instrument(1), instrument(2)];
+        module.use_instruments = true;
+        let mut player = Player::new(Song::new(module), 48_000);
+        run(&mut player, 7);
+        // The first sample sounds on, at the second's volumes, not yet far
+        // from its old pitch.
+        assert_eq!((player.voices[0].sample, player.channels[0].volume), (0, 20));
+        assert_eq!(player.voices[0].varied_volume, Some(64));
+    }
+
+    #[test]
+    fn chibitracker_glides_with_no_speed_go_nowhere() {
+        // `L00` where no `Gxx` has set a speed.
+        let held = Cell { effect: 12, ..note(73) };
+        let mut player = chibi(vec![note(61), held]);
+        run(&mut player, 1);
+        let period = player.channels[0].period;
+        run(&mut player, 11);
+        assert_eq!(player.channels[0].period, period);
+    }
+
+    #[test]
+    fn chibitracker_has_no_note_past_the_end_of_a_sample() {
+        // (The sample is 4096 frames and has no loop.)
+        let mut player = chibi(vec![Cell { effect: 15, param: 0x20, ..note(61) }]);
+        run(&mut player, 1);
+        assert_eq!(sounding(&player), 0);
+    }
+
+    #[test]
+    fn chibitracker_does_not_delay_the_pattern() {
+        for param in [0xE2, 0x62] {
+            let mut player = chibi(vec![Cell { effect: 19, param, ..Cell::default() }, note(61)]);
+            // Six ticks a row, so the seventh reads the note.
+            run(&mut player, 7);
+            assert_eq!(sounding(&player), 1, "S{param:02X}");
+        }
+    }
+
+    #[test]
+    fn chibitracker_reads_panning_its_own_way() {
+        let pan = |effect: u8, param: u8| {
+            let mut player = chibi(vec![Cell { effect, param, ..note(61) }]);
+            run(&mut player, 1);
+            (player.channels[0].pan, player.channels[0].surround)
+        };
+        // `S81` is sixteen 256ths, not seventeen, and `S9F` is surround.
+        assert_eq!(pan(19, 0x81).0, 16);
+        assert!(pan(19, 0x9F).1);
+    }
+
+    #[test]
+    fn chibitracker_slides_the_panning_from_the_left_until_a_note_gives_one() {
+        let slide = Cell { effect: 16, param: 0x01, ..Cell::default() };
+        let mut player = chibi(vec![slide]);
+        run(&mut player, 6);
+        assert_eq!(player.channels[0].pan, 24);
+    }
+
+    #[test]
+    fn chibitracker_takes_a_global_volume_past_the_top_for_the_top() {
+        let mut player = chibi(vec![Cell { effect: 22, param: 0x90, ..Cell::default() }]);
+        player.global_volume = 10;
+        run(&mut player, 1);
+        assert_eq!(player.global_volume, 128);
+    }
+
+    #[test]
+    fn chibitracker_retriggers_a_sample_that_has_run_out() {
+        let again = Cell { effect: 17, param: 0x03, ..Cell::default() };
+        let mut player = chibi(vec![note(61), again]);
+        run(&mut player, 6);
+        player.voices[0].active = false;
+        run(&mut player, 1);
+        assert_eq!(sounding(&player), 1);
+        assert_eq!(player.voices[0].cursor.position, 0);
+    }
+
+    #[test]
+    fn chibitracker_plays_the_note_beside_an_lxy_on_a_silent_channel() {
+        let mut player = chibi(vec![Cell { effect: 12, param: 0x01, ..note(61) }]);
+        run(&mut player, 1);
+        assert_eq!(sounding(&player), 1);
+    }
+
+    /// ChibiTracker's file with two instruments on sample 1.
+    fn chibi_instruments(cells: Vec<Cell>, instrument: crate::module::Instrument) -> Player {
+        let mut module = module(Format::It, cells);
+        module.tracker = "ChibiTracker".into();
+        let keymap: Vec<(u8, u8)> = (1..=120u8).map(|note| (note, 1)).collect();
+        let instrument = crate::module::Instrument { keymap, ..instrument };
+        module.instruments = vec![instrument.clone(), instrument];
+        module.use_instruments = true;
+        Player::new(Song::new(module), 48_000)
+    }
+
+    #[test]
+    fn chibitracker_checks_duplicates_by_the_new_note_s_instrument() {
+        use crate::module::{DuplicateAction, DuplicateCheck, Instrument, NewNoteAction};
+        let instrument = Instrument {
+            new_note_action: NewNoteAction::Continue,
+            duplicate_check: DuplicateCheck::Instrument,
+            duplicate_action: DuplicateAction::Fade,
+            ..Instrument::default()
+        };
+        let mut player = chibi_instruments(vec![note(61), note(63)], instrument);
+        run(&mut player, 7);
+        assert!(player.voices.iter().skip(player.channels.len()).any(|voice| voice.active && voice.fading));
+    }
+
+    #[test]
+    fn chibitracker_switches_an_envelope_off_only_on_the_note_let_go() {
+        use crate::module::{Envelope, EnvelopePoint, Instrument, NewNoteAction};
+        let envelope = Envelope { enabled: true, points: vec![EnvelopePoint { tick: 0, value: 32 }], ..Envelope::default() };
+        let instrument = Instrument { new_note_action: NewNoteAction::Continue, volume_envelope: envelope, ..Instrument::default() };
+        let off = Cell { effect: 19, param: 0x77, ..note(63) };
+        let mut player = chibi_instruments(vec![note(61), off], instrument);
+        run(&mut player, 7);
+        let background = player.voices.iter().skip(player.channels.len()).find(|voice| voice.active).unwrap();
+        assert!(!background.volume_envelope_on);
+        assert!(player.voices[0].volume_envelope_on);
     }
 
     #[test]

@@ -18,6 +18,7 @@
 //! Nothing here runs per frame, and a song with no synthetic instrument
 //! is turned away at the door of each of the last three.
 
+use crate::module::VolCmd;
 use super::Player;
 use super::effects::Fx;
 use super::voice::Voice;
@@ -44,6 +45,8 @@ pub(super) struct AutoSlide {
     amount: i8,
     /// This tick is one of those it moves on.
     moving: bool,
+    /// What it has moved the pitch by since the last note.
+    slid: i32,
 }
 
 /// Where one track of a script has got to.
@@ -616,14 +619,21 @@ impl Player {
         for state in &mut self.channels {
             if row_start {
                 let has_note = (1..=120).contains(&state.cell.note);
+                // (Future Composer's change of transpose under a held note
+                // is written as a note, but is none: what has been slid
+                // stays.)
+                let retune = has_note
+                    && (matches!(state.fx, Fx::Retune(_)) || porta_on.is_some() && state.cell.vol_cmd == VolCmd::TonePorta);
                 // A note ends the slide, unless it brings its own.
-                if has_note {
-                    state.auto_slide.amount = 0;
+                if has_note && !retune {
+                    state.auto_slide = AutoSlide::default();
                 }
-                match state.fx {
-                    Fx::SynthPorta(amount) => state.auto_slide.amount = amount as i8,
-                    Fx::Retune(_) if has_note => state.period = state.target_period,
-                    _ => {}
+                if retune {
+                    state.target_period += state.auto_slide.slid;
+                    state.period = state.target_period;
+                }
+                if let Fx::SynthPorta(amount) = state.fx {
+                    state.auto_slide.amount = amount as i8;
                 }
             }
             let slide = &mut state.auto_slide;
@@ -634,7 +644,9 @@ impl Player {
                     // note, and limits only the sum: the channel's share
                     // may go anywhere a word of periods can.
                     let range = if porta_on.is_some() { (i16::MIN as i32 * 4, i16::MAX as i32 * 4) } else { SLIDE_RANGE };
-                    state.period = (state.period - slide.amount as i32 * 4).clamp(range.0, range.1);
+                    let before = state.period;
+                    state.period = (before - slide.amount as i32 * 4).clamp(range.0, range.1);
+                    slide.slid += state.period - before;
                 }
             }
         }
@@ -1141,6 +1153,22 @@ mod tests {
         // The next note plays at its own pitch, and stays there.
         assert_eq!(after, cycles(&left, 30, 6));
         assert!(after.abs_diff(31) <= 1, "{after}");
+    }
+
+    #[test]
+    fn a_retune_keeps_what_a_portamento_has_slid() {
+        let hold = vec![Step::Transpose(0), Step::End];
+        let mut cells = vec![Cell::default(); 8];
+        cells[0] = Cell { effect: EFFECT_SYNTH_PORTA, param: 2, ..note() };
+        cells[2] = Cell { effect: EFFECT_SYNTH_PORTA, param: 0, ..Cell::default() };
+        let mut plain = module(vec![hold], SQUARE, cells.clone());
+        cells[4] = Cell { note: cells[0].note, effect: EFFECT_RETUNE, ..Cell::default() };
+        let mut retuned = plain.clone();
+        retuned.patterns[0].cells = cells;
+        plain.type_name = "fc".into();
+        retuned.type_name = "fc".into();
+        // To the note it already has: nothing changes.
+        assert!(render(plain, 48 * TICK) == render(retuned, 48 * TICK));
     }
 
     #[test]

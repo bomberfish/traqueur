@@ -13,8 +13,8 @@ use super::voice::EnvelopeCursor;
 use super::{Player, recall};
 use crate::mixer::{Cursor, FRAC_BITS, Filter, Gains};
 use crate::module::{
-    DuplicateAction, DuplicateCheck, Instrument, Module, NOTE_CUT, NOTE_MAX, NOTE_NONE, NOTE_OFF, NewNoteAction,
-    Oscillator, Sample, VolCmd,
+    DuplicateAction, DuplicateCheck, Instrument, LoopKind, Module, NOTE_CUT, NOTE_MAX, NOTE_NONE, NOTE_OFF,
+    NewNoteAction, Oscillator, Sample, VolCmd,
 };
 use crate::quirks::Quirk;
 use crate::song::Song;
@@ -128,6 +128,11 @@ impl Player {
         self.channels[channel].tremor_muted = false;
         if self.chibi && cell.instrument != 0 && is_note(cell.note) {
             self.channels[channel].tremor_count = 0;
+            self.channels[channel].retrigger_count = 0;
+        }
+        // (A note starts its panbrello over, but not a sine.)
+        if self.chibi && is_note(cell.note) && self.channels[channel].panbrello_wave != 0 {
+            self.channels[channel].panbrello_position = 0;
         }
         self.channels[channel].column_stopped = false;
         self.channels[channel].left_volume = self.channels[channel].volume;
@@ -135,8 +140,8 @@ impl Player {
             self.channels[channel].written_note = cell.note;
         }
         // `Lxy` does nothing at all where nothing sounds, not even play the
-        // note beside it, though that is remembered.
-        if cell.effect == 12 && exactly(module) && !self.sounding(channel) {
+        // note beside it, though that is remembered. (ChibiTracker plays it.)
+        if cell.effect == 12 && exactly(module) && !self.chibi && !self.sounding(channel) {
             let state = &mut self.channels[channel];
             recall(&mut state.mem_vol_slide, cell.param);
             if cell.note != NOTE_NONE {
@@ -178,7 +183,8 @@ impl Player {
         let mut note = cell.note;
         let mut number = cell.instrument as usize;
         let starts = is_note(note) || (note != NOTE_NONE && self.quirks.has(Quirk::ImpulseTracker208));
-        if exactly(module) && (matches!(fx, Fx::Vibrato(_)) && starts || matches!(fx, Fx::FineVibrato(_)) && note != NOTE_NONE) {
+        // (ChibiTracker's own rule is with its vibrato.)
+        if exactly(module) && !self.chibi && (matches!(fx, Fx::Vibrato(_)) && starts || matches!(fx, Fx::FineVibrato(_)) && note != NOTE_NONE) {
             // Only a note beside a vibrato starts its wave over.
             self.channels[channel].vibrato_position = 0;
             self.channels[channel].vibrato_last = 0;
@@ -188,6 +194,9 @@ impl Player {
         let playing = self.sounding(channel);
         // Where nothing sounds, a glide's note is a note like any other.
         let glide = glide && (playing || !exactly(module) || !self.quirks.has(Quirk::GlideNeedsNote));
+        // (ChibiTracker has nothing to glide from on a channel that has
+        // had no pitch.)
+        let glide = glide && !(self.chibi && self.channels[channel].period == 0);
         self.channels[channel].glide_changes = !playing;
         let mut varies_already = std::mem::take(&mut self.channels[channel].varies);
         let empty = cell.note == NOTE_NONE && cell.instrument == 0 && cell.vol_cmd == VolCmd::None && cell.effect == 0;
@@ -426,7 +435,9 @@ impl Player {
                 if instruments && self.channels[channel].glide_changes {
                     self.start_instrument(module, channel, number);
                     self.voices[channel].level_instrument = None;
-                    self.voices[channel].varied_volume = None;
+                    if !self.chibi {
+                        self.voices[channel].varied_volume = None;
+                    }
                 }
             }
             if forgotten {
@@ -487,6 +498,8 @@ impl Player {
 
         // (ChibiTracker's `Nxy` runs on into its `Oxx`.)
         let falls_through = self.chibi && matches!(fx, Fx::ChannelVolSlide(_));
+        // (Its `SAy` starts the row's own note that far in.)
+        let falls_through = falls_through || self.chibi && matches!(fx, Fx::HighOffset(_)) && cell.param & 15 != 0;
         if matches!(fx, Fx::Offset(_)) || cell.vol_cmd == VolCmd::Offset || falls_through {
             self.offset_impulse(song, channel);
         }
@@ -602,7 +615,31 @@ impl Player {
 
         if exactly(module) {
             let action = self.voices[channel].new_note_action;
+            // (ChibiTracker's `S77` to `S7C` last only on a note let go by
+            // the row that has them.)
+            let cell = self.channels[channel].cell;
+            if self.chibi && cell.effect == 19 {
+                let voice = &mut self.voices[channel];
+                match cell.param {
+                    0x77 | 0x78 => voice.volume_envelope_on = cell.param == 0x78,
+                    0x79 | 0x7A => voice.panning_envelope_on = cell.param == 0x7A,
+                    0x7B | 0x7C => voice.pitch_envelope_on = cell.param == 0x7C,
+                    _ => {}
+                }
+            }
             self.part_with(song, channel, action);
+            if self.chibi {
+                // (It carries envelopes on only between notes of one
+                // instrument, and not one that has run to its end.)
+                let voice = &mut self.voices[channel];
+                let other = voice.instrument != instrument;
+                for cursor in [&mut voice.volume_envelope, &mut voice.panning_envelope, &mut voice.pitch_envelope] {
+                    if other || cursor.ended {
+                        *cursor = EnvelopeCursor::default();
+                    }
+                }
+                return self.check_duplicates_chibi(song, channel, instrument, sample, note);
+            }
             return self.check_duplicates_exactly(song, channel, instrument, sample, note);
         }
 
@@ -650,6 +687,36 @@ impl Player {
 
         let action = self.voices[channel].new_note_action;
         self.part_with(song, channel, action);
+    }
+
+    /// ChibiTracker goes by the new note's instrument alone: every note its
+    /// channel has let go of that instrument, and that is the same by its
+    /// check, gets its action.
+    fn check_duplicates_chibi(&mut self, song: &Song, channel: usize, instrument: usize, sample: usize, note: u8) {
+        let module = &song.module;
+        let Some(definition) = module.instruments.get(instrument.wrapping_sub(1)) else { return };
+        // (Notes are compared as the keyboard table maps them.)
+        let mapped = |note: u8| definition.keymap.get(usize::from(note.wrapping_sub(1))).map(|entry| entry.0);
+        let first = self.channels.len();
+        for voice in self.voices.iter_mut().skip(first) {
+            if !voice.active || voice.channel != channel || voice.instrument != instrument {
+                continue;
+            }
+            let same = match definition.duplicate_check {
+                DuplicateCheck::Off => false,
+                DuplicateCheck::Note => mapped(voice.pattern_note) == mapped(note),
+                DuplicateCheck::Sample => voice.sample + 1 == sample,
+                DuplicateCheck::Instrument => true,
+            };
+            if !same {
+                continue;
+            }
+            match definition.duplicate_action {
+                DuplicateAction::Cut => voice.dying = true,
+                DuplicateAction::Off => voice.release(song, module),
+                DuplicateAction::Fade => voice.fading = true,
+            }
+        }
     }
 
     /// The new note's instrument looks over the notes its channel has let
@@ -764,6 +831,9 @@ impl Player {
         let sample_before = state.sample_number;
         let mut instrument_changed = instruments && state.instrument != number;
         let sample_changed = sample_before != 0 && sample != sample_before;
+        // (ChibiTracker takes the level of the sample the number names,
+        // though the glide leaves the other sounding.)
+        let level_sample = if self.chibi { sample } else { 0 };
         if sample_changed && glide && module.compatible_gxx && playing {
             // "Compatible Gxx": a glide never changes the sample.
             sample = sample_before;
@@ -781,7 +851,14 @@ impl Player {
         let previous_instrument = self.voices[channel].instrument;
         self.voices[channel].instrument = state.instrument;
         if update_volume {
-            state.volume = module.samples.get(sample.wrapping_sub(1)).map_or(0, |sample| sample.volume as i32);
+            let of = if level_sample != 0 { level_sample } else { sample };
+            state.volume = module.samples.get(of.wrapping_sub(1)).map_or(0, |sample| sample.volume as i32);
+            if level_sample != 0 && glide && instruments {
+                // (And that sample's global volume.)
+                let own = module.samples.get(of.wrapping_sub(1)).map_or(64, |sample| sample.global_volume as i32);
+                let named = definition.map_or(128, |definition| definition.global_volume as i32);
+                self.voices[channel].varied_volume = Some((own * named) >> 6);
+            }
         }
         if volume_only {
             return;
@@ -995,7 +1072,11 @@ impl Player {
         if self.quirks.has(Quirk::NotePanning) && !glides_on {
             // ("Compatible Gxx" keeps to the sample that sounds.)
             let keeps = glide && playing && module.compatible_gxx && exactly(module);
-            let data = if keeps { module.samples.get(self.channels[channel].sample) } else { data };
+            let data = if keeps && !self.chibi { module.samples.get(self.channels[channel].sample) } else { data };
+            // (ChibiTracker's glide takes its panning from the sample the
+            // number names, though another sounds on.)
+            let named = if self.chibi && glide && cell.instrument != 0 { self.sample_number(module, cell.instrument as usize, note) } else { 0 };
+            let data = if named != 0 { module.samples.get(named - 1) } else { data };
             self.default_pan(module, channel, definition, data);
         }
         let state = &mut self.channels[channel];
@@ -1019,11 +1100,16 @@ impl Player {
         if !glide {
             voice.volume_swing = 0;
             voice.pan_offset = 0;
-            // (ChibiTracker's pitch-pan separation is a quarter as wide, on
-            // top of the panning and not in it.)
-            if let Some(definition) = definition.filter(|_| self.chibi && is_note(note)) {
-                let distance = note as i32 - 1 - definition.pitch_pan_centre as i32;
-                voice.pan_offset = distance * definition.pitch_pan_separation as i32 / 8;
+            // (ChibiTracker's pitch-pan separation is a quarter as wide, and
+            // goes into the panning now sounding, so that `X` and `S8x` on
+            // the note's row replace it.)
+            if let Some(definition) = definition.filter(|definition| self.chibi && is_note(note) && definition.pitch_pan_separation != 0) {
+                let channel_surround = state.restore_pan.map_or(state.surround, |(_, surround)| surround);
+                if !channel_surround {
+                    let distance = note as i32 - 1 - definition.pitch_pan_centre as i32;
+                    state.restore_pan.get_or_insert((state.pan, state.surround));
+                    state.pan = (state.pan + distance * definition.pitch_pan_separation as i32 / 8).clamp(0, 255);
+                }
             }
             if let Some(definition) = definition {
                 voice.new_note_action = definition.new_note_action;
@@ -1067,6 +1153,7 @@ impl Player {
         }
         let (Some(_), Some(period)) = (data, period) else { return };
 
+        state.first_pitch = state.period == 0;
         if glide {
             state.target_period = period;
             state.has_target = true;
@@ -1219,6 +1306,9 @@ impl Player {
     /// not brought back. The note restarts the way a glide would leave
     /// it: envelopes and fade carry on where they were.
     pub(super) fn retrigger_impulse(&mut self, song: &Song, channel: usize, parameter: u8) {
+        if self.chibi {
+            return self.retrigger_chibi(channel, parameter);
+        }
         // With nothing to remember, the interval is one tick.
         let parameter = if parameter == 0 { 1 } else { parameter };
         let interval = (parameter & 15) as u32;
@@ -1486,6 +1576,9 @@ impl Player {
     /// One tick of tremolo: read, then moved on.
     pub(super) fn tremolo_impulse(&mut self, song: &Song, channel: usize) {
         let first_tick = self.tick == 0;
+        if self.chibi {
+            return self.tremolo_chibi(channel);
+        }
         if exactly(&song.module) {
             // Moved on, then read; "old effects" stays on the last value for
             // the first tick.
@@ -1577,7 +1670,7 @@ impl Player {
         let chibi = self.chibi;
         let state = &mut self.channels[channel];
         state.slide_runs = false;
-        if !sounding {
+        if !sounding && !chibi {
             return;
         }
         let (up, down) = ((parameter >> 4) as i32, (parameter & 15) as i32);
@@ -1641,7 +1734,8 @@ impl Player {
 
     /// ...and on its later ticks.
     pub(super) fn continue_slide(&mut self, channel: usize) {
-        if self.channels[channel].slide_runs && self.sounding(channel) {
+        // (ChibiTracker slides a channel's volume whether it sounds or not.)
+        if self.channels[channel].slide_runs && (self.chibi || self.sounding(channel)) {
             let state = &mut self.channels[channel];
             let volume = state.volume + state.slide_step;
             state.volume = volume.clamp(0, 64);
@@ -1717,8 +1811,8 @@ impl Player {
         let cell = state.cell;
         // `Nxy` leaves its parameter for the offset, and the note beside it
         // starts there; `N00` starts it at the offset before.
-        let slid = chibi && matches!(state.fx, Fx::ChannelVolSlide(_));
-        if slid && cell.param != 0 {
+        let slid = chibi && matches!(state.fx, Fx::ChannelVolSlide(_) | Fx::HighOffset(_));
+        if slid && cell.param != 0 && !matches!(state.fx, Fx::HighOffset(_)) {
             state.mem_offset = cell.param;
         }
         let state = &self.channels[channel];
@@ -1749,7 +1843,22 @@ impl Player {
         let loop_ = if voice.in_sustain { sample.sustain } else { sample.loop_ };
         let length = if loop_.is_active() { loop_.end.min(frames) } else { frames };
         let modplug = self.quirks.has(Quirk::ModPlugOscillators);
-        if wanted < length {
+        if chibi && wanted >= length {
+            // ChibiTracker hands the mixer the offset as it is. It takes
+            // one length of a loop off a place past its end; further on
+            // than that, or past the end of a sample with no loop, there
+            // is no note.
+            match loop_.kind {
+                LoopKind::Forward if loop_.is_active() && wanted - loop_.end <= loop_.end - loop_.start => {
+                    let over = (wanted - loop_.end) % (loop_.end - loop_.start);
+                    voice.cursor.position = ((loop_.start + over) as u64) << FRAC_BITS;
+                }
+                // (Which way a ping-pong loop goes from there is not
+                // followed.)
+                LoopKind::PingPong if wanted - loop_.end <= loop_.end - loop_.start => {}
+                _ => voice.active = false,
+            }
+        } else if wanted < length {
             voice.cursor.position = (wanted as u64) << FRAC_BITS;
         } else if module.old_effects {
             // "Old effects": an offset past the end plays the very end

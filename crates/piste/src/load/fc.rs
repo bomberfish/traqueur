@@ -75,8 +75,8 @@ use std::collections::BTreeMap;
 use crate::load::common::read_sample;
 use crate::load::reader::{LoadError, Pcm, Reader, Result};
 use crate::module::{
-    Cell, ChannelSetting, EFFECT_RETUNE, EFFECT_SYNTH_PORTA, Format, Instrument, Loop, LoopKind, Module, Pattern,
-    Sample, VolCmd,
+    Cell, ChannelSetting, EFFECT_RETUNE, EFFECT_SYNTH_PORTA, Format, Instrument, Loop, LoopKind, Module, ORDER_END,
+    Pattern, Sample, VolCmd,
 };
 use crate::synth::{Change, Replay, Step, Synth};
 
@@ -724,9 +724,9 @@ impl Routine<'_> {
         let Voice { row, step, last_note, .. } = self.voices[index];
         self.voices[index].row += 1;
         let mut cell = Cell::default();
-        let (Some(note), Some(info)) = (self.byte(step.pattern, row, 0), self.byte(step.pattern, row, 1)) else {
-            return cell;
-        };
+        // (Patterns too are saved up to the last one in use: one past them
+        // was empty.)
+        let [note, info] = [0, 1].map(|column| self.byte(step.pattern, row, column).unwrap_or(0));
         // The note at a transposed number: entry 0 of the period table is
         // note 1. Those that wrap past 119 move to the table's lower run of
         // the same period; the second value says so.
@@ -880,8 +880,9 @@ pub fn load(data: &[u8]) -> Result<Module> {
         row.speed = Some(speed.min(31));
     }
     // Where the song goes round again just as it began, the file's own
-    // positions are all there is to show. Where it does not, the passes
-    // that differ follow, and the song loops within them.
+    // positions are all there is to show. Where it does not, an end marker
+    // closes the first pass, which is the song's length, and the passes
+    // that differ follow for it to loop within.
     let same = |pass: &[Stretch]| {
         pass.iter().zip(&passes[0]).all(|(a, b)| {
             a.rows.iter().map(|row| (row.cells, row.in_force)).eq(b.rows.iter().map(|row| (row.cells, row.in_force)))
@@ -889,7 +890,14 @@ pub fn load(data: &[u8]) -> Result<Module> {
     };
     let shown = if passes[1..].iter().all(|pass| same(pass)) { 1 } else { passes.len() };
     module.restart = if shown > 1 { passes[..again].iter().map(Vec::len).sum() } else { 0 };
+    if module.restart > 0 {
+        // (The marker is an order of its own.)
+        module.restart += 1;
+    }
     for (pass, stretches) in passes[..shown].iter().enumerate() {
+        if pass == 1 {
+            module.orders.push(ORDER_END);
+        }
         for (position, stretch) in stretches.iter().enumerate() {
             if pass > 0 && *stretch == passes[0][position] {
                 module.orders.push(position as u16);
@@ -1399,8 +1407,8 @@ mod tests {
         assert!((0..3).all(|row| (1..VOICES).all(|voice| cell(&module, 1, row, voice).is_empty())));
         // The first pass is two positions; round again, the others are
         // somewhere else, so more orders follow and the song loops in them.
-        assert!(module.orders.len() > 2);
-        assert!(module.restart >= 2 && module.restart < module.orders.len());
+        assert_eq!(module.orders[2], ORDER_END);
+        assert!(module.restart != 2 && module.restart < module.orders.len());
     }
 
     #[test]
@@ -1410,6 +1418,18 @@ mod tests {
         parts.sequence = vec![([(0, 0, 0); 4], 6); 3];
         let module = load(&parts.build()).unwrap();
         assert_eq!((module.orders.len(), module.restart), (3, 0));
+    }
+
+    #[test]
+    fn a_pattern_past_the_table_is_an_empty_one() {
+        let mut parts = tiny(true);
+        parts.patterns = vec![vec![(0, 0x0D, 0x00)]];
+        // The first voice's second position names a pattern that was never
+        // saved, two semitones up: the note held over moves with it.
+        parts.sequence = vec![([(0, 0, 0); 4], 6), ([(5, 2, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0)], 6)];
+        let module = load(&parts.build()).unwrap();
+        let held = cell(&module, module.orders[1] as usize, 0, 0);
+        assert_eq!((held.note, held.instrument, held.effect), (0x0D + 3, 0, EFFECT_RETUNE));
     }
 
     #[test]

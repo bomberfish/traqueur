@@ -633,9 +633,15 @@ impl Player {
             }
             Fx::SetPan(p) => {
                 state.pan = p as i32;
-                if super::impulse::exactly(module) {
+                if super::impulse::exactly(module) && !self.chibi {
                     // To the nearest sixty-fourth.
                     state.pan = (((p as i32 + 2) >> 2) * 4).min(255);
+                }
+                // (ChibiTracker's `S80` to `S88` are steps of sixteen.)
+                // (The value comes spread over seventeens, from this row's
+                // `S8x` or the one an `S00` repeats.)
+                if self.chibi && state.cell.effect == 19 && p <= 8 * 17 {
+                    state.pan = i32::from(p / 17) * 16;
                 }
                 state.surround = false;
                 state.restore_pan = None;
@@ -650,6 +656,12 @@ impl Player {
                     (1 | 3, pan @ (0 | 255)) => 255 - pan as i32,
                     _ => 128,
                 };
+            }
+            // (ChibiTracker takes any `S9x` for surround on, and it is the
+            // channel's panning from then, until something else gives one.)
+            _ if self.chibi && state.cell.effect == 19 && state.cell.param >> 4 == 9 => {
+                state.surround = true;
+                state.restore_pan = None;
             }
             Fx::Surround(on) => state.surround = on,
             Fx::LedFilter(on) => self.led_filter = on,
@@ -667,13 +679,16 @@ impl Player {
                 }
             }
             // Impulse Tracker ignores a global volume above the maximum.
-            Fx::GlobalVolume(p) if p <= 128 => self.global_volume = p as i32,
+            // (ChibiTracker takes a number past 128 for 128.)
+            Fx::GlobalVolume(p) if p <= 128 || self.chibi => self.global_volume = (p as i32).min(128),
             Fx::ChannelVolume(p) => {
-                if p <= 64 {
-                    state.channel_volume = p as i32;
+                // (ChibiTracker takes a number past 64 for 64.)
+                if p <= 64 || self.chibi {
+                    state.channel_volume = (p as i32).min(64);
                 }
             }
-            Fx::HighOffset(p) => state.high_offset = (p as u32) << 16,
+            // (ChibiTracker keeps the last one named: `SA0` changes nothing.)
+            Fx::HighOffset(p) if p != 0 || !self.chibi => state.high_offset = (p as u32) << 16,
             Fx::FinePortaUp(p) => state.period = bend(state.period, p as i32 * 4, rule),
             Fx::FinePortaDown(p) => state.period = bend(state.period, -(p as i32 * 4), rule),
             Fx::ExtraFinePortaUp(p) => state.period = bend(state.period, p as i32, rule),
@@ -716,6 +731,7 @@ impl Player {
                 let step = if self.chibi { super::chibi::channel_slide(p, true) } else { slide(p, true, true, false) };
                 state.channel_volume = (state.channel_volume + step).clamp(0, 64);
             }
+            Fx::PanSlide(p) if self.chibi => self.pan_slide_chibi(channel, p, true),
             Fx::PanSlide(p) if scream => {
                 // The high nibble slides left in Impulse Tracker.
                 let step = slide(p, true, true, false);
@@ -746,6 +762,7 @@ impl Player {
                 // Scream Tracker keeps one loop for the whole song, not one
                 // a channel.
                 let modplug_loops = self.quirks.has(Quirk::ModPlugLoops);
+                let chibi = self.chibi;
                 let waits = (self.quirks.has(Quirk::OneLoopAtATime) || module.one_loop_at_a_time)
                     && self.channels.iter().enumerate().any(|(other, state)| other != channel && state.loop_count != 0);
                 let shared = format == Format::S3m || self.quirks.has(Quirk::SharedLoop);
@@ -762,7 +779,7 @@ impl Player {
                     state.loop_count -= 1;
                     if state.loop_count > 0 {
                         jump = true;
-                    } else if scream && !modplug_loops && !self.quirks.has(Quirk::ImpulseTracker209) {
+                    } else if scream && !modplug_loops && !chibi && !self.quirks.has(Quirk::ImpulseTracker209) {
                         // Done: a second loop command starts from here.
                         state.loop_row = row + 1;
                     }
@@ -785,6 +802,9 @@ impl Player {
                     }
                 }
             }
+            // (ChibiTracker reads both delays and then does nothing with
+            // them.)
+            Fx::PatternDelay(_) | Fx::FineDelay(_) if self.chibi => {}
             Fx::PatternDelay(p) => match format {
                 // The first delay on the row counts; Scream Tracker does not
                 // count an empty one, Impulse Tracker does.
@@ -884,6 +904,9 @@ impl Player {
                     _ => NewNoteAction::Fade,
                 };
             }
+            // (ChibiTracker switches them on the voice, then writes the
+            // channel's own switches over that before it is heard.)
+            Fx::EnvelopeSwitch(_) if self.chibi => {}
             Fx::EnvelopeSwitch(which) => {
                 let voice = &mut self.voices[channel];
                 match which {
@@ -899,6 +922,7 @@ impl Player {
             Fx::Vibrato(_) | Fx::VibratoVol(_) if every_tick => self.vibrato(song, channel, false),
             Fx::FineVibrato(_) if every_tick => self.vibrato(song, channel, true),
             Fx::Tremolo(_) if every_tick => self.tremolo(song, channel),
+            Fx::Panbrello(_) if self.chibi => self.panbrello_chibi(channel),
             Fx::Panbrello(_) if every_tick => {
                 self.panbrello_base(channel);
                 if !super::impulse::exactly(module) || self.sounding(channel) {
@@ -1220,7 +1244,9 @@ impl Player {
                     state.period = bend(state.period, -(p as i32 * 4), rule);
                 }
             }
-            Fx::TonePorta(p) if format == Format::It && super::impulse::exactly(module) => {
+            // (ChibiTracker's glide is the plain one: with no speed it
+            // stays where it is.)
+            Fx::TonePorta(p) if format == Format::It && super::impulse::exactly(module) && !self.chibi => {
                 if state.glide_runs {
                     state.glide_exactly(p, rule);
                 }
@@ -1229,7 +1255,9 @@ impl Player {
             Fx::TonePortaVol(p) => {
                 let amount = state.mem_tone_porta;
                 if format == Format::It && super::impulse::exactly(module) {
-                    if state.slide_runs {
+                    if self.chibi {
+                        glide(state, amount, rule);
+                    } else if state.slide_runs {
                         state.glide_exactly(amount, rule);
                     }
                     self.continue_slide(channel);
@@ -1252,6 +1280,7 @@ impl Player {
                 let step = if self.chibi { super::chibi::channel_slide(p, false) } else { slide(p, false, true, false) };
                 state.channel_volume = (state.channel_volume + step).clamp(0, 64);
             }
+            Fx::PanSlide(p) if self.chibi => self.pan_slide_chibi(channel, p, false),
             Fx::PanSlide(p) => {
                 let step = if scream { -slide(p, false, true, false) * 4 } else { slide(p, false, false, false) };
                 if p & 15 == 0 || p >> 4 == 0 {
@@ -1317,6 +1346,7 @@ impl Player {
             Fx::Vibrato(_) | Fx::VibratoVol(_) => self.vibrato(song, channel, false),
             Fx::FineVibrato(_) => self.vibrato(song, channel, true),
             Fx::Tremolo(_) => self.tremolo(song, channel),
+            Fx::Panbrello(_) if self.chibi => self.panbrello_chibi(channel),
             Fx::Panbrello(_) if format == Format::It => {
                 if !super::impulse::exactly(module) || self.sounding(channel) {
                     self.panbrello_impulse(channel);

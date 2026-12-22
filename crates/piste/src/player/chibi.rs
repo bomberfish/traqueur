@@ -39,8 +39,23 @@ pub(super) fn frequency(period: f64, c5_speed: u32, linear: bool) -> f64 {
         }
     };
     let c5 = whole(note_period(60, c5_speed, linear) as u64).max(1);
-    let played = whole(period.clamp(40.0, 50_000.0) as u64) * MIDDLE_C / c5;
+    // (A slide above the top of the scale wraps its period round to a huge
+    // one, which is silent.)
+    let held = if period < 0.0 { 50_000.0 } else { period.clamp(40.0, 50_000.0) };
+    let played = whole(held as u64) * MIDDLE_C / c5;
     f64::from(c5_speed) * played as f64 / MIDDLE_C as f64
+}
+
+/// How far a tick of `Pxy` moves the panning.
+fn pan_slide(parameter: u8, first_tick: bool) -> i32 {
+    let (high, low) = (i32::from(parameter >> 4), i32::from(parameter & 15));
+    4 * match (high, low) {
+        (0, _) => low,
+        (_, 0) => -high,
+        (15, _) if first_tick => low,
+        (_, 15) if first_tick => -high,
+        _ => 0,
+    }
 }
 
 /// What a `Dxy` of its does as the row starts. Only `xF` and `Fy` act then:
@@ -204,6 +219,108 @@ impl Player {
         }
     }
 
+    /// A tick of `Qxy`. Its count runs from the last note that named an
+    /// instrument, on every tick, and reaching nothing it starts the sample
+    /// again, whether or not it is still sounding; the level changes with it
+    /// but for a row's first tick.
+    pub(super) fn retrigger_chibi(&mut self, channel: usize, parameter: u8) {
+        let first_tick = self.tick == 0;
+        let state = &mut self.channels[channel];
+        let interval = u32::from(parameter & 15);
+        if interval == 0 {
+            return;
+        }
+        if state.retrigger_count == 0 {
+            state.retrigger_count = interval;
+            if !first_tick {
+                let volume = state.volume;
+                state.volume = match parameter >> 4 {
+                    change @ 1..=5 => volume - (1 << (change - 1)),
+                    6 => 2 * volume / 3,
+                    7 => volume / 2,
+                    change @ 9..=13 => volume + (1 << (change - 9)),
+                    14 => 3 * volume / 2,
+                    15 => volume * 2,
+                    _ => volume,
+                }
+                .clamp(0, 64);
+            }
+            // (On the note's own row it has only just started.)
+            let voice = &mut self.voices[channel];
+            if state.last_note != 0 && !(first_tick && state.cell.note != NOTE_NONE) {
+                voice.cursor.position = 0;
+                voice.active = true;
+            }
+        }
+        state.retrigger_count -= 1;
+    }
+
+    /// A tick of `Pxy`: a digit alone slides on every tick, four 256ths a
+    /// unit, the low one to the right. It moves the channel's own panning.
+    pub(super) fn pan_slide_chibi(&mut self, channel: usize, parameter: u8, first_tick: bool) {
+        let step = pan_slide(parameter, first_tick);
+        let state = &mut self.channels[channel];
+        if step != 0 {
+            // (What slides is the panning now sounding, which is hard left
+            // until a note has given the channel one.)
+            let from = if state.period == 0 {
+                0
+            } else if state.surround {
+                128
+            } else {
+                state.pan
+            };
+            state.pan = (from + step).clamp(0, 255);
+            state.surround = false;
+            state.restore_pan = None;
+        }
+    }
+
+    /// A tick of `Yxy`, which puts the panning about the channel's own, over
+    /// whatever the note brought, and leaves it where it stops.
+    pub(super) fn panbrello_chibi(&mut self, channel: usize) {
+        let state = &mut self.channels[channel];
+        if state.surround {
+            return;
+        }
+        let position = state.panbrello_position;
+        let wave = match state.panbrello_wave {
+            1 => i32::from(position < 128) * 64,
+            2 => i32::from(position.wrapping_mul(8)),
+            // (A new random place only as the count comes round.)
+            3 if position >= state.panbrello_speed => {
+                state.panbrello_position = 0;
+                i32::from(crate::tables::impulse_random(&mut self.impulse_seed) as u8)
+            }
+            3 => 0,
+            _ => ((f64::from(position) * std::f64::consts::TAU / 256.0).sin() * 64.0).round() as i32,
+        };
+        let swing = wave * i32::from(state.panbrello_depth) / 15 * 2;
+        let base = state.restore_pan.get_or_insert((state.pan, state.surround)).0;
+        state.pan = (base + swing).clamp(0, 255);
+        state.panbrello_position = state.panbrello_position.wrapping_add(state.panbrello_speed);
+        self.voices[channel].pan_offset = 0;
+    }
+
+    /// A tick of `Rxy`: like the vibrato, the wave is read before it moves
+    /// and a note starts it again, but it moves on every tick.
+    pub(super) fn tremolo_chibi(&mut self, channel: usize) {
+        let first_tick = self.tick == 0;
+        let state = &mut self.channels[channel];
+        if first_tick && state.cell.note != NOTE_NONE && state.cell.note <= NOTE_MAX {
+            state.tremolo_position = 0;
+        }
+        // (Its waveforms 1 and 2 are the vibrato's the other way round.)
+        let waveform = match state.tremolo_wave {
+            1 => 2,
+            2 => 1,
+            other => other,
+        };
+        let random = &mut self.impulse_seed;
+        state.tremolo_delta = vibrato(state.tremolo_position, waveform, state.tremolo_depth, true, true, random);
+        state.tremolo_position = state.tremolo_position.wrapping_add(state.tremolo_speed.wrapping_mul(4));
+    }
+
     /// A tick of `Hxy`, `Uxy` or the volume column's vibrato. A note starts
     /// the wave again, and it rests on the first tick only under "old
     /// effects".
@@ -216,6 +333,12 @@ impl Player {
         }
         if first_tick && state.cell.note != NOTE_NONE && state.cell.note <= NOTE_MAX {
             state.vibrato_position = 0;
+            // (Nor does it move on the tick that gives the channel its
+            // first pitch.)
+            if state.first_pitch {
+                state.vibrato_delta = 0;
+                return;
+            }
         }
         let fine = matches!(state.fx, super::effects::Fx::FineVibrato(_));
         state.vibrato_delta = vibrato(
@@ -290,10 +413,30 @@ mod tests {
     }
 
     #[test]
+    fn panning_slides_by_one_digit_run_on_every_tick() {
+        assert_eq!((pan_slide(0x09, true), pan_slide(0x09, false)), (36, 36));
+        assert_eq!(pan_slide(0x90, false), -36);
+        assert_eq!((pan_slide(0xF3, true), pan_slide(0xF3, false)), (12, 0));
+        assert_eq!(pan_slide(0x3F, true), -12);
+    }
+
+    #[test]
     fn random_volume_only_falls() {
         assert_eq!(swings(0, 0, [-128, 127]), (0, 0));
         assert_eq!(swings(50, 4, [99, -15]), (-31, -15));
         assert_eq!(swings(50, 4, [-99, 16]), (-31, 0));
+    }
+
+    #[test]
+    fn low_notes_play_on_the_whole_numbers_below_them() {
+        // C-5 is the sample's own rate, whatever it is.
+        assert_eq!(frequency(f64::from(note_period(60, 98_984, true)), 98_984, true), 98_984.0);
+        // Eight octaves down the table holds 92.4 and counts 92.
+        let low = frequency(11_136.0, 98_984, true);
+        assert!((low - 98_984.0 * 368.0 / 66_976.0).abs() < 1e-9, "{low}");
+        // Amiga periods are rounded down, and so is what they play at.
+        assert_eq!(note_period(61, 8363, false), 1616 * 8363 / 4181 / 2);
+        assert_eq!(frequency(1712.0, 8363, false), 8363.0);
     }
 
     #[test]
