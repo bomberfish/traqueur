@@ -196,7 +196,7 @@ windows over about the first half minute.
 | DigiTrakker 3.2, Gravis Ultrasound | 53 | 0.588 to 0.999 |
 | UltraTracker 1.5, Gravis Ultrasound | 15 | 0.880 to 0.980 |
 | UltraTracker 1.61, Gravis Ultrasound | 12 | 0.612 to 0.944 |
-| Farandole Composer 1.00, Gravis Ultrasound | 37 | 0.307 to 0.781 |
+| Farandole Composer 1.00, Gravis Ultrasound | 37 | 0.646 to 0.977 |
 | Imago Orpheus 1.00, Sound Blaster 16 at 44,100 Hz | 9 | 0.770 to 0.995 |
 
 Those renders are at the tracker's own rate. A player is asked for another, and
@@ -816,24 +816,23 @@ header, and every version writes it. Two use effects that came with 0.94 and
 the one piste follows.
 
 All 37 were recorded in it for 46 seconds, and a small song of 71 cases that
-goes through every effect. The mean went from 0.334 to 0.560. That is low for
-notes that are right, and nearly all of it is in when each starts: the program
-waits for one volume ramp to end before it tells the card of the next, so the
-notes of a row come in one after another, and in DOSBox-X a ramp ends only on
-the next thousandth of a second. With that copied, and the best of four starts,
-the mean is 0.789. With each channel let start by itself, within 6 ms, piste's
-channels account for 0.962 of the songs on average, and for less than 0.9 of
-one. In the small song nearly every fiftieth of a second matches.
+goes through every effect. The program waits for one volume ramp to end before
+it tells the card of the next, so the notes of a row come in one after another,
+and rows with many are late for the timer's next call. The first recordings
+could not show when: DOSBox-X ended a ramp only on the next thousandth of a
+second, and the mean was 0.560. With its mixing set to be sample-accurate the
+same piste came to 0.825 (34 of the songs), and with two things those
+recordings showed, to 0.923 (all 37), 30 songs at 0.9 or more:
 
-That one, 2862bbfb, has a tempo effect on every row, and each starts the timer
-afresh once the program gets to it. What the program itself takes, some 2 ms a
-row in the emulator, is added every time, and piste, which takes it for
-nothing, comes out a quarter of a second ahead after 24 seconds. Past those
-rows it matches as the others do. In two more (923351cb and a8d6a0d6) the same
-2 to 4 ms decide whether a crowded row runs into one call of the timer or two.
-One song, f888b1ae, scores less than before, 0.640 against 0.700: it used to
-drift by 130 ms, which the scoring follows, and now does not, but its channels
-echo each other closely enough for a thousandth of a second to matter.
+- a ramp is over a whole frame of the card's after the one it gets there in;
+- the program takes a while over a row before its first note, about 270,000
+  instructions: 0.9 ms on the fast PC the emulator was set to, and 10 ms when
+  one song was recorded at the speed of a 486. It decides whether a crowded row
+  runs past one call of the timer or two. piste takes 0.9 ms, which is less than
+  most musicians' machines would have.
+
+The lowest, 2862bbfb, has a tempo effect on every row, and each starts the timer
+afresh once the program gets to it, so the least difference adds up.
 
 The small song was played in 0.96 and 0.94 as well, and the same rules hold for
 both, down to the notes that are out of tune, but for three things none of the
@@ -863,8 +862,8 @@ Read only:
 
 What remains:
 
-- how long the program itself took, which depends on the machine, and how long
-  a real card takes to start a note. piste counts the ramps alone;
+- how long the program took on the machine a song was made on, which its file
+  does not say;
 - the emulator's balance, as for UltraTracker;
 - two things read but not copied: a blank pattern whose length is not 64
   comes back as 64 rows, and one whose header names row 255 never ends.

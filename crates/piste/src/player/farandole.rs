@@ -45,6 +45,9 @@ const TIMER: f64 = 1_193_182.0;
 const TIMER_TAKEN: i32 = 1_197_255;
 /// The card's, playing 17 voices: one more than it uses.
 const CARD_RATE: f64 = 44_100.0 * 14.0 / 17.0;
+/// Seconds the program takes over a row before its first note, on a fast PC:
+/// some 270,000 instructions, so ten times this on a 486.
+const ROW: f64 = 0.0009;
 const LOUDEST: i16 = 15;
 /// A vibrato's place starts over from here.
 const CYCLE: u16 = 0x80;
@@ -240,7 +243,8 @@ impl State {
         let from = if self.told && clock.waits { self.to } else { self.level() } & 0xFF0;
         let from = from.max(CLOSED);
         if clock.waits {
-            clock.spent += to.abs_diff(from) as f64 / STOP as f64 / CARD_RATE;
+            // (It is over in the frame after it gets there.)
+            clock.spent += ((to.abs_diff(from) as f64 / STOP as f64).ceil() + 1.0) / CARD_RATE;
         }
         if !self.told {
             self.from = from;
@@ -405,6 +409,7 @@ impl Player {
         self.far.left = self.far.left.saturating_sub(1);
         if reads {
             self.far.left = self.far.calls;
+            self.far.spent += ROW;
             let pattern = far.patterns.get(self.pattern);
             let first = self.row * module.channels;
             for channel in 0..self.channels.len() {
@@ -659,14 +664,16 @@ mod tests {
     fn notes_wait_for_the_ramps_before_them() {
         let mut player = player(&[&[cell(25, 16, 0), cell(25, 16, 0)], &[cell(25, 16, 0)]]);
         tick(&mut player);
-        // Nothing sounded, so only the first's way up is waited for.
-        let up = (0xEE0 - 0x200) as f64 / STOP as f64 / CARD_RATE;
-        assert_eq!(player.voices[0].wait, 0);
-        assert_eq!(player.voices[1].wait, (up * RATE as f64) as u32);
+        // Nothing sounded, so the way down is one frame of the card's each,
+        // and the first's way up is waited for.
+        let up = (((0xEE0 - 0x200) as f64 / STOP as f64).ceil() + 1.0) / CARD_RATE;
+        let frames = |seconds: f64| ((ROW + seconds) * RATE as f64) as u32;
+        assert_eq!(player.voices[0].wait, frames(1.0 / CARD_RATE));
+        assert_eq!(player.voices[1].wait, frames(up + 2.0 / CARD_RATE));
         for _ in 0..4 {
             tick(&mut player);
         }
-        assert_eq!(player.voices[0].wait, (up * RATE as f64) as u32);
+        assert_eq!(player.voices[0].wait, frames(up));
     }
 
     #[test]
@@ -767,7 +774,8 @@ mod tests {
         }
         // Down and up again for all of them: over 40 ms, and the timer has
         // called once in the meantime.
-        let ramps = 32.0 * (0xEE0 - 0x200) as f64 / STOP as f64 / CARD_RATE * RATE as f64;
+        let ramp = ((0xEE0 - 0x200) as f64 / STOP as f64).ceil() + 1.0;
+        let ramps = (ROW + 32.0 * ramp / CARD_RATE) * RATE as f64;
         let (long, next) = (tick(&mut player) as f64, tick(&mut player) as f64);
         assert!((long - ramps).abs() < 2.0, "{long} {ramps}");
         assert!((long + next - 2.0 * call).abs() < 3.0, "{next}");
