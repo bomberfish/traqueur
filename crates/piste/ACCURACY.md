@@ -194,8 +194,8 @@ windows over about the first half minute.
 | PolyTracker 2.03, Gravis Ultrasound | 25 | 0.854 to 0.997 |
 | Composer 669 1.3, Sound Blaster Pro at 21,739 Hz | 26 | 0.863 to 0.996 |
 | DigiTrakker 3.2, Gravis Ultrasound | 53 | 0.588 to 0.999 |
-| UltraTracker 1.5, Gravis Ultrasound | 15 | 0.880 to 0.980 |
-| UltraTracker 1.61, Gravis Ultrasound | 12 | 0.612 to 0.944 |
+| UltraTracker 1.5, Gravis Ultrasound | 13 | 0.896 to 0.989 |
+| UltraTracker 1.61, Gravis Ultrasound | 14 | 0.849 to 0.992 |
 | Farandole Composer 1.00, Gravis Ultrasound | 37 | 0.646 to 0.977 |
 | Imago Orpheus 1.00, Sound Blaster 16 at 44,100 Hz | 9 | 0.770 to 0.995 |
 
@@ -763,18 +763,13 @@ instruction for instruction; 1.5's is another. The same version 3 song scores
 0.98 against 1.5 and 0.54 against 1.6, so piste plays version 4 as 1.6 does
 and the rest as 1.5 does.
 
-Twenty-seven songs were recorded for 46 seconds, 12 of version 4 in 1.61 and
-the rest (four of version 1, two of version 2) in 1.5, and a small one of 63
-cases that goes through every effect, in both. The mean went from 0.309 to
-0.838 for version 4, and from 0.657 to 0.929 for the others. What is left is
-nearly all in when each note starts, up to a thousandth of a second out: a new
-note waits for the last to be ramped down, and in DOSBox-X a ramp ends only on
-the next thousandth. With that copied, and the best of ten starts, the two are
-0.914 and about 0.935. With each channel let start by itself, piste's channels
-account for 0.85 to 0.995 of the 11 songs tried so, all at the same level but
-for the balance below; in two followed without a gap, for 0.99 or more wherever
-no note was starting. In the small song nearly every fiftieth of a second
-matches by itself.
+Twenty-seven songs were recorded for 46 seconds, 14 of version 4 in 1.61 and
+the rest (two of version 1, 11 of version 3) in 1.5, and a small one of 63
+cases that goes through every effect, in both. The recordings were made with
+DOSBox-X's mixing set to be sample-accurate: earlier ones, where a volume ramp
+ended only on the next thousandth of a second, put piste at 0.838 for version 4
+for want of it. Now the mean is 0.939 for version 4 and 0.957 for the others.
+In the small song nearly every fiftieth of a second matches by itself.
 
 Heard in the small song, as well as read. In both versions:
 
@@ -787,12 +782,20 @@ Heard in the small song, as well as read. In both versions:
 - `5xx` plays a sample backwards, or without its loop, and `5xC` lets it out of
   its loop.
 
+In 1.5 a tempo, or a speed of 0, starts the timer afresh when the program comes
+to it. By then it has drawn the row and waited for the last note of each channel
+so far to stop, so the row is that much longer, and songs with a tempo in every
+pattern drifted by 9 ms in 46 seconds without it. The drawing takes 0.75 ms,
+found from the recordings, on the fast PC the emulator was set to; a slower one
+would take longer. This took the 13 songs from 0.933 to 0.957, and one from 0.80
+to 0.95.
+
 And where they differ:
 
 | | 1.5 | 1.6 and 1.61 |
 |---|---|---|
 | A tick | the PC's timer, a whole number of times a second | the card's, in steps of 0.32 ms |
-| A new tempo | at once | a tick later |
+| A new tempo | at once, starting the timer afresh | a tick later |
 | Pitches | whole periods | eight times finer, from a table for each sample |
 | Slides without a number | nothing | the last, up and down sharing it |
 | Fine slides and volumes | the first tick | the second |
@@ -802,8 +805,8 @@ And where they differ:
 
 What remains:
 
-- how long a real card takes to start a note. piste takes the ramp's own
-  length and nothing for the program's own work;
+- how long the program took on the machine a song was made on. piste takes a
+  fast PC's time to draw a row in 1.5, and nothing for the rest of its work;
 - versions 1 and 2. Version 1's volumes are on another scale, and 1.5 has the
   table to convert them; that 1.5's rules are otherwise those of the programs
   that saved them is assumed;

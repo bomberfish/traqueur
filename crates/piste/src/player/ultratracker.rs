@@ -63,6 +63,9 @@ pub(super) const CLOSED: u16 = 0x200;
 /// The loudest there is.
 const LOUDEST: u16 = 0xF70;
 
+/// Seconds version 1.5 takes to draw a row before playing it, on a fast PC.
+const OLD_ROW: f64 = 0.00075;
+
 const FIRST_SPEED: u8 = 6;
 const FIRST_TEMPO: u8 = 125;
 /// Parameters of the speed effect from here on are tempos.
@@ -79,6 +82,8 @@ pub(super) struct Clock {
     broke_to: Option<usize>,
     /// Frames spent on the tick so far, waiting for voices to stop.
     spent: f64,
+    /// ...and up to where a tempo last started the PC's timer afresh.
+    afresh: f64,
     /// Version 1.6's periods, for each sample.
     periods: Arc<Vec<[u16; NOTES]>>,
 }
@@ -140,6 +145,8 @@ pub(super) struct State {
     to: u16,
     age: f32,
     told: bool,
+    /// How long the voice that was playing takes to stop.
+    stopping: f64,
 }
 
 /// Where a volume of the card's is, where it goes and how fast.
@@ -340,10 +347,12 @@ impl Player {
         let row = ultra.patterns.get(self.pattern).and_then(|cells| cells.get(first..first + module.channels)).unwrap_or(&[]);
         let due = |player: &Player, channel: usize| player.channels[channel].ultra.row_delay == tick;
 
-        self.ultra.spent = 0.0;
-        let mut longest: f64 = 0.0;
+        // (Version 1.5 draws a row before it plays it.)
+        let drawn = if new || tick != 0 { 0.0 } else { OLD_ROW * self.rate as f64 };
+        (self.ultra.spent, self.ultra.afresh) = (drawn, 0.0);
         for channel in 0..channels {
-            self.channels[channel].ultra.told = false;
+            let now = &mut self.channels[channel].ultra;
+            (now.told, now.stopping) = (false, 0.0);
             if !due(self, channel) {
                 continue;
             }
@@ -353,15 +362,16 @@ impl Player {
                 now.note = now.cell.note;
             }
             if now.cell.strikes() {
-                longest = longest.max(self.ultra_stop(module, channel, new));
+                self.channels[channel].ultra.stopping = self.ultra_stop(module, channel, new);
             }
         }
-        // (All are told to stop before it waits for any.)
-        self.ultra.spent = longest;
+        // All are told to stop before it waits for any.
         // (A delay found on the way counts from the row after, or later in
         // this one.)
         let reads: Vec<bool> = (0..channels).map(|channel| due(self, channel)).collect();
         for channel in (0..channels).filter(|&channel| reads[channel]) {
+            // It waits for each channel's as it comes to it.
+            self.ultra.spent = self.ultra.spent.max(drawn + self.channels[channel].ultra.stopping);
             self.ultra_read(ultra, channel, new);
         }
         for channel in 0..channels {
@@ -395,9 +405,10 @@ impl Player {
         self.poly_wait();
 
         // The card's timer has begun on the next tick by the time a tempo is
-        // read; the PC's begins afresh.
+        // read; the PC's begins afresh there and then.
         let tempo = if new { std::mem::replace(&mut self.ultra.timer, self.tempo) } else { self.tempo };
-        let exact = tick_length(new, tempo) * self.rate as f64 / self.tempo_factor + self.ultra.carry;
+        let late = if new { 0.0 } else { self.ultra.afresh };
+        let exact = tick_length(new, tempo) * self.rate as f64 / self.tempo_factor + late + self.ultra.carry;
         let whole = exact.floor().max(1.0);
         self.ultra.carry = exact - whole;
         self.seconds += whole / self.rate as f64 * self.tempo_factor;
@@ -426,7 +437,8 @@ impl Player {
         (now.from, now.to, now.age) = (end, end, 0.0);
         self.voices[channel].wait = self.ultra.spent as u32;
         self.displace(module, channel);
-        far / STOP as f64 / self.ultra_card_rate() * self.rate as f64
+        // (It is over in the frame after it gets there.)
+        ((far / STOP as f64).ceil() + 1.0) / self.ultra_card_rate() * self.rate as f64
     }
 
     /// A note's period. (`None` where the program has no more of them.)
@@ -484,10 +496,12 @@ impl Player {
                 self.speed = parameter as u32;
             } else {
                 self.tempo = parameter as u32;
+                self.ultra.afresh = self.ultra.spent;
             }
         }
         if self.speed == 0 {
             (self.speed, self.tempo) = (FIRST_SPEED as u32, FIRST_TEMPO as u32);
+            self.ultra.afresh = self.ultra.spent;
         }
         for parameter in cell.with(0xB) {
             now.pan = parameter & 15;
@@ -1012,7 +1026,25 @@ mod tests {
             assert!(lengths.iter().zip(expected).all(|(length, expected)| (length - expected).abs() < 3e-5), "{lengths:?}");
         };
         near(lengths(4), [0.02016, 0.01024, 0.01024]);
-        near(lengths(3), [0.01, 0.01, 0.01]);
+        // (Version 1.5's row with a tempo is as much longer as it took to
+        // come to it.)
+        near(lengths(3), [0.01 + OLD_ROW, 0.01, 0.01]);
+    }
+
+    #[test]
+    fn a_tempo_in_1_5_waits_for_the_voices_up_to_it() {
+        let length = |tempo_first: bool| {
+            let (note, tempo) = (cell(C2, 0, 0, 0), cell(0, 0x0F, 125, 0));
+            let mut second = [note, tempo];
+            if tempo_first {
+                second.swap(0, 1);
+            }
+            let mut player = player(3, &[&[note, note], &second]);
+            (0..6).for_each(|_| { player.next_tick(); });
+            player.next_tick() as f64 / RATE as f64
+        };
+        assert!((length(true) - 0.02 - OLD_ROW).abs() < 3e-5, "{}", length(true));
+        assert!(length(false) > length(true) + 5e-4, "{}", length(false));
     }
 
     #[test]
