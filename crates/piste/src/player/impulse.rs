@@ -104,6 +104,9 @@ impl Player {
         self.channels[channel].tremor_muted = false;
         self.channels[channel].column_stopped = false;
         self.channels[channel].left_volume = self.channels[channel].volume;
+        if cell.note != NOTE_NONE {
+            self.channels[channel].written_note = cell.note;
+        }
         // `Lxy` does nothing at all where nothing sounds, not even play the
         // note beside it, though that is remembered.
         if cell.effect == 12 && exactly(module) && !self.sounding(channel) {
@@ -204,7 +207,8 @@ impl Player {
             let state = &self.channels[channel];
             let mut differs = if instruments { state.instrument != number } else { state.sample_number != number };
             if exactly(module) && !glide {
-                differs |= state.sounding_note != state.asked_note;
+                differs |= state.sounding_note != state.asked_note
+                    || (instruments && state.sounding_instrument != number);
             }
             // ("Compatible Gxx" starts the instrument over whichever it is.)
             differs |= exactly(module) && glide && instruments && module.compatible_gxx;
@@ -237,6 +241,78 @@ impl Player {
             if !module.old_effects {
                 number = 0;
             }
+        }
+
+        // Beside a glide after a note-off, a number names a sample as well as
+        // an instrument, and the glide goes to them; the note-off comes
+        // again below.
+        let after = self.channels[channel].written_note;
+        if exactly(module) && instruments && playing && glide && cell.instrument != 0 && after > NOTE_MAX {
+            let named = cell.instrument as usize;
+            let state = &mut self.channels[channel];
+            let other = !module.compatible_gxx && state.sample_number != named;
+            if module.compatible_gxx || other || state.sounding_instrument != named {
+                if let (true, Some(sample)) = (other, module.samples.get(named - 1)) {
+                    state.sample_number = named;
+                    state.sample = named - 1;
+                    state.c5_speed = sample.c5_speed;
+                    let prepared = &song.waves[named - 1];
+                    let voice = &mut self.voices[channel];
+                    voice.sample = named - 1;
+                    voice.active = !prepared.main.is_empty();
+                    voice.in_sustain = prepared.sustain.is_some();
+                    voice.layout = crate::wave::Layout::Forwards;
+                    voice.cursor.position = 0;
+                    voice.vibrato_depth = 0;
+                }
+                if let Some((pan, surround)) = self.channels[channel].restore_pan.take() {
+                    self.channels[channel].pan = pan;
+                    self.channels[channel].surround = surround;
+                }
+                self.start_instrument(module, channel, named);
+                let data = module.samples.get(self.channels[channel].sample);
+                self.default_pan(module, channel, module.instruments.get(named - 1), data);
+                self.channels[channel].instrument = named;
+                self.voices[channel].instrument = named;
+                self.voices[channel].level_instrument = None;
+            }
+            let data = module.samples.get(self.channels[channel].sample);
+            self.channels[channel].volume = data.map_or(0, |sample| sample.volume as i32);
+            note = NOTE_NONE;
+            number = 0;
+            if cell.note != NOTE_NONE {
+                self.channels[channel].asked_note = NOTE_NONE;
+                self.channels[channel].pattern_note = NOTE_NONE;
+            }
+        }
+        // "Old effects": a number beside a note-off, or on its own after one,
+        // starts the instrument over under the sample that sounds.
+        let named = cell.instrument as usize;
+        if exactly(module)
+            && instruments
+            && module.old_effects
+            && playing
+            && !glide
+            && named != 0
+            && (note == NOTE_NONE || note == NOTE_OFF)
+            && self.channels[channel].written_note == NOTE_OFF
+        {
+            if cell.note == NOTE_OFF {
+                self.voices[channel].release(song, module);
+                self.channels[channel].asked_note = NOTE_NONE;
+                self.channels[channel].pattern_note = NOTE_NONE;
+            }
+            if let Some((pan, surround)) = self.channels[channel].restore_pan.take() {
+                self.channels[channel].pan = pan;
+                self.channels[channel].surround = surround;
+            }
+            self.start_instrument(module, channel, named);
+            self.default_pan(module, channel, module.instruments.get(named - 1), module.samples.get(named - 1));
+            let voice = &mut self.voices[channel];
+            voice.level_instrument = voice.level_instrument.or(Some(voice.instrument));
+            voice.instrument = named;
+            note = NOTE_NONE;
+            number = 0;
         }
 
         let asked_before = self.channels[channel].asked_note;
@@ -335,8 +411,14 @@ impl Player {
             }
             self.change_note(song, channel, note, glide, playing);
         } else if glide && playing && instruments && exactly(module) {
-            // With instruments, a glide aims at the last note every time.
-            self.aim_at_note(module, channel);
+            // With instruments, a glide aims at the last note every time,
+            // and a note-off or cut comes again.
+            match self.channels[channel].written_note {
+                NOTE_OFF => self.voices[channel].release(song, module),
+                NOTE_CUT => self.voices[channel].cut(),
+                written if written > NOTE_MAX => self.voices[channel].fading = true,
+                _ => self.aim_at_note(module, channel),
+            }
         }
 
         if matches!(fx, Fx::Offset(_)) || cell.vol_cmd == VolCmd::Offset {
@@ -371,10 +453,14 @@ impl Player {
         if cell.instrument != 0 {
             state.seen_instrument = cell.instrument as usize;
         }
+        if glide && playing && cell.instrument != 0 && !module.compatible_gxx {
+            state.sounding_instrument = cell.instrument as usize;
+        }
         let raw = state.asked_note;
         if !(glide && playing) {
             if is_note(note) {
                 state.sounding_note = raw;
+                state.sounding_instrument = state.seen_instrument;
             }
         } else if instruments || cell.note != NOTE_NONE {
             let named = module.instruments.get(state.seen_instrument.wrapping_sub(1));
@@ -856,6 +942,7 @@ impl Player {
             voice.dying = false;
             voice.stopping = false;
             voice.fresh = true;
+            voice.level_instrument = None;
             voice.channel = channel;
             voice.sample = sample - 1;
             voice.instrument = state.instrument;
@@ -1327,8 +1414,9 @@ impl Player {
         };
         let volume = state.volume + now;
         state.volume = volume.clamp(0, 64);
-        // Past either end the slide stops, and a glide with it.
-        state.slide_runs &= volume == state.volume || matches!(fx, Fx::VibratoVol(_));
+        // Past either end the slide stops, and a glide with it. (A fine
+        // one does not.)
+        state.slide_runs &= volume == state.volume || (up != 0 && down != 0) || matches!(fx, Fx::VibratoVol(_));
     }
 
     /// A slide in the effect column beside a vibrato in the volume column
@@ -1385,6 +1473,9 @@ impl Player {
         if !definition.pitch_envelope.carry {
             voice.pitch_envelope = EnvelopeCursor::default();
         }
+        let state = &mut self.channels[channel];
+        state.cutoff = definition.cutoff.unwrap_or(state.cutoff);
+        state.resonance = definition.resonance.unwrap_or(state.resonance);
         voice.volume_envelope_on = definition.volume_envelope.enabled;
         voice.panning_envelope_on = definition.panning_envelope.enabled;
         voice.pitch_envelope_on = definition.pitch_envelope.enabled;

@@ -65,8 +65,9 @@ linear and Amiga slides, "old effects", "compatible Gxx", envelopes,
 automatic vibrato and new-note actions. For each effect alone every tick
 agrees, but for a stray one among the Amiga slides, and so it does in most
 songs of all of them mixed, new-note actions included; the rest are above
-92%, except that with instruments under "old effects" some go as low as
-70%.
+94%, but for one song of notes and instruments alone under "old effects"
+(60%), and `Lxy` with instruments under "compatible Gxx", which goes as
+low as 86%.
 
 st3play itself is corrected in one place: for notes above 65535 Hz it
 works out the pitch in signed arithmetic that overflows, and some of them

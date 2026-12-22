@@ -155,6 +155,11 @@ struct Channel {
     /// Impulse Tracker: the note that sounds as it is remembered, after a
     /// glide the one the instrument's keymap gave.
     sounding_note: u8,
+    /// ...and its instrument number, which "compatible Gxx" leaves.
+    sounding_instrument: usize,
+    /// Impulse Tracker: the last note in the pattern, a note-off or cut
+    /// included.
+    written_note: u8,
     /// Impulse Tracker: this row's glide goes to another instrument or
     /// sample, whose panning and envelopes it takes up.
     glide_changes: bool,
@@ -3964,6 +3969,33 @@ mod tests {
         };
         assert_eq!(position(1), 8);
         assert_eq!(position(2), 2);
+    }
+
+    #[test]
+    fn impulse_tracker_old_effects_start_an_instrument_over_after_a_note_off() {
+        use crate::module::{Envelope, EnvelopePoint, Instrument};
+        let position = |old_effects: bool| {
+            let off = Cell { note: NOTE_OFF, ..Cell::default() };
+            let number = Cell { instrument: 1, ..Cell::default() };
+            let mut module = module(Format::It, vec![note(61), off, number]);
+            module.use_instruments = true;
+            module.old_effects = old_effects;
+            let envelope = Envelope {
+                enabled: true,
+                points: vec![EnvelopePoint { tick: 0, value: 64 }, EnvelopePoint { tick: 99, value: 10 }],
+                ..Envelope::default()
+            };
+            let mut instrument = Instrument { volume_envelope: envelope, ..Instrument::default() };
+            for (key, entry) in instrument.keymap.iter_mut().enumerate() {
+                *entry = (key as u8 + 1, 1);
+            }
+            module.instruments = vec![instrument];
+            let mut player = Player::new(Song::new(module), 48_000);
+            run(&mut player, 14);
+            player.voices[0].volume_envelope.tick
+        };
+        assert_eq!(position(true), 2);
+        assert_eq!(position(false), 14);
     }
 
     #[test]
