@@ -378,6 +378,8 @@ pub fn load(data: &[u8]) -> Result<Module> {
             (0..=0x01FF, Quirk::BreakBeatsLoop),
             (0..=0x0206, Quirk::NoTempoSlides),
             (0x0208..=0x0208, Quirk::OldEffectsPartMemories),
+            (0..=0x0207, Quirk::NoteOffHoldsGlide),
+            (0..=0x0208, Quirk::ImpulseTracker208),
             (0..=0x0209, Quirk::ImpulseTracker209),
             (0..=0x0211, Quirk::ImpulseTracker211),
             (0x0212..=0x0212, Quirk::InstrumentPansFirst),

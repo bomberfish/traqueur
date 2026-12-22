@@ -265,6 +265,8 @@ a small song in the version named, recorded, and compared with piste:
 | up to 2.11 | `Wxy` with both digits slides down; with old effects, an instrument's panning goes before its sample's | 2.11 |
 | up to 2.09 | a finished pattern loop keeps its start | 2.09 |
 | 2.08 | "old effects" also gives `Gxx` its own memory | 2.08 |
+| up to 2.08 | samples' own panning is ignored, and a note-off beside `Hxy` starts the wave over as a note does | 2.08 |
+| up to 2.07 | a glide beside a note-off or cut waits for its next row | 2.07 |
 | up to 2.06 | `T` below 33 does nothing, and `T00` recalls nothing | not recorded |
 | 1.x | a break to the right of a loop wins; before 1.04 all channels share one loop | see below |
 
@@ -273,9 +275,8 @@ row at every tick for versions 1.00 to 2.10: piste has every one right. In
 2.09 itself a song with two loop ends after one start repeats for ever; piste
 plays the same rows, and ends the song there. Versions before 2.07 would not
 play the test songs, so the rule for `T` rests on the program alone.
-Other differences that were read and not taken over, for want of a recording:
-sample panning before 2.09, vibrato beside note-offs before 2.09, note-offs
-beside glides before 2.08, and tremor in 2.00.
+So
+does tremor in 2.00, which was read and not taken over.
 
 In its usual mixing mode Impulse Tracker has 128 levels of volume for a voice,
 and the measured levels show it. Its 32-bit modes have 32,768, as piste and

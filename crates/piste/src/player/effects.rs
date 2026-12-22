@@ -441,7 +441,13 @@ impl Player {
             Fx::TonePortaVol(p) if format == Format::It => Fx::TonePortaVol(recall(&mut state.mem_vol_slide, p)),
             other => other,
         };
-        if format == Format::It && !matches!(fx, Fx::PortaUp(_) | Fx::PortaDown(_) | Fx::TonePorta(_) | Fx::TonePortaVol(_)) {
+        let held = state.cell.note > crate::module::NOTE_MAX && quirks.has(Quirk::NoteOffHoldsGlide);
+        let fx = match fx {
+            Fx::TonePorta(_) if held => Fx::None,
+            Fx::TonePortaVol(p) if held => Fx::VolSlide(p),
+            other => other,
+        };
+        if format == Format::It && !held && !matches!(fx, Fx::PortaUp(_) | Fx::PortaDown(_) | Fx::TonePorta(_) | Fx::TonePortaVol(_)) {
             super::impulse::slide_memories(state, fx, parted, quirks.has(Quirk::ImpulseTracker214));
         }
         if format == Format::It {

@@ -176,6 +176,12 @@ pub enum Quirk {
     /// Impulse Tracker up to 2.09: a pattern loop that has finished keeps
     /// its start.
     ImpulseTracker209,
+    /// Impulse Tracker up to 2.07: a glide beside a note-off or cut waits
+    /// for its next row.
+    NoteOffHoldsGlide,
+    /// Impulse Tracker up to 2.08: samples' own panning counts for nothing,
+    /// and a note-off beside a vibrato starts its wave over as a note does.
+    ImpulseTracker208,
     /// Impulse Tracker 2.08: the "old effects" switch is also the one that
     /// gives `Gxx` a memory of its own.
     OldEffectsPartMemories,
@@ -203,7 +209,7 @@ pub enum Quirk {
 }
 
 impl Quirk {
-    pub const ALL: [Quirk; 55] = [
+    pub const ALL: [Quirk; 57] = [
         Quirk::VblankTiming,
         Quirk::VblankSuspect,
         Quirk::TempoOnSecondTick,
@@ -252,6 +258,8 @@ impl Quirk {
         Quirk::InstrumentPansFirst,
         Quirk::ImpulseTracker211,
         Quirk::ImpulseTracker209,
+        Quirk::NoteOffHoldsGlide,
+        Quirk::ImpulseTracker208,
         Quirk::OldEffectsPartMemories,
         Quirk::BreakBeatsLoop,
         Quirk::SharedLoop,
@@ -312,6 +320,8 @@ impl Quirk {
             Quirk::InstrumentPansFirst => "instrument panning before sample panning",
             Quirk::ImpulseTracker211 => "effects as before version 2.12",
             Quirk::ImpulseTracker209 => "pattern loops as before version 2.10",
+            Quirk::NoteOffHoldsGlide => "note-offs hold glides for a row",
+            Quirk::ImpulseTracker208 => "effects as before version 2.09",
             Quirk::OldEffectsPartMemories => "old effects part the slide memories",
             Quirk::BreakBeatsLoop => "a break goes before a loop on its left",
             Quirk::SharedLoop => "one pattern loop for all channels",

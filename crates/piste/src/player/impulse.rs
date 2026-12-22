@@ -177,7 +177,8 @@ impl Player {
         let glide = matches!(fx, Fx::TonePorta(_) | Fx::TonePortaVol(_)) || cell.vol_cmd == VolCmd::TonePorta;
         let mut note = cell.note;
         let mut number = cell.instrument as usize;
-        if exactly(module) && (matches!(fx, Fx::Vibrato(_)) && is_note(note) || matches!(fx, Fx::FineVibrato(_)) && note != NOTE_NONE) {
+        let starts = is_note(note) || (note != NOTE_NONE && self.quirks.has(Quirk::ImpulseTracker208));
+        if exactly(module) && (matches!(fx, Fx::Vibrato(_)) && starts || matches!(fx, Fx::FineVibrato(_)) && note != NOTE_NONE) {
             // Only a note beside a vibrato starts its wave over.
             self.channels[channel].vibrato_position = 0;
             self.channels[channel].vibrato_last = 0;
@@ -1137,7 +1138,7 @@ impl Player {
     /// the channel's own panning returns; without instruments, Impulse
     /// Tracker makes it the channel's own.
     fn default_pan(&mut self, module: &Module, channel: usize, instrument: Option<&Instrument>, sample: Option<&Sample>) {
-        let samples = sample.and_then(|sample| sample.panning);
+        let samples = sample.and_then(|sample| sample.panning).filter(|_| !self.quirks.has(Quirk::ImpulseTracker208));
         let instruments = instrument.and_then(|instrument| instrument.default_pan);
         // (Which goes first went back and forth.)
         let named = self.channels[channel].cell.instrument != 0;

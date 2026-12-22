@@ -5017,6 +5017,25 @@ mod tests {
         assert_eq!(place(None, both.clone(), 3), (0, 0));
         assert_eq!(place(Some(Quirk::SharedLoop), both, 3), (0, 1));
 
+        // A note-off beside a vibrato.
+        let wave = |quirk| {
+            let cells = vec![note(61), fx(8, 0x4F), Cell { note: NOTE_OFF, ..fx(8, 0x4F) }];
+            play(quirk, cells, 13, |_| ()).channels[0].vibrato_position
+        };
+        assert!(wave(Some(Quirk::ImpulseTracker208)) < wave(None));
+
+        // A glide beside a note-off.
+        let glides = |quirk| {
+            let cells = vec![note(61), Cell { note: 73, ..fx(7, 1) }, Cell { note: NOTE_OFF, ..fx(7, 0) }, fx(7, 0)];
+            let mut player = play(quirk, cells, 12, |_| ());
+            [6, 6].map(|ticks| {
+                let from = player.channels[0].period;
+                run(&mut player, ticks);
+                player.channels[0].period != from
+            })
+        };
+        assert_eq!((glides(None), glides(Some(Quirk::NoteOffHoldsGlide))), ([true, true], [false, true]));
+
         // `T14` slides from 125 or is nothing at all.
         let tempo = |quirk| play(quirk, vec![fx(20, 0x14)], 6, |_| ()).tempo();
         assert_eq!((tempo(None), tempo(Some(Quirk::NoTempoSlides))), (145, 125));
@@ -5044,6 +5063,8 @@ mod tests {
             (Some(Quirk::ImpulseTracker211), &unnamed, true, true, true),
             (Some(Quirk::InstrumentPansFirst), &named, true, false, false),
             (Some(Quirk::InstrumentPansFirst), &named, false, false, false),
+            (Some(Quirk::ImpulseTracker208), &named, true, false, false),
+            (Some(Quirk::ImpulseTracker208), &named, false, false, false),
             (None, &named, false, false, true),
         ] {
             assert_eq!(pan(quirk, cells.clone(), instruments, old_effects), left, "{quirk:?} {instruments} {old_effects}");
