@@ -623,7 +623,6 @@ too.
 
 What remains:
 
-- a stopped voice holds its last value, as a step in the output. piste ends it;
 - sounds a card with less memory would have had to leave out.
 
 ### Composer 669
@@ -767,8 +766,20 @@ the rest (two of version 1, 11 of version 3) in 1.5, and a small one of 63
 cases that goes through every effect, in both. The recordings were made with
 DOSBox-X's mixing set to be sample-accurate: earlier ones, where a volume ramp
 ended only on the next thousandth of a second, put piste at 0.838 for version 4
-for want of it. Now the mean is 0.939 for version 4 and 0.957 for the others.
+for want of it. Now the mean is 0.945 for version 4 and 0.957 for the others.
 In the small song nearly every fiftieth of a second matches by itself.
+
+A sample that runs out leaves its last value in the output, at the voice's
+volume, until the channel's next note. That is the card's doing: "all voices are
+being summed in to the final output, even if they are not running", says
+Gravis's own manual, and a program has to turn a voice down to be rid of it.
+UltraTracker, PolyTracker and DigiTrakker do not, so samples that end away from
+zero leave steps, which are heard as thumps. In the five UltraTracker songs
+recorded where it matters most, what is slower than 30 Hz now matches the
+recording at 0.93 to 0.99, from 0.12 to 0.69 without it, and one went from 0.859
+to 0.945 as a whole. In the DigiTrakker song it went from 0.59 to 0.94, and in
+two of PolyTracker's from 0.84 and 0.95 to 0.93 and 0.99. (A card's output lets a steady level fade away. piste keeps it, as the
+listener's own sound card does the same.)
 
 Heard in the small song, as well as read. In both versions:
 
@@ -811,9 +822,8 @@ What remains:
   that saved them is assumed;
 - the emulator's balance, which takes twice as much off the far side as the
   card's is said to. piste keeps to the latter, as for Scream Tracker 3;
-- three things read but not copied: a voice that has stopped holds its last
-  value, a break past row 63 plays what lies after the pattern, and `E90`
-  before any other number stops the program.
+- two things read but not copied: a break past row 63 plays what lies after the
+  pattern, and `E90` before any other number stops the program.
 
 ### Farandole Composer
 

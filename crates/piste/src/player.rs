@@ -289,6 +289,13 @@ fn own_way(module: &Module) -> bool {
         || orpheus::made(module)
 }
 
+/// Whether a sample that has run out leaves its last value in the output until
+/// the next note. A Gravis Ultrasound adds in every voice, playing or not, and
+/// these programs leave theirs where they end.
+pub(crate) fn rests(module: &Module) -> bool {
+    ultratracker::made(module) || polytracker::made(module) || digitrakker::made(module)
+}
+
 /// Whether any of a module's effects play samples backwards, so that its
 /// samples need backwards layouts.
 pub(crate) fn plays_backwards(module: &Module) -> bool {
@@ -882,9 +889,15 @@ impl Player {
         self.ended
     }
 
+    /// Whether a voice's sample has run out, though the voice goes on.
+    fn is_over(&self, voice: &Voice) -> bool {
+        let wave = self.song.waves.get(voice.sample).map(|prepared| prepared.wave(voice.in_sustain, voice.layout));
+        voice.resting() || wave.is_some_and(|wave| wave.rests && wave.is_past((voice.cursor.position >> FRAC_BITS) as u32))
+    }
+
     /// Voices sounding now.
     pub fn active_voices(&self) -> usize {
-        self.voices.iter().filter(|voice| voice.active && !voice.resting() && !voice.gains.is_silent()).count()
+        self.voices.iter().filter(|voice| voice.active && !self.is_over(voice) && !voice.gains.is_silent()).count()
     }
 
     /// A channel's current left and right level, 0.0..=1.0.
@@ -896,7 +909,7 @@ impl Player {
     /// AdLib chip's.)
     pub fn voices_sounding(&self) -> impl Iterator<Item = Sounding> + '_ {
         let rate = self.rate as f64 / (1u64 << FRAC_BITS) as f64;
-        self.voices.iter().filter(|voice| voice.active && !voice.dying && !voice.resting()).filter_map(move |voice| {
+        self.voices.iter().filter(|voice| voice.active && !voice.dying && !self.is_over(voice)).filter_map(move |voice| {
             let level = voice.gains.target_left.abs() + voice.gains.target_right.abs();
             (level > 0.0 && voice.cursor.increment > 0).then_some(Sounding {
                 channel: voice.channel,
@@ -3401,7 +3414,9 @@ impl Player {
             }
             if voice.foreground {
                 if let Some(state) = self.channels.get_mut(voice.channel) {
-                    state.level = [level * pan_left, level * pan_right];
+                    let wave = song.waves.get(voice.sample).map(|prepared| prepared.wave(voice.in_sustain, voice.layout));
+                    let over = wave.is_some_and(|wave| wave.rests && wave.is_past((voice.cursor.position >> FRAC_BITS) as u32));
+                    state.level = if over { [0.0; 2] } else { [level * pan_left, level * pan_right] };
                 }
             }
 

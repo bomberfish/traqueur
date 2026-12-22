@@ -50,6 +50,7 @@ impl Song {
         // Backwards layouts, for songs with effects that play backwards.
         let backwards = crate::player::plays_backwards(&module);
         let held = module.ultratracker.is_some();
+        let rests = crate::player::rests(&module);
         if module.amiga {
             crate::paula::prepare();
         }
@@ -68,7 +69,11 @@ impl Song {
                 let (frames, loop_) = (sample.data.len() as u32, sample.loop_);
                 let lead = tails && sample.right.is_empty() && loop_.is_active() && loop_.start == 0 && loop_.end < frames;
                 if !lead {
-                    return Prepared::take_with(sample, turn, backwards, held);
+                    let mut prepared = Prepared::take_with(sample, turn, backwards, held);
+                    if rests {
+                        prepared.rest();
+                    }
+                    return prepared;
                 }
                 sample.data.extend_from_within(..loop_.end as usize);
                 sample.loop_ = Loop { start: frames, end: frames + loop_.end, ..loop_ };
@@ -113,8 +118,10 @@ impl Song {
     pub fn sample_wave(&self, sample: usize) -> Option<(&[i16], Option<usize>)> {
         let prepared = self.waves.get(sample)?;
         let wave = prepared.sustain.as_ref().unwrap_or(&prepared.main);
-        let frames = wave.data.get(GUARD_BEFORE..GUARD_BEFORE + wave.end as usize)?;
-        Some((frames, (wave.loop_end > wave.loop_start).then_some(wave.loop_start as usize)))
+        // (One that rests on its last value has no loop to speak of.)
+        let end = if wave.rests { wave.loop_start } else { wave.end };
+        let frames = wave.data.get(GUARD_BEFORE..GUARD_BEFORE + end as usize)?;
+        Some((frames, (wave.loops() && !wave.rests).then_some(wave.loop_start as usize)))
     }
 
     /// How long the song plays before it ends or returns to a row it has

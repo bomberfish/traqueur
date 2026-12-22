@@ -14,6 +14,8 @@ use crate::module::{Loop, LoopKind, Sample};
 pub(crate) const GUARD_BEFORE: usize = 4;
 /// Frames kept after the last playable frame.
 pub(crate) const GUARD_AFTER: usize = 8;
+/// Frames of its last value that a sample which rests on it goes round.
+const REST: u32 = 64;
 
 /// One playable layout of a sample.
 #[derive(Clone, Debug, Default)]
@@ -28,6 +30,8 @@ pub(crate) struct Wave {
     /// The loop, in playable frames; `loop_end == 0` when there is none.
     pub loop_start: u32,
     pub loop_end: u32,
+    /// The loop is only the last value, over and over: see [`Prepared::rest`].
+    pub rests: bool,
 }
 
 impl Wave {
@@ -41,6 +45,28 @@ impl Wave {
 
     pub fn is_stereo(&self) -> bool {
         !self.right.is_empty()
+    }
+
+    /// Has a sample without a loop go on at its last value instead of
+    /// ending: a loop of nothing else.
+    fn rest(&mut self) {
+        if self.loops() || self.is_empty() {
+            return;
+        }
+        let end = GUARD_BEFORE + self.end as usize;
+        for data in [&mut self.data, &mut self.right].into_iter().filter(|data| data.len() >= end) {
+            data.truncate(end);
+            let last = data[end - 1];
+            data.extend(std::iter::repeat_n(last, REST as usize + GUARD_AFTER));
+        }
+        (self.loop_start, self.loop_end) = (self.end, self.end + REST);
+        self.end = self.loop_end;
+        self.rests = true;
+    }
+
+    /// Whether a frame is past the last of a sample that does not loop.
+    pub fn is_past(&self, frame: u32) -> bool {
+        if self.rests { frame >= self.loop_start } else { !self.loops() && frame >= self.end }
     }
 
     /// Lays out a sample's channels with `loop_` applied.
@@ -71,7 +97,7 @@ impl Wave {
             data.extend(std::iter::repeat_n(first, GUARD_BEFORE));
             data.extend_from_slice(frames);
             data.extend(std::iter::repeat_n(0, GUARD_AFTER));
-            return Wave { data, right: Vec::new(), end: length, loop_start: 0, loop_end: 0 };
+            return Wave { data, end: length, ..Wave::default() };
         }
 
         // The loop as it plays, as a forward run of frames.
@@ -106,7 +132,7 @@ impl Wave {
         for index in 0..GUARD_AFTER {
             data.push(unrolled[index % loop_len]);
         }
-        Wave { data, right: Vec::new(), end: start + loop_len as u32, loop_start: start, loop_end: start + loop_len as u32 }
+        Wave { data, right: Vec::new(), end: start + loop_len as u32, loop_start: start, loop_end: start + loop_len as u32, rests: false }
     }
 
     /// Impulse Tracker's ping-pong loop, frame for frame as its mixers
@@ -142,7 +168,7 @@ impl Wave {
         }
         let loop_start = end;
         let loop_end = end + cycle.len() as u32;
-        Wave { data, right: Vec::new(), end: loop_end, loop_start, loop_end }
+        Wave { data, right: Vec::new(), end: loop_end, loop_start, loop_end, rests: false }
     }
 
     /// For a position in an unrolled ping-pong loop laid out with `turn`,
@@ -299,6 +325,16 @@ impl Prepared {
         }
     }
 
+    /// Has the sample rest on its last value where it would end, as a Gravis
+    /// Ultrasound's voices do.
+    pub fn rest(&mut self) {
+        self.main.rest();
+        if let Some(reversed) = &mut self.reversed {
+            reversed.whole.rest();
+            reversed.looped.rest();
+        }
+    }
+
     /// The layout a voice reads: `main`, `sustain` while that is held, or
     /// a backwards one (`main` if the song has none).
     pub fn wave(&self, in_sustain: bool, layout: Layout) -> &Wave {
@@ -371,7 +407,7 @@ impl Prepared {
             original = fixed(end).saturating_sub(position - fixed(end)).max(fixed(start));
             backwards = true;
         }
-        if !self.main.loops() {
+        if !self.main.loops() || self.main.rests {
             return original;
         }
 

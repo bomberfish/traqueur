@@ -665,8 +665,8 @@ impl Player {
         } else {
             let wave = &prepared.main;
             match start.checked_sub(wave.loop_end) {
+                _ if wave.is_past(start) => return,
                 Some(past) if wave.loops() => wave.loop_start + past % (wave.loop_end - wave.loop_start),
-                _ if !wave.loops() && start >= wave.end => return,
                 _ => start,
             }
         };

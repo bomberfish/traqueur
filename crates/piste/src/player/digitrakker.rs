@@ -952,7 +952,7 @@ impl Player {
         let frame = state.dt.offset >> sample.bits16 as u32;
         let in_sustain = prepared.sustain.is_some() && state.dt.looping;
         let wave = prepared.wave(in_sustain, Layout::default());
-        if song.sample_frames(index) == 0 || (!wave.loops() && frame >= wave.end) {
+        if song.sample_frames(index) == 0 || wave.is_past(frame) {
             return;
         }
         let mut voice = Voice {

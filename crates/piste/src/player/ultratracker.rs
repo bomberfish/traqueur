@@ -767,8 +767,8 @@ impl Player {
         };
         let wave = prepared.wave(in_sustain, layout);
         let position = match start.checked_sub(wave.loop_end) {
+            _ if wave.is_past(start) => return,
             Some(past) if wave.loops() => wave.loop_start + past % (wave.loop_end - wave.loop_start),
-            _ if !wave.loops() && start >= wave.end => return,
             _ => start,
         };
         let mut voice = Voice {
@@ -1151,7 +1151,11 @@ mod tests {
         for _ in 0..600 {
             player.skip_tick();
         }
-        assert!(!player.voices[0].active);
+        // Past the sample's end the card holds its last value.
+        assert_eq!((player.voices[0].active, player.active_voices(), player.channel_level(0)), (true, 0, [0.0; 2]));
+        let (mut left, mut right) = ([0.0; 64], [0.0; 64]);
+        player.render(&mut left, &mut right, None);
+        assert!(left[0] > 0.01 && left.iter().all(|value| (value - left[0]).abs() < 1e-5), "{left:?}");
     }
 
     #[test]
