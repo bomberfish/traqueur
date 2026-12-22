@@ -360,6 +360,11 @@ impl Player {
             }
         }
 
+        let own_scream = super::screamtracker::made(module);
+        if own_scream {
+            state.scream.row(cell.effect);
+        }
+
         // Each effect's own memory.
         let classic_no_memory = quirks.has(Quirk::NoSlideMemory);
         let fx = match fx {
@@ -371,6 +376,10 @@ impl Player {
             Fx::PortaUp(p) if !classic_no_memory => Fx::PortaUp(recall(&mut state.mem_porta_up, p)),
             Fx::PortaDown(p) if !classic_no_memory => Fx::PortaDown(recall(&mut state.mem_porta_down, p)),
             Fx::TonePorta(p) => Fx::TonePorta(recall(&mut state.mem_tone_porta, p)),
+            Fx::Vibrato(p) | Fx::FineVibrato(p) if own_scream => {
+                state.scream.vibrato_memory(p);
+                fx
+            }
             Fx::Vibrato(p) | Fx::FineVibrato(p) => {
                 if p >> 4 != 0 {
                     state.vibrato_speed = p >> 4;
@@ -727,7 +736,7 @@ impl Player {
                 }
             }
             // (Scream Tracker counts down from it, and 0 is no count.)
-            Fx::NoteCut(0) if format == Format::S3m && self.quirks.has(Quirk::St3PeriodLimits) => {}
+            Fx::NoteCut(0) if format == Format::S3m => {}
             Fx::NoteCut(0) if format != Format::It => state.volume = 0,
             Fx::SetMacro(p) if format == Format::It => state.active_macro = p,
             Fx::Filter(p) | Fx::SmoothFilter(p) if format == Format::It => self.run_macro(song, channel, p, fx),
@@ -1143,7 +1152,7 @@ impl Player {
                     let sampled = module.channel_settings.get(channel).is_some_and(|setting| setting.adlib.is_none());
                     if format == Format::It {
                         self.voices[channel].cut();
-                    } else if format == Format::S3m && self.quirks.has(Quirk::St3PeriodLimits) && sampled {
+                    } else if super::screamtracker::made(module) && sampled {
                         // Scream Tracker takes the note's speed away, not
                         // its volume: only an effect that sets the pitch,
                         // or a new note, brings back the sound.
@@ -1307,6 +1316,9 @@ impl Player {
         if module.format == Format::It {
             return self.vibrato_impulse(song, channel);
         }
+        if super::screamtracker::made(module) {
+            return self.vibrato_scream(channel, fine);
+        }
         if self.quirks.has(Quirk::ProTrackerOscillators) && !fine && module.oscillator == Oscillator::Family {
             let state = &mut self.channels[channel];
             let position = state.vibrato_position;
@@ -1336,6 +1348,9 @@ impl Player {
         let module = &song.module;
         if module.format == Format::It {
             return self.tremolo_impulse(song, channel);
+        }
+        if super::screamtracker::made(module) {
+            return self.tremolo_scream(channel);
         }
         if self.quirks.has(Quirk::ProTrackerOscillators) && module.oscillator == Oscillator::Family {
             let state = &mut self.channels[channel];

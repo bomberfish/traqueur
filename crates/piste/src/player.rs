@@ -11,6 +11,7 @@ mod echo;
 mod effects;
 mod fasttracker;
 mod impulse;
+mod screamtracker;
 mod synth;
 mod ultrasound;
 mod voice;
@@ -144,6 +145,8 @@ struct Channel {
     /// Scream Tracker: the channel's own period while an arpeggio plays
     /// over it, put back by a row with no effect.
     st3_original: Option<i32>,
+    /// Scream Tracker's own oscillator.
+    scream: screamtracker::State,
     /// ...which a vibrato or a tone portamento takes up from its second
     /// tick, the first still playing the arpeggio's.
     st3_restore_due: bool,
@@ -1649,6 +1652,7 @@ impl Player {
         state.retrigger_count = 0;
         state.tremor_count = 0;
         state.tremor_muted = false;
+        state.scream.position = 0;
         // (DigiBooster leaves the vibrato where it was.)
         if state.vibrato_wave < 4 && song.module.oscillator != crate::module::Oscillator::DigiBooster {
             state.vibrato_position = 0;
@@ -1843,6 +1847,7 @@ impl Player {
         state.period = period;
         state.target_period = target;
         state.volume = volume;
+        state.scream.volume = state.volume;
     }
 
     /// Frames until the first pending ProTracker sample swap falls due,
@@ -1927,6 +1932,7 @@ impl Player {
                 let sample = &module.samples[sample_index];
                 let state = &mut self.channels[channel];
                 state.volume = sample.volume as i32;
+                state.scream.volume = state.volume;
                 if self.quirks.has(Quirk::ChannelFinetune) && module.format == Format::Mod {
                     state.finetune = sample.finetune;
                 }
@@ -2048,7 +2054,10 @@ impl Player {
 
         let state = &mut self.channels[channel];
         match cell.vol_cmd {
-            VolCmd::Volume => state.volume = (cell.vol as i32).min(64),
+            VolCmd::Volume => {
+                state.volume = (cell.vol as i32).min(64);
+                state.scream.volume = state.volume;
+            }
             VolCmd::Panning => {
                 state.pan = (cell.vol as i32 * 4).min(255);
                 state.surround = false;
@@ -2072,6 +2081,7 @@ impl Player {
         let state = &mut self.channels[channel];
         if let Some(sample) = module.samples.get(state.sample).filter(|_| default_volume) {
             state.volume = sample.volume as i32;
+            state.scream.volume = state.volume;
         }
         let voice = &mut self.voices[channel];
         voice.reset_envelopes();
@@ -4191,13 +4201,33 @@ mod tests {
         let cut = Cell { note: 61, instrument: 1, effect: 19, param: 0xC1, ..Cell::default() };
         let loud = Cell { vol_cmd: VolCmd::Volume, vol: 64, ..Cell::default() };
         let slide = Cell { effect: 5, param: 1, ..Cell::default() };
-        let mut player = Player::new(Song::new(module(Format::S3m, vec![cut, loud, slide])), 48_000);
+        let mut scream = module(Format::S3m, vec![cut, loud, slide]);
+        scream.tracker = "Scream Tracker 3.20 - 3.21 (SB)".into();
+        let mut player = Player::new(Song::new(scream), 48_000);
         let row = 5760;
         let (left, _) = render(&mut player, row * 3);
         let peak = |from: usize| left[from..from + 960].iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
         assert!(peak(0) > 0.01);
         assert!(peak(row + 960) == 0.0, "{}", peak(row + 960));
         assert!(peak(row * 2 + 1920) > 0.01);
+    }
+
+    #[test]
+    fn scream_tracker_vibrato_holds_through_a_first_tick() {
+        // H48 at speed 6: the sine in steps of 4, times 8 over 32; each
+        // row's first tick keeps the last one's pitch, and a row with no
+        // effect goes back to the note's own.
+        let vibrato = Cell { effect: 8, param: 0x48, ..Cell::default() };
+        let mut scream = module(Format::S3m, vec![Cell { effect: 8, param: 0x48, ..note(61) }, vibrato, Cell::default()]);
+        scream.tracker = "Scream Tracker 3.20 - 3.21 (SB)".into();
+        let mut player = Player::new(Song::new(scream), 48_000);
+        let mut periods = Vec::new();
+        for _ in 0..13 {
+            render(&mut player, 960);
+            periods.push(player.voices[0].period - 1712);
+        }
+        assert_eq!(periods[..7], [0, 0, 0x61 / 4, 0xB4 / 4, 0xEB / 4, 0xFF / 4, 0xFF / 4]);
+        assert_eq!(periods[12], 0);
     }
 
     #[test]
