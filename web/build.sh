@@ -7,6 +7,17 @@ set -e
 cd "$(dirname "$0")/.."
 profile="${1:-release}"
 if [ "$profile" = release ]; then flag=--release; else flag=; fi
+
+# The CLI reads only what its own version of the crate wrote. Say so now,
+# not after the build.
+wanted=$(awk '$0 == "name = \"wasm-bindgen\"" { getline; gsub(/"/, "", $3); print $3; exit }' Cargo.lock)
+found=$("${WASM_BINDGEN:-wasm-bindgen}" --version 2>/dev/null | awk '{ print $2 }') || found=
+if [ "$found" != "$wanted" ]; then
+    echo "web/build.sh: Cargo.lock needs wasm-bindgen $wanted, but ${WASM_BINDGEN:-wasm-bindgen} is ${found:-not there}" >&2
+    echo "install it with: cargo install wasm-bindgen-cli --version $wanted" >&2
+    echo "or set WASM_BINDGEN to a copy of that version" >&2
+    exit 1
+fi
 cargo rustc --lib --target wasm32-unknown-unknown $flag --crate-type cdylib
 dir=target/wasm32-unknown-unknown/$profile
 "${WASM_BINDGEN:-wasm-bindgen}" --target web --no-typescript --out-dir web/pkg "$dir/traqueur.wasm"
