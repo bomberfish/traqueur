@@ -486,7 +486,7 @@ channel's next note, as in UltraTracker below, but not at its own last value:
 MultiTracker lets the voice end one byte late, on the first of the sample after
 it in the card's memory. In songs with samples that start away from zero these
 are the loudest thing piste had wrong. Six where it matters most were recorded
-again: they went from a mean of 0.905 to 0.977, and one from 0.701 to 0.983.
+again: they went from a mean of 0.905 to 0.978, and one from 0.701 to 0.983.
 After the last sample is whatever the card's memory had before, which piste
 takes for nothing.
 
@@ -688,6 +688,9 @@ once a millisecond, and the program, which waits for them, plays too slowly.
   which makes rows with many notes longer.
 - The first and last 32 bytes of a sample are not heard, a loop is 64 bytes
   shorter than it says, and samples under 64 bytes do not play.
+- One that runs out leaves its last value in the output, as in UltraTracker
+  below. Over the songs' first 46 seconds, recorded again, this took them from
+  0.944 and 0.946 to 0.962 and 0.967.
 
 What remains: in 87 seconds one of the songs comes to be a tick out once, on a
 row where the wait is as long as a tick to within a few of the card's frames.
@@ -778,12 +781,13 @@ A sample that runs out leaves its last value in the output, at the voice's
 volume, until the channel's next note. That is the card's doing: "all voices are
 being summed in to the final output, even if they are not running", says
 Gravis's own manual, and a program has to turn a voice down to be rid of it.
-UltraTracker, PolyTracker and DigiTrakker do not, so samples that end away from
+UltraTracker, PolyTracker, DigiTrakker and UNIS 669 do not, so samples that end away from
 zero leave steps, which are heard as thumps. In the five UltraTracker songs
 recorded where it matters most, what is slower than 30 Hz now matches the
 recording at 0.93 to 0.99, from 0.12 to 0.69 without it, and one went from 0.859
 to 0.945 as a whole. In the DigiTrakker song it went from 0.59 to 0.94, and in
-two of PolyTracker's from 0.84 and 0.95 to 0.93 and 0.99. (A card's output lets a steady level fade away. piste keeps it, as the
+two of PolyTracker's from 0.84 and 0.95 to 0.93 and 0.99. X-Tracker and
+Farandole Composer do turn theirs down: recordings of them have no such steps. (A card's output lets a steady level fade away. piste keeps it, as the
 listener's own sound card does the same.)
 
 Heard in the small song, as well as read. In both versions:

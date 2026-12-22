@@ -302,7 +302,7 @@ pub(crate) enum Rests {
 /// A Gravis Ultrasound adds in every voice, playing or not, and some programs
 /// leave theirs where they end.
 pub(crate) fn rests(module: &Module) -> Rests {
-    if ultratracker::made(module) || polytracker::made(module) || digitrakker::made(module) {
+    if ultratracker::made(module) || polytracker::made(module) || digitrakker::made(module) || unis669::made(module) {
         Rests::OnLast
     } else if multitracker::made(module) && multitracker::for_ultrasound(module) {
         Rests::OnNext
