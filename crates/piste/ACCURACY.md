@@ -180,24 +180,24 @@ windows over about the first half minute.
 | Program | Songs | Mean correlation |
 |---|---|---|
 | FastTracker 2.09, Sound Blaster 16 at 44,000 Hz | 13 | 0.990 to 1.000 |
-| Impulse Tracker 2.14, Sound Blaster 16 at 45,454 Hz | 15 | 0.970 to 1.000, and one 0.739 |
+| Impulse Tracker 2.14, Sound Blaster 16 at 45,454 Hz | 13 | 0.981 to 1.000 |
+| Impulse Tracker 2.14 patch 3, the same | 2 | 0.977 and 0.997 |
 | Scream Tracker 3.21, Gravis Ultrasound | 7 | 0.851 to 0.996 |
 | Scream Tracker 3.21, Sound Blaster Pro | 5 | 0.973 to 0.993 |
 
 ft2play and it2play were checked the same way on a few of the songs, and score
-the same as piste. One more Impulse Tracker song made no sound in the emulator,
-and why has not been looked into, nor why one scores 0.739. Eleven of the
-fifteen were saved by various versions of Impulse Tracker, but all were played
-in 2.14.
+the same as piste. The two in patch 3
+were saved by later versions than plain 2.14: one makes no sound there, for no
+reason yet known, and the other has envelopes, which 2.14 plays differently.
 
-Playing them there found something it2play, which follows 2.15, does not have.
+That is something it2play, which follows 2.15, does not have.
 Impulse Tracker 2.13 and 2.14 step over the tick before each point of an
 envelope, unless old effects are on, so their envelopes run fast; the notes
 to 2.14's first patch own up to it. The code that does it is in those two
 versions alone, of all from 2.00 to patch 3 that were looked at (not 2.01 to
 2.03), and both leave their number in what they save. Of 360 songs picked at
-random from Modland, 25 have instruments and come from them without old
-effects. The rule gives the levels measured on each tick of a held note.
+random from Modland, 20 have instruments and come from them without old
+effects (leaving out ModPlug Tracker's, which also say 2.14). The rule gives the levels measured on each tick of a held note.
 
 In its usual mixing mode Impulse Tracker has 128 levels of volume for a voice,
 and the measured levels show it. Its 32-bit modes have 32,768, as piste and
