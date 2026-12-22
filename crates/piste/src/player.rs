@@ -21,6 +21,7 @@ mod screamtracker;
 mod screamtracker2;
 mod synth;
 mod ultratracker;
+mod unis669;
 mod xtracker;
 pub(crate) mod multitracker;
 mod orpheus;
@@ -218,6 +219,8 @@ struct Channel {
     poly: polytracker::State,
     /// ...and Composer 669.
     composer: composer669::State,
+    /// ...and UNIS 669.
+    unis: unis669::State,
     /// ...and DigiTrakker.
     dt: digitrakker::State,
     /// ...and UltraTracker.
@@ -279,6 +282,7 @@ fn own_way(module: &Module) -> bool {
         || screamtracker2::made(module)
         || polytracker::made(module)
         || composer669::made(module)
+        || unis669::made(module)
         || digitrakker::made(module)
         || ultratracker::made(module)
         || farandole::made(module)
@@ -401,6 +405,8 @@ pub struct Player {
     poly: polytracker::Clock,
     /// Composer 669's in another.
     composer: composer669::Clock,
+    /// UNIS 669's in another.
+    unis: unis669::Clock,
     /// DigiTrakker's in another.
     dt: digitrakker::Clock,
     /// UltraTracker's in another.
@@ -592,6 +598,9 @@ fn native_rate(module: &Module) -> Option<u32> {
     if composer669::made(module) {
         return Some(21_739);
     }
+    if unis669::made(module) {
+        return card(14);
+    }
     if let Some(ultrasound) = module.ultrasound {
         return card(ultrasound.voices as u32);
     }
@@ -673,6 +682,7 @@ impl Player {
             far: Default::default(),
             orph: Default::default(),
             composer: Default::default(),
+            unis: Default::default(),
             dt: Default::default(),
             inverted: Vec::new(),
             next_order: 0,
@@ -1062,6 +1072,7 @@ impl Player {
             far: self.far.clone(),
             orph: self.orph.clone(),
             composer: self.composer.clone(),
+            unis: self.unis.clone(),
             dt: self.dt.clone(),
             inverted: self.inverted.clone(),
             next_order: self.next_order,
@@ -1228,6 +1239,7 @@ impl Player {
         self.far_reset(module);
         self.orph_reset(module);
         self.composer = Default::default();
+        self.unis_reset(module);
         self.dt_reset(module);
         self.voices = (0..module.channels + BACKGROUND_VOICES).map(|_| Voice::default()).collect();
         if module.format == Format::Xm {
@@ -1571,6 +1583,9 @@ impl Player {
         }
         if composer669::made(module) {
             return self.composer_tick(&song);
+        }
+        if unis669::made(module) {
+            return self.unis_tick(&song);
         }
         if digitrakker::made(module) {
             return self.dt_tick(&song);
@@ -3103,6 +3118,7 @@ impl Player {
             let digi = digitrakker::made(module) && voice.channel < self.channels.len();
             let (ultra, far) = (ultratracker::made(module), farandole::made(module));
             let orph = own && orpheus::made(module);
+            let unis = own && unis669::made(module);
             voice.cursor.increment = if voice.halted.is_some() {
                 0
             } else if xt {
@@ -3115,6 +3131,8 @@ impl Player {
                 self.poly_increment(&voice)
             } else if composer {
                 self.composer_increment(song, &voice)
+            } else if unis {
+                self.unis_increment(&voice)
             } else if digi && own {
                 self.dt_increment(&voice)
             } else if own && ultra {
@@ -3223,6 +3241,8 @@ impl Player {
                 self.poly_level(voice.channel)
             } else if composer {
                 self.composer_level(voice.channel)
+            } else if unis {
+                self.unis_level(voice.channel)
             } else if digi && own {
                 self.dt_level(voice.channel)
             } else if own && ultra {

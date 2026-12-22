@@ -654,9 +654,33 @@ What remains:
   song of short loops; with that mixing copied it goes from 0.863 to 0.950;
 - a pitch taken below nothing, which plays backwards into whatever sample is
   before it in memory. By the code's rules 12 of the 172 songs do it, most for
-  a few seconds. piste stands still;
-- UNIS 669, another program, for the Ultrasound. The two songs known to be from
-  it play as they did before, and have not been compared.
+  a few seconds. piste stands still.
+
+### UNIS 669
+
+UNIS 669 1.10 is another program, for the Ultrasound, with effects of its own.
+Its player was read from its code, and played on DOSBox-X's Ultrasound: the two
+songs known to be from it, for 87 seconds each, and two small ones made to try
+each note, volume and effect. The means went from 0.14 and 0.27 to 0.938 and
+0.907. (In the small ones, pitches were compared a row at a time.) The emulator has
+to be set to sample-accurate mixing: otherwise it moves the card's volume ramps
+once a millisecond, and the program, which waits for them, plays too slowly.
+
+- A tick is 10.56 ms by the card's timer, and a table gives the ticks to a row
+  for each tempo, from 1 to 48.
+- Pitches are in units of 1/46 of a step of the card's, about 0.94 Hz. Slides go
+  by 14 on every tick, slides to a note by 56, and a vibrato follows a wave of 13
+  steps. Effects last until a note or another effect.
+- A slide to a note starts the sample again, at the old pitch.
+- `h` starts a note again five times, and `g` moves it a step of 16 to a side.
+- A note waits for its voice to fade out and for the volume to come back, so
+  notes on a row start one after another. The timer's calls meanwhile are lost,
+  which makes rows with many notes longer.
+- The first and last 32 bytes of a sample are not heard, a loop is 64 bytes
+  shorter than it says, and samples under 64 bytes do not play.
+
+What remains: in 87 seconds one of the songs comes to be a tick out once, on a
+row where the wait is as long as a tick to within a few of the card's frames.
 
 ### DigiTrakker
 

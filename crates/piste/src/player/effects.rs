@@ -346,6 +346,9 @@ impl Player {
         if super::composer669::made(module) {
             return self.composer_row(song, channel, cell);
         }
+        if super::unis669::made(module) {
+            return self.unis_row(song, channel, cell);
+        }
         if super::digitrakker::made(module) {
             return self.dt_row(song, channel, cell);
         }

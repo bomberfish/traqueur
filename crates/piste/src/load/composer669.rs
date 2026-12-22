@@ -1,20 +1,20 @@
 //! Composer 669 and UNIS 669 `.669` files.
 //!
 //! Eight channels, 64-row patterns, and a handful of effects that work in
-//! hertz rather than in periods or semitones. Composer 669's own songs keep
-//! its effects' numbers as they are, for [`crate::player`] to play its way;
-//! UNIS 669's are turned into slides in hertz.
+//! hertz rather than in periods or semitones. Their numbers are kept as they
+//! are, for [`crate::player`] to play as each program does.
 
-use crate::load::common::{Cmd, Grid, MAX_PADDING, Retry, Rules, orders, padded_text, read_sample};
+use crate::load::common::{Cmd, Grid, MAX_PADDING, Rules, orders, padded_text, read_sample};
 use crate::load::reader::{LoadError, Pcm, Reader, Result, decode_text};
 use crate::module::{ChannelSetting, Format, Loop, LoopKind, Module, NOTE_MIN, Sample};
 
+/// Bytes at each end of a sample that UNIS 669 leaves out.
+const UNHEARD: usize = 32;
 const HEADER_LENGTH: usize = 497;
 const SAMPLE_HEADER_LENGTH: usize = 25;
 const CHANNELS: usize = 8;
 const ROWS: usize = 64;
 const PATTERN_LENGTH: usize = ROWS * CHANNELS * 3;
-
 
 pub fn load(data: &[u8]) -> Result<Module> {
     let mut reader = Reader::new(data);
@@ -59,10 +59,11 @@ pub fn load(data: &[u8]) -> Result<Module> {
     module.channels = CHANNELS;
     module.channel_settings = (0..CHANNELS)
         .map(|channel| {
-            // On a Sound Blaster Pro, all the way to the sides.
+            // On a Sound Blaster Pro, all the way to the sides; on UNIS
+            // 669's Ultrasound, not.
             let pan = match (channel & 1 != 0, extended) {
-                (false, true) => 0x30,
-                (true, true) => 0xD0,
+                (false, true) => 4 * 17,
+                (true, true) => 11 * 17,
                 (false, false) => 0,
                 (true, false) => 0xFF,
             };
@@ -70,9 +71,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
         })
         .collect();
     module.initial_speed = 4;
-    if !extended {
-        module.pattern_speeds = speeds[..pattern_count].to_vec();
-    }
+    module.pattern_speeds = speeds[..pattern_count].to_vec();
     module.initial_tempo = 78;
     module.linear_slides = true;
     module.old_effects = true;
@@ -112,70 +111,36 @@ pub fn load(data: &[u8]) -> Result<Module> {
 
     for pattern in 0..pattern_count {
         // The break is after its row, so the pattern may as well end there.
-        let rows = if extended { ROWS } else { breaks[pattern] as usize + 1 };
+        let rows = breaks[pattern] as usize + 1;
         let mut grid = Grid::new(rows, CHANNELS);
         let bytes = reader.bytes(PATTERN_LENGTH)?;
-        // A panning slide goes on until the channel's next note or effect.
-        let mut effect = [0xFFu8; CHANNELS];
-        for (index, (event, bytes)) in grid.events.iter_mut().zip(bytes.chunks_exact(3)).enumerate() {
-            let channel = index % CHANNELS;
+        for (event, bytes) in grid.events.iter_mut().zip(bytes.chunks_exact(3)) {
             let (note_instrument, instrument_volume, effect_param) = (bytes[0], bytes[1], bytes[2]);
             if note_instrument < 0xFE {
                 event.note = (note_instrument >> 2) + 36 + NOTE_MIN;
                 event.instrument = ((note_instrument & 0x03) << 4 | instrument_volume >> 4) + 1;
-                effect[channel] = 0xFF;
             }
             if note_instrument <= 0xFE {
                 event.set_volume((((instrument_volume & 0x0F) as u32 * 64 + 8) / 15) as u8);
             }
-            if effect_param != 0xFF {
-                effect[channel] = effect_param;
-            }
-            if effect[channel] == 0xFF {
+            if effect_param == 0xFF {
                 continue;
             }
-            let (command, param) = (effect[channel] >> 4, effect[channel] & 0x0F);
-            if !extended {
-                effect[channel] = 0xFF;
-                (event.cmd, event.param) = match command {
-                    0 => (Cmd::PortaUp, param),
-                    1 => (Cmd::PortaDown, param),
-                    2 => (Cmd::TonePorta, param),
-                    3 => (Cmd::S3mEx, 0x20 | param),
-                    4 => (Cmd::Vibrato, param | param << 4),
-                    5 => (Cmd::Speed, param),
-                    _ => (Cmd::None, 0),
-                };
-                continue;
-            }
-            if command != 6 {
-                effect[channel] = 0xFF;
-            }
+            // (Numbers kept as they are: the player knows what they are of.)
+            let (command, param) = (effect_param >> 4, effect_param & 0x0F);
             (event.cmd, event.param) = match command {
-                // Slides of 80 Hz a tick; towards a note, of 40 Hz (a
-                // unit of slide being 5 Hz here).
-                0 => (Cmd::PortaUp, param * 4),
-                1 => (Cmd::PortaDown, param * 4),
-                2 => (Cmd::TonePorta, param * 2),
-                // Raises the sample's rate by 80 Hz a step: not reproduced.
+                0 => (Cmd::PortaUp, param),
+                1 => (Cmd::PortaDown, param),
+                2 => (Cmd::TonePorta, param),
                 3 => (Cmd::S3mEx, 0x20 | param),
                 4 => (Cmd::Vibrato, param | param << 4),
                 5 => (Cmd::Speed, param),
-                // UNIS 669's own: pan slides left and right, and retrigger.
-                6 if param == 0 => (Cmd::PanSlide, 0x4F),
-                6 if param == 1 => (Cmd::PanSlide, 0xF4),
-                7 if extended && note_instrument < 0xFE => (Cmd::Retrig, param),
+                // UNIS 669's own: a step of pan left or right (others end
+                // what effect there is), and notes repeated.
+                6 if extended => (Cmd::PanSlide, [0x4F, 0xF4].get(param as usize).copied().unwrap_or(0)),
+                7 if extended => (Cmd::Retrig, param),
                 _ => (Cmd::None, 0),
             };
-            if matches!(event.cmd, Cmd::PortaUp | Cmd::PortaDown | Cmd::TonePorta) && param == 0 {
-                (event.cmd, event.param) = (Cmd::None, 0);
-            }
-        }
-        if extended {
-            if breaks[pattern] < 63 {
-                grid.write_effect(breaks[pattern] as usize, Cmd::Break, 0, Retry::NextRow);
-            }
-            grid.write_effect(0, Cmd::Speed, speeds[pattern], Retry::NextRow);
         }
         module.patterns.push(grid.pattern(&rules));
     }
@@ -184,6 +149,13 @@ pub fn load(data: &[u8]) -> Result<Module> {
     let mut padding = MAX_PADDING;
     for (sample, length) in module.samples.iter_mut().zip(lengths) {
         (sample.data, _) = read_sample(&mut reader, pcm, length, &mut padding);
+        if extended {
+            // UNIS 669 plays each sample from 32 bytes into it to 32 short of
+            // its end, and passes over one of under 64.
+            sample.data.truncate(sample.data.len().saturating_sub(UNHEARD));
+            sample.data.drain(..UNHEARD.min(sample.data.len()));
+            sample.loop_.end = sample.loop_.end.saturating_sub(2 * UNHEARD as u32);
+        }
         sample.loop_.end = sample.loop_.end.min(sample.data.len() as u32);
         if sample.loop_.start >= sample.loop_.end {
             sample.loop_ = Loop::default();
@@ -242,31 +214,33 @@ mod tests {
         assert_eq!((module.channels, module.initial_speed, module.initial_tempo), (8, 4, 78));
         assert_eq!(module.glide_carry, crate::module::GlideCarry::UntilNoteOrEffect);
         assert_eq!(module.orders, vec![0]);
-        assert_eq!((module.channel_settings[0].pan, module.channel_settings[1].pan), (0x30, 0xD0));
+        assert_eq!((module.channel_settings[0].pan, module.channel_settings[1].pan), (4 * 17, 11 * 17));
         let cells = &module.patterns[0].cells;
         let cell = cells[0];
         assert_eq!((cell.note, cell.instrument, cell.vol_cmd, cell.vol), (49, 2, VolCmd::Volume, 64));
         assert_eq!((cell.effect, cell.param), (17, 3));
-        // 160 Hz a tick: 32 units of 5 Hz.
-        assert_eq!((cells[1].effect, cells[1].param), (6, 8));
+        assert_eq!((cells[1].effect, cells[1].param), (6, 2));
         assert_eq!(module.slide_hertz, Some((5, 1)));
         assert!(module.one_loop_at_a_time);
         assert_eq!(module.vibrato, crate::module::Vibrato::Alternating { hertz: 167 });
         assert!(module.fast_portamentos);
         assert_eq!((cells[2].effect, cells[2].param), (16, 0xF4));
-        // The pattern's speed, in the first channel without an effect.
-        assert_eq!((cells[3].effect, cells[3].param), (1, 5));
+        // The pattern's speed is beside it.
+        assert!(cells[3].is_empty());
+        assert_eq!(module.pattern_speeds, vec![5]);
         assert_eq!((cells[8].vol_cmd, cells[8].vol), (VolCmd::Volume, 34));
-        assert_eq!((cells[10].effect, cells[10].param), (16, 0xF4));
-        // The break.
-        assert_eq!((cells[16].effect, cells[16].param), (3, 0));
+        assert!(cells[10].is_empty());
+        // It ends at its break.
+        assert_eq!(module.patterns[0].rows, 3);
 
-        let sample = &module.samples[0];
-        assert_eq!(sample.name, "bass.smp");
-        assert_eq!(sample.data, vec![0, 0x1000, 0x2000, 0x3000, -0x1000, -0x2000]);
-        assert_eq!(sample.loop_, Loop { kind: LoopKind::Forward, start: 1, end: 5 });
+        // (Its sample is too short for UNIS 669.)
+        assert_eq!(module.samples[0].name, "bass.smp");
+        assert!(module.samples[0].data.is_empty());
         // Composer 669 itself has no retrigger.
         let module = load(&demo(b"if")).unwrap();
+        let sample = &module.samples[0];
+        assert_eq!(sample.data, vec![0, 0x1000, 0x2000, 0x3000, -0x1000, -0x2000]);
+        assert_eq!(sample.loop_, Loop { kind: LoopKind::Forward, start: 1, end: 5 });
         assert_eq!(module.tracker, "Composer 669");
         assert_eq!((module.channel_settings[0].pan, module.channel_settings[1].pan), (0, 0xFF));
         // Its effects keep their numbers, and nothing is added to the cells:
@@ -276,6 +250,19 @@ mod tests {
         assert_eq!((pattern.cells[0].effect, pattern.cells[0].param), (0, 0));
         assert_eq!((pattern.cells[1].effect, pattern.cells[1].param), (6, 2));
         assert!(pattern.cells[2..8].iter().all(|cell| cell.is_empty()));
+    }
+
+    #[test]
+    fn unis_669_leaves_out_the_ends_of_samples() {
+        let mut file = demo(b"JN");
+        file.truncate(file.len() - 6);
+        for (at, value) in [(13, 100u32), (17, 10), (21, 90)] {
+            file[HEADER_LENGTH + at..HEADER_LENGTH + at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        file.extend((0..100).map(|at| at + 0x80));
+        let sample = load(&file).unwrap().samples.remove(0);
+        assert_eq!((sample.data.len(), sample.data[0], sample.data[35]), (36, 32 << 8, 67 << 8));
+        assert_eq!(sample.loop_, Loop { kind: LoopKind::Forward, start: 10, end: 26 });
     }
 
     #[test]
