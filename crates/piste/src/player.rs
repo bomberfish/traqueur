@@ -719,7 +719,7 @@ impl Player {
                 ..Channel::default()
             })
             .collect();
-        let fasttracker = module.format == Format::Xm && !module.tracker.starts_with("ModPlug Tracker");
+        let fasttracker = module.format == Format::Xm && !module.by_modplug();
         if module.format == Format::It || fasttracker {
             // An Impulse Tracker or FastTracker 2 channel is silent until
             // an instrument number gives it a volume.
@@ -1230,7 +1230,7 @@ impl Player {
         // always (not ModPlug Tracker's XMs), and in Impulse Tracker when it
         // is a jump.
         let modplug_loops = self.quirks.has(Quirk::ModPlugLoops);
-        let fasttracker = format == Format::Xm && !module.tracker.starts_with("ModPlug Tracker");
+        let fasttracker = format == Format::Xm && !module.by_modplug();
         let jump_wins = !looping || fasttracker || (format == Format::It && jumping && !modplug_loops);
         if (breaking || jumping) && jump_wins {
             let mut order = self.jump_order.unwrap_or(self.order + 1);
@@ -1295,7 +1295,7 @@ impl Player {
     /// FastTracker 2's voices keep the global volume of the last tick that
     /// touched them.
     fn latches_global(&self, module: &Module) -> bool {
-        module.format == Format::Xm && !module.tracker.starts_with("ModPlug Tracker")
+        module.format == Format::Xm && !module.by_modplug()
     }
 
     fn modplug_periods(&self, module: &Module) -> bool {
@@ -2325,11 +2325,11 @@ impl Player {
                 // (FastTracker's is a plain addition to the period.)
                 period = if module.format == Format::Xm { period + vibrato } else { self.transpose(module, period, -vibrato / 64.0) };
                 // (And past its longest period FastTracker 2 stops the note.)
-                if module.format == Format::Xm && module.type_name == "xm" && !module.tracker.starts_with("ModPlug Tracker") && (period as i64 as u16) >= 32000 {
+                if module.format == Format::Xm && module.type_name == "xm" && !module.by_modplug() && (period as i64 as u16) >= 32000 {
                     period = 0.0;
                 }
             }
-            let period = if linear || self.hertz(module) { period } else { period.max(1.0) };
+            let period = if linear || self.hertz(module) || module.format == Format::Xm { period } else { period.max(1.0) };
             // Scream Tracker limits only the pitch heard, not the channel's.
             let period = if module.format == Format::S3m && self.quirks.has(Quirk::St3PeriodLimits) {
                 // As a sixteen-bit speed: 0 stops the note, and below 0 is
@@ -2367,7 +2367,8 @@ impl Player {
                 && self.pitch_factor == 1.0
             {
                 // FastTracker's mixer steps in sixteenths of sixteen bits.
-                ((frequency.max(0.0) * 65536.0 / self.rate as f64) as u64) << (FRAC_BITS - 16)
+                // (The hair more is for a step that came from there whole.)
+                ((frequency.max(0.0) * 65536.0 / self.rate as f64 * (1.0 + 1e-12)) as u64) << (FRAC_BITS - 16)
             } else if module.format == Format::It && !self.quirks.has(Quirk::ModPlugPeriods) {
                 // Impulse Tracker's mixers step through a sample in
                 // sixteenths of sixteen bits, from a frequency in whole

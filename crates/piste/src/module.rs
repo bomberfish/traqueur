@@ -687,6 +687,19 @@ pub struct Module {
 }
 
 impl Module {
+    /// ModPlug Tracker saved the song, which plays by its rules.
+    /// (Asked many times a tick, so the first letter settles most.)
+    #[inline]
+    pub(crate) fn by_modplug(&self) -> bool {
+        self.tracker.as_bytes().first() == Some(&b'M') && self.tracker.starts_with("ModPlug Tracker")
+    }
+
+    /// OpenMPT saved the song.
+    #[inline]
+    pub(crate) fn by_openmpt(&self) -> bool {
+        self.tracker.as_bytes().first() == Some(&b'O') && self.tracker.starts_with("OpenMPT ")
+    }
+
     /// An empty module of the given format, with every setting at its
     /// conventional default, for loaders to fill in.
     pub fn new(format: Format) -> Module {

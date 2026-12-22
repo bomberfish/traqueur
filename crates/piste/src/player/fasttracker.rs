@@ -83,7 +83,26 @@ pub(super) struct State {
     pub(super) held: Option<i32>,
     /// Whether the pitch slides wrap round as FastTracker 2's do.
     pub(super) wraps: bool,
+    /// FastTracker 2: what a tremolo or tremor last added to the volume,
+    /// which stays until something sets the volume, and the volume it was
+    /// added to.
+    held_tremolo: i32,
+    tremolo_base: i32,
+    /// FastTracker 2: the period that is heard, apart from the channel's
+    /// own. Whatever last moved the pitch set it: a slide to the channel's,
+    /// a vibrato or an arpeggio to somewhere near.
+    heard: i32,
 }
+
+/// Whether the song plays by FastTracker 2's rules to the letter, rather
+/// than as OpenMPT or ModPlug Tracker, which made it, understood them.
+fn exactly(module: &Module) -> bool {
+    !module.by_modplug() && !module.by_openmpt()
+}
+
+/// Half a wave of FastTracker's vibrato and tremolo.
+const SINE: [u8; 32] =
+    [0, 24, 49, 74, 97, 120, 141, 161, 180, 197, 212, 224, 235, 244, 250, 253, 255, 253, 250, 244, 235, 224, 212, 197, 180, 161, 141, 120, 97, 74, 49, 24];
 
 fn is_note(note: u8) -> bool {
     (1..=120).contains(&note)
@@ -101,7 +120,7 @@ impl Player {
         let cell = state.cell;
         let delayed = state.delay != 0;
         let note_tick = if delayed { self.tick == state.delay } else { first };
-        let exact = !module.tracker.starts_with("ModPlug Tracker");
+        let exact = !module.by_modplug();
         let enveloped =
             definition(module, state.instrument).is_some_and(|instrument| instrument.volume_envelope.enabled);
         if exact && delayed && note_tick && is_note(state.ft.last) && cell.note != NOTE_OFF {
@@ -146,7 +165,7 @@ impl Player {
 /// The instrument whose fade-out speed FastTracker 2 takes up as the
 /// envelopes start over (ModPlug Tracker kept to the playing one's).
 fn fade_from(module: &Module, number: usize) -> Option<&Instrument> {
-    definition(module, number).filter(|_| !module.tracker.starts_with("ModPlug Tracker"))
+    definition(module, number).filter(|_| !module.by_modplug())
 }
 
 fn definition(module: &Module, number: usize) -> Option<&Instrument> {
@@ -212,7 +231,7 @@ pub(super) fn frequency(module: &Module, period: f64, quirks: Quirks, rate: u32)
     }
     // FastTracker's periods are whole and sixteen bits wide.
     let period = (period.max(0.0) as u32) & 0xFFFF;
-    if module.linear_slides && quirks.has(Quirk::FrequencyWraps) && !module.tracker.starts_with("ModPlug Tracker") {
+    if module.linear_slides && quirks.has(Quirk::FrequencyWraps) && !module.by_modplug() {
         // FastTracker 2 itself counts down from the top of its range in
         // sixteen bits, so a period past the bottom wraps right round and
         // shifts the pitch away to next to nothing.
@@ -228,6 +247,12 @@ pub(super) fn frequency(module: &Module, period: f64, quirks: Quirks, rate: u32)
         let factor = (256.0 * 65536.0 / rate * 8363.0).round() as i64;
         let delta = ((log * factor) >> 24) >> shift;
         return Some(delta as f64 * rate / 65536.0);
+    }
+    if !module.linear_slides && exactly(module) {
+        // The same for Amiga periods: one division, and none by nothing.
+        let rate = rate.max(1) as f64;
+        let factor = (65536.0 / rate * (8363.0 * 1712.0)).round() as u64;
+        return Some(factor.checked_div(period as u64).unwrap_or(0) as f64 * rate / 65536.0);
     }
     let sixteenths = if module.linear_slides {
         let octave = if quirks.has(Quirk::FrequencyWraps) {
@@ -531,7 +556,7 @@ impl Voice {
     /// are the channel's, and a later note finds them where they got to.
     pub(super) fn fasttracker_idle(&mut self, module: &Module, quirks: Quirks) {
         if let Some(instrument) = definition(module, self.instrument) {
-            let exact = !module.tracker.starts_with("ModPlug Tracker");
+            let exact = !module.by_modplug();
             self.fasttracker_envelopes(instrument, false, quirks, exact);
         }
     }
@@ -547,6 +572,7 @@ impl Player {
         let vibrating = |fx: Fx| matches!(fx, Fx::Vibrato(_) | Fx::VibratoVol(_));
         if (vibrating(state.fx) && !vibrating(next)) || matches!(state.fx, Fx::Arpeggio(_)) {
             state.ft.held_vibrato = 0;
+            state.ft.heard = state.period;
         }
         state.fx = next;
         state.delay = match state.fx {
@@ -561,6 +587,10 @@ impl Player {
         state.ft.tremolo = false;
         state.ft.tremor_row = false;
         state.ft.arpeggio = 0;
+        // (A delayed number is noted at once, even if its tick never comes.)
+        if state.delay != 0 && cell.instrument != 0 && exactly(&song.module) {
+            state.waiting_instrument = cell.instrument as usize;
+        }
         self.fasttracker_tick(song, channel);
     }
 
@@ -591,6 +621,9 @@ impl Player {
         // tick and, with an instrument number or a glide, the note's too.
         let column = delay == 0 || (!first && (ticks != delay || (cell.instrument == 0 && cell.vol_cmd != VolCmd::TonePorta)));
         if column {
+            // (FastTracker 2's own volume column shares nothing with the
+            // slides of the effect column.)
+            let remembers = !exactly(module);
             let state = &mut self.channels[channel];
             match cell.vol_cmd {
                 VolCmd::TonePorta => {
@@ -605,32 +638,40 @@ impl Player {
                     if delay != 0 {
                         amount = 0;
                     }
-                    self.fasttracker_glide(channel, amount, first);
+                    self.fasttracker_glide(module.linear_slides, channel, amount, first);
                     if doubled {
-                        self.fasttracker_glide(channel, 0, first);
+                        self.fasttracker_glide(module.linear_slides, channel, 0, first);
                     }
                 }
                 // These remember nothing: without a parameter they do nothing.
                 VolCmd::SlideUp if cell.vol != 0 => {
-                    state.mem_vol_slide = cell.vol << 4;
+                    if remembers {
+                        state.mem_vol_slide = cell.vol << 4;
+                    }
                     if !first {
                         state.volume = (state.volume + cell.vol as i32).min(64);
                     }
                 }
                 VolCmd::SlideDown if cell.vol != 0 => {
-                    state.mem_vol_slide = cell.vol;
+                    if remembers {
+                        state.mem_vol_slide = cell.vol;
+                    }
                     if !first {
                         state.volume = (state.volume - cell.vol as i32).max(0);
                     }
                 }
                 VolCmd::FineUp if cell.vol != 0 => {
-                    state.mem_fine_vol_up = cell.vol;
+                    if remembers {
+                        state.mem_fine_vol_up = cell.vol;
+                    }
                     if first {
                         state.volume = (state.volume + cell.vol as i32).min(64);
                     }
                 }
                 VolCmd::FineDown if cell.vol != 0 => {
-                    state.mem_fine_vol_down = cell.vol;
+                    if remembers {
+                        state.mem_fine_vol_down = cell.vol;
+                    }
                     if first {
                         state.volume = (state.volume - cell.vol as i32).max(0);
                     }
@@ -642,11 +683,16 @@ impl Player {
                         state.vibrato_depth = cell.vol;
                     }
                     state.ft.vibrato = true;
+                    if exactly(module) {
+                        if !first {
+                            state.vibrate();
+                        }
+                    }
                     // Beside a vibrato in the effect column, FastTracker
                     // moves this one on first, at the speed it had before
                     // the effect sets its own.
                     let doubled = matches!(state.fx, Fx::Vibrato(_) | Fx::VibratoVol(_));
-                    if doubled && !first && !module.tracker.starts_with("ModPlug Tracker") {
+                    if doubled && !first && module.by_openmpt() {
                         state.vibrato_position = state.vibrato_position.wrapping_add(state.vibrato_speed);
                     }
                 }
@@ -664,7 +710,7 @@ impl Player {
         }
 
         let state = &mut self.channels[channel];
-        state.ft.wraps = !module.tracker.starts_with("ModPlug Tracker") && module.type_name == "xm";
+        state.ft.wraps = !module.by_modplug() && module.type_name == "xm";
         match fx {
             Fx::SetVolume(p) if first => {
                 state.volume = (p as i32).min(64);
@@ -707,15 +753,15 @@ impl Player {
                     slide_pitch(state, -amount);
                 }
             }
-            Fx::TonePorta(p) => self.fasttracker_glide(channel, p as u16, first),
+            Fx::TonePorta(p) => self.fasttracker_glide(module.linear_slides, channel, p as u16, first),
             Fx::TonePortaVol(p) => {
                 slide_volume(state, p, first);
-                self.fasttracker_glide(channel, 0, first);
+                self.fasttracker_glide(module.linear_slides, channel, 0, first);
             }
             Fx::Vibrato(p) => {
                 // (FastTracker takes the parameter up only on the ticks the
                 // vibrato moves, after the first.)
-                if !first || module.tracker.starts_with("ModPlug Tracker") {
+                if !first || module.by_modplug() {
                     if p >> 4 != 0 {
                         state.vibrato_speed = p >> 4;
                     }
@@ -724,17 +770,25 @@ impl Player {
                     }
                 }
                 state.ft.vibrato = true;
+                if !first && exactly(module) {
+                    state.vibrate();
+                }
             }
             Fx::VibratoVol(p) => {
                 slide_volume(state, p, first);
                 state.ft.vibrato = true;
+                if !first && exactly(module) {
+                    state.vibrate();
+                }
             }
             Fx::Tremolo(p) => {
-                if p >> 4 != 0 {
-                    state.tremolo_speed = p >> 4;
-                }
-                if p & 15 != 0 {
-                    state.tremolo_depth = p & 15;
+                if !first || !exactly(module) {
+                    if p >> 4 != 0 {
+                        state.tremolo_speed = p >> 4;
+                    }
+                    if p & 15 != 0 {
+                        state.tremolo_depth = p & 15;
+                    }
                 }
                 state.ft.tremolo = true;
             }
@@ -776,6 +830,7 @@ impl Player {
                 state.finetune = ((p as i32 - 8) * 16) as i8;
                 if state.period != 0 {
                     state.period = period_in(module.linear_slides, state.note as i32 - 13, state.finetune as i32, self.quirks.has(Quirk::FinetuneEighths));
+                    state.ft.heard = state.period;
                 }
             }
             Fx::NoteCut(at) if ticks == at as u32 => {
@@ -785,7 +840,7 @@ impl Player {
             // (`K00` in FastTracker 2 came with the note; and it counts only
             // to 31.)
             Fx::KeyOff(at)
-                if if module.tracker.starts_with("ModPlug Tracker") {
+                if if module.by_modplug() {
                     ticks == at as u32
                 } else {
                     !first && ticks == at as u32 & 31
@@ -855,14 +910,39 @@ impl Player {
     fn fasttracker_oscillators(&mut self, module: &Module, channel: usize, first: bool, ticks: u32, speed: u32) {
         let quirks = self.quirks;
         let linear = module.linear_slides;
-        let modplug = module.tracker.starts_with("ModPlug Tracker");
+        let modplug = module.by_modplug();
         let exact = quirks.has(Quirk::FinetuneEighths);
         let sets_volume = self.fasttracker_sets_volume(channel);
         let state = &mut self.channels[channel];
         let cell = state.cell;
 
         state.tremolo_delta = 0;
-        if state.ft.tremolo {
+        if exactly(module) {
+            // FastTracker 2's tremolo sets the volume that is heard, which
+            // then stays so until something else sets it.
+            let cut = matches!(state.fx, Fx::NoteCut(p) | Fx::KeyOff(p) if ticks % speed == p as u32);
+            if sets_volume || cut || state.volume != state.ft.tremolo_base {
+                state.ft.held_tremolo = 0;
+            }
+            if state.ft.tremolo && !first {
+                let position = state.tremolo_position & 63;
+                let size = match state.tremolo_wave & 3 {
+                    0 => SINE[(position & 31) as usize],
+                    1 => {
+                        // (Its direction is read from the vibrato's place,
+                        // by mistake.)
+                                                let ramp = (position & 31) << 3;
+                        if state.vibrato_position & 63 >= 32 { !ramp } else { ramp }
+                    }
+                    _ => 255,
+                };
+                let size = (size as i32 * state.tremolo_depth as i32) >> 6;
+                let heard = (state.volume + if position >= 32 { -size } else { size }).clamp(0, 64);
+                state.ft.held_tremolo = heard - state.volume;
+                state.tremolo_position = state.tremolo_position.wrapping_add(state.tremolo_speed);
+            }
+            state.ft.tremolo_base = state.volume;
+        } else if state.ft.tremolo {
             if state.volume > 0 {
                 let position = state.tremolo_position as i32 & 63;
                 let mut delta = modplug_waveform(state.tremolo_wave, position as u8, &mut self.random);
@@ -896,14 +976,21 @@ impl Player {
                     count => count - 1,
                 };
             }
-            if !first && state.ft.tremor_row || modplug {
+            if exactly(module) {
+                if !first && state.ft.tremor_row {
+                    state.ft.held_tremolo = if state.ft.tremor & 0xE0 == 0x80 { -state.volume } else { 0 };
+                }
+            } else if !first && state.ft.tremor_row || modplug {
                 state.tremor_muted = state.ft.tremor & 0xE0 == 0x80;
             } else if sets_volume {
                 state.tremor_muted = false;
             }
-            state.ft.quick = true;
+            state.ft.quick |= !exactly(module) || (!first && state.ft.tremor_row);
         } else {
             state.tremor_muted = false;
+        }
+        if exactly(module) {
+            state.tremolo_delta = state.ft.held_tremolo;
         }
 
         state.vibrato_delta = 0;
@@ -914,7 +1001,7 @@ impl Player {
         let finetune = state.finetune as i32;
         let mut period = state.period;
         // A glissando rounds a gliding note to the nearest semitone.
-        if state.ft.glissando && state.ft.glided {
+        if state.ft.glissando && state.ft.glided && !exactly(module) {
             period = period_in(linear, note_of(linear, period, finetune, exact) - 13, finetune, exact);
         }
         if state.ft.arpeggio != 0 && !quirks.has(Quirk::ArpeggioCountsDown) {
@@ -956,7 +1043,14 @@ impl Player {
                 }
             }
         }
-        let fasttracker = !module.tracker.starts_with("ModPlug Tracker");
+        if exactly(module) {
+            if state.ft.arpeggio != 0 && !first {
+                state.ft.heard = period;
+            }
+            state.vibrato_delta = state.ft.heard.max(1) - state.period;
+            return;
+        }
+        let fasttracker = !module.by_modplug();
         if fasttracker && !(state.ft.vibrato && !first) {
             // No vibrato moves the pitch this tick (FastTracker's never does
             // on a row's first): it keeps the last one's bend, unless an
@@ -973,19 +1067,7 @@ impl Player {
                 state.vibrato_position = state.vibrato_position.wrapping_add(state.vibrato_speed);
             }
             let delta = if fasttracker {
-                // FastTracker's table, its size worked out before its sign.
-                const TABLE: [u8; 32] =
-                    [0, 24, 49, 74, 97, 120, 141, 161, 180, 197, 212, 224, 235, 244, 250, 253, 255, 253, 250, 244, 235, 224, 212, 197, 180, 161, 141, 120, 97, 74, 49, 24];
-                let position = state.vibrato_position & 63;
-                let falling = position >= 32;
-                let size = match state.vibrato_wave & 3 {
-                    0 => TABLE[(position & 31) as usize],
-                    1 if falling => !((position & 31) << 3),
-                    1 => (position & 31) << 3,
-                    _ => 255,
-                };
-                let size = ((size as u32 * state.vibrato_depth as u32) >> 5) as u8 as i32;
-                let delta = if falling { -size } else { size };
+                let delta = state.vibrato_bend();
                 state.ft.held_vibrato = delta;
                 state.ft.held_base = state.period;
                 delta
@@ -1034,7 +1116,7 @@ impl Player {
             // is no note at all.
             let state = &self.channels[channel];
             let mut transpose = state.ft.transpose as i32;
-            let exact = !module.tracker.starts_with("ModPlug Tracker");
+            let exact = !module.by_modplug();
             if exact && !glide && fx != Fx::KeyOff(0) {
                 transpose = self.fasttracker_transpose(module, channel, note);
                 let state = &mut self.channels[channel];
@@ -1050,7 +1132,7 @@ impl Player {
             }
         }
         // `K00` takes the place of the note and instrument beside it.
-        let modplug = module.tracker.starts_with("ModPlug Tracker");
+        let modplug = module.by_modplug();
         if fx == Fx::KeyOff(0) && (modplug || !glide) {
             if !modplug {
                 // FastTracker 2 releases the key first, which with no
@@ -1093,8 +1175,8 @@ impl Player {
                 self.voices[channel].fading = true;
             }
             // FastTracker 2 starts the tremor over for a delayed one.
-            if !first && !module.tracker.starts_with("ModPlug Tracker") {
-                self.channels[channel].ft.tremor = 0x20;
+            if !first && !module.by_modplug() {
+                self.channels[channel].start_over(module);
             }
         } else if !first && quirks.has(Quirk::DelayedNoteRetriggers) {
             // FastTracker: whatever is delayed, the envelopes start over.
@@ -1103,25 +1185,25 @@ impl Player {
             restart = true;
             glide = false;
             // (The tremor starts over with them.)
-            if !module.tracker.starts_with("ModPlug Tracker") {
-                self.channels[channel].ft.tremor = 0x20;
+            if !module.by_modplug() {
+                self.channels[channel].start_over(module);
             }
             let state = &self.channels[channel];
-            if note == 0 && !module.tracker.starts_with("ModPlug Tracker") {
+            if note == 0 && !module.by_modplug() {
                 note = self.fasttracker_again(module, channel);
             } else if note == 0 {
                 note = if state.note == 0 { 0 } else { (state.note as i32 - state.ft.transpose as i32).clamp(0, 255) as u8 };
             } else if !is_note(note) {
                 note = 0;
                 // (FastTracker 2 brings the volume back only for a number.)
-                reload |= module.tracker.starts_with("ModPlug Tracker");
+                reload |= module.by_modplug();
             } else if number != 0 {
                 keep = true;
             }
             self.channels[channel].ft.started = is_note(note);
         }
 
-        let fasttracker = !module.tracker.starts_with("ModPlug Tracker");
+        let fasttracker = !module.by_modplug();
         if reload && note == 0 && fasttracker {
             // FastTracker 2: what the last note started with.
             let state = &mut self.channels[channel];
@@ -1141,8 +1223,8 @@ impl Player {
         }
         // An instrument number stops a tremor, unless beside a key-off,
         // which FastTracker 2 starts nothing over for.
-        if number != 0 && (note != NOTE_OFF || module.tracker.starts_with("ModPlug Tracker")) {
-            self.channels[channel].ft.tremor = 0x20;
+        if number != 0 && (note != NOTE_OFF || module.by_modplug()) {
+            self.channels[channel].start_over(module);
         }
         if restart {
             let voice = &mut self.voices[channel];
@@ -1179,7 +1261,7 @@ impl Player {
                 // alone; ModPlug Tracker gave it the sample's.)
                 let unused = state.sample_number == 0
                     && state.instrument == 0
-                    && module.tracker.starts_with("ModPlug Tracker");
+                    && module.by_modplug();
                 self.fasttracker_instrument(song, channel, waiting, glide, unused, false);
                 self.channels[channel].waiting_instrument = 0;
             }
@@ -1215,7 +1297,7 @@ impl Player {
     /// The note a retrigger starts again, 0 for none.
     fn fasttracker_again(&self, module: &Module, channel: usize) -> u8 {
         let state = &self.channels[channel];
-        if module.tracker.starts_with("ModPlug Tracker") {
+        if module.by_modplug() {
             return state.pattern_note;
         }
         let last = state.ft.last;
@@ -1297,7 +1379,7 @@ impl Player {
             // (FastTracker 2 presses the key again only for a number in
             // the cell; one taken up from an earlier row leaves the note
             // released.)
-            if from_cell || module.tracker.starts_with("ModPlug Tracker") {
+            if from_cell || module.by_modplug() {
                 voice.key_off = false;
                 voice.fading = false;
             }
@@ -1328,7 +1410,7 @@ impl Player {
         let state = &self.channels[channel];
         let from_cell = state.cell.instrument != 0;
         let named = definition(module, state.instrument);
-        let fasttracker = !module.tracker.starts_with("ModPlug Tracker");
+        let fasttracker = !module.by_modplug();
         // A key the instrument leaves empty has no sample; nor, in
         // FastTracker 2, has an instrument that is not there.
         let sample = match named {
@@ -1403,6 +1485,7 @@ impl Player {
                     if real != LOWEST {
                         state.period = period;
                         state.ft.held_vibrato = 0;
+                        state.ft.heard = period;
                     }
                     self.fasttracker_start(song, channel, None);
                 }
@@ -1416,6 +1499,7 @@ impl Player {
         if (!glide && !pitchless) || state.period == 0 {
             state.period = period;
             state.ft.held_vibrato = 0;
+            state.ft.heard = period;
         }
         if glide {
             // Only a glide's note is somewhere to glide to: a plain note
@@ -1426,11 +1510,8 @@ impl Player {
             state.sample_number = sample + 1;
             state.sample = sample;
             state.ft.glided = false;
-            if state.vibrato_wave < 4 {
-                state.vibrato_position = 0;
-            }
-            if state.tremolo_wave < 4 {
-                state.tremolo_position = 0;
+            if !exactly(module) {
+                state.restart_waves();
             }
             self.fasttracker_start(song, channel, Some(sample));
         }
@@ -1443,7 +1524,7 @@ impl Player {
         // ...and presses the key again: FastTracker 2 leaves a note with
         // no number released, fading on. (ModPlug Tracker pressed the key
         // again for any note that is not a glide.)
-        let modplug = module.tracker.starts_with("ModPlug Tracker");
+        let modplug = module.by_modplug();
         if !glide && (from_cell || modplug) {
             voice.key_off = false;
         }
@@ -1481,6 +1562,7 @@ impl Player {
             fade_step: old.fade_step,
             vibrato_position: old.vibrato_position,
             vibrato_depth: old.vibrato_depth,
+            vibrato_swept: old.vibrato_swept,
             ..Voice::default()
         };
         self.displace(&song.module, channel);
@@ -1494,7 +1576,7 @@ impl Player {
         let voice = &mut self.voices[channel];
         voice.key_off = true;
         let Some(instrument) = instrument else { return };
-        if !module.tracker.starts_with("ModPlug Tracker") {
+        if !module.by_modplug() {
             // FastTracker 2 pulls the counts back (the panning envelope's
             // only when it is off, a slip of its own), and fades any
             // released note.
@@ -1544,7 +1626,7 @@ impl Player {
 
     /// Tone portamento: sets the speed, and after the first tick moves
     /// the pitch towards the target.
-    fn fasttracker_glide(&mut self, channel: usize, speed: u16, first: bool) {
+    fn fasttracker_glide(&mut self, linear: bool, channel: usize, speed: u16, first: bool) {
         let sticks = self.quirks.has(Quirk::GlideArrivesFromBelow);
         let state = &mut self.channels[channel];
         state.ft.glided = true;
@@ -1573,6 +1655,11 @@ impl Player {
             if there {
                 state.ft.glide_way = 1;
             }
+            state.ft.heard = state.period;
+            if state.ft.glissando {
+                let (finetune, exact) = (state.finetune as i32, self.quirks.has(Quirk::FinetuneEighths));
+                state.ft.heard = period_in(linear, note_of(linear, state.period, finetune, exact) - 13, finetune, exact);
+            }
             return;
         }
         if state.period < target || state.ft.glide_arrived {
@@ -1591,6 +1678,34 @@ impl Player {
 
     /// `E9x`: the note again every so many ticks, envelopes and all.
     fn fasttracker_retrigger(&mut self, song: &Song, channel: usize, every: u32, ticks: u32) {
+        if exactly(&song.module) {
+            // FastTracker 2 starts the note and all that goes with it over,
+            // even one whose key was released. (`E90` is a note's own row.)
+            let tick = self.tick;
+            if if every == 0 { ticks == 0 } else { ticks != 0 && tick % every == 0 } {
+                self.fasttracker_start_again(song, channel);
+                let state = &mut self.channels[channel];
+                if every == 0 && state.cell.instrument != 0 {
+                    // The number beside it brings the volume of what has
+                    // just started, unless the volume column has its own.
+                    let (volume, pan) = state.ft.old.unwrap_or((0, 128));
+                    if !matches!(state.cell.vol_cmd, VolCmd::Volume | VolCmd::FineUp | VolCmd::FineDown) {
+                        state.volume = volume;
+                    }
+                    if state.cell.vol_cmd != VolCmd::Panning {
+                        state.pan = pan;
+                    }
+                }
+                if every != 0 {
+                    self.channels[channel].start_over(&song.module);
+                    let voice = &mut self.voices[channel];
+                    voice.restart_envelopes(fade_from(&song.module, voice.instrument));
+                    voice.restart_auto_vibrato();
+                    (voice.key_off, voice.fading, voice.fade) = (false, false, 65536);
+                }
+            }
+            return;
+        }
         let state = &mut self.channels[channel];
         let mut count = state.retrigger_count;
         let mut due = false;
@@ -1619,9 +1734,33 @@ impl Player {
         self.channels[channel].retrigger_count = count;
     }
 
+    /// Starts the last note again as FastTracker 2 does: on the instrument
+    /// last named, be it rows ago, its envelopes and fade-out running on.
+    fn fasttracker_start_again(&mut self, song: &Song, channel: usize) {
+        let note = self.fasttracker_again(&song.module, channel);
+        let (volume, pan) = (self.channels[channel].volume, self.channels[channel].pan);
+        let voice = &self.voices[channel];
+        let (key_off, fading, fade) = (voice.key_off, voice.fading, voice.fade);
+        let waiting = self.channels[channel].waiting_instrument;
+        if note != 0 && waiting != 0 {
+            self.channels[channel].pattern_note = note;
+            self.fasttracker_instrument(song, channel, waiting, false, false, false);
+            self.channels[channel].waiting_instrument = 0;
+        }
+        self.fasttracker_play(song, channel, note, false, false);
+        let voice = &mut self.voices[channel];
+        (voice.key_off, voice.fading, voice.fade) = (key_off, fading, fade);
+        let state = &mut self.channels[channel];
+        (state.volume, state.pan) = (volume, pan);
+        state.ft.quick |= note != 0;
+    }
+
     /// `Rxy`: the note again every `y` ticks with a change of volume. The
     /// count of ticks runs on from row to row.
     fn fasttracker_multi_retrigger(&mut self, song: &Song, channel: usize, parameter: u8, first: bool) {
+        if exactly(&song.module) {
+            return self.fasttracker_multi_retrigger_exactly(song, channel, parameter, first);
+        }
         let odd = self.quirks.has(Quirk::RetriggerFirstTick);
         let state = &mut self.channels[channel];
         let cell = state.cell;
@@ -1670,11 +1809,108 @@ impl Player {
         }
         self.channels[channel].retrigger_count = count + 1;
     }
+
+    /// `Rxy` as FastTracker 2 has it.
+    fn fasttracker_multi_retrigger_exactly(&mut self, song: &Song, channel: usize, parameter: u8, first: bool) {
+        let state = &mut self.channels[channel];
+        let cell = state.cell;
+        // What the volume column came to, other than nothing, puts the
+        // first tick's work off.
+        let column = match cell.vol_cmd {
+            VolCmd::None => 0,
+            VolCmd::Volume | VolCmd::VibratoSpeed | VolCmd::Panning => cell.vol as i32,
+            VolCmd::FineUp | VolCmd::FineDown => state.volume,
+            _ => 1,
+        };
+        if first && column != 0 {
+            return;
+        }
+        state.retrigger_count += 1;
+        if state.retrigger_count < (parameter & 15) as u32 {
+            return;
+        }
+        state.retrigger_count = 0;
+        let volume = state.volume;
+        let volume = match parameter >> 4 {
+            1 => volume - 1,
+            2 => volume - 2,
+            3 => volume - 4,
+            4 => volume - 8,
+            5 => volume - 16,
+            6 => (volume >> 1) + (volume >> 3) + (volume >> 4),
+            7 => volume >> 1,
+            9 => volume + 1,
+            10 => volume + 2,
+            11 => volume + 4,
+            12 => volume + 8,
+            13 => volume + 16,
+            14 => (volume >> 1) + volume,
+            15 => volume + volume,
+            _ => volume,
+        };
+        self.fasttracker_start_again(song, channel);
+        let state = &mut self.channels[channel];
+        state.volume = volume.clamp(0, 64);
+        state.ft.held_tremolo = 0;
+        state.ft.quick = true;
+        match cell.vol_cmd {
+            VolCmd::Volume => state.volume = (cell.vol as i32).min(64),
+            VolCmd::Panning => state.pan = (cell.vol as i32 * 4).min(255),
+            _ => {}
+        }
+    }
+}
+
+impl super::Channel {
+    /// How far FastTracker's vibrato bends the period where it stands.
+    fn vibrato_bend(&self) -> i32 {
+        let position = self.vibrato_position & 63;
+        let falling = position >= 32;
+        let size = match self.vibrato_wave & 3 {
+            0 => SINE[(position & 31) as usize],
+            1 if falling => !((position & 31) << 3),
+            1 => (position & 31) << 3,
+            _ => 255,
+        };
+        let size = ((size as u32 * self.vibrato_depth as u32) >> 5) as u8 as i32;
+        if falling { -size } else { size }
+    }
+
+    /// A tick of FastTracker 2's vibrato.
+    fn vibrate(&mut self) {
+        self.ft.heard = self.period + self.vibrato_bend();
+        self.vibrato_position = self.vibrato_position.wrapping_add(self.vibrato_speed);
+    }
+
+    /// What an instrument number, a delayed note and `E9x` start over: the
+    /// tremor and, in FastTracker 2, the vibrato, the tremolo and `Rxy`'s
+    /// count. (There a note alone starts none of them over.)
+    fn start_over(&mut self, module: &Module) {
+        self.ft.tremor = 0x20;
+        if exactly(module) {
+            self.restart_waves();
+            self.retrigger_count = 0;
+        }
+    }
+
+    fn restart_waves(&mut self) {
+        if self.vibrato_wave < 4 {
+            self.vibrato_position = 0;
+        }
+        if self.tremolo_wave < 4 {
+            self.tremolo_position = 0;
+        }
+    }
 }
 
 /// A pitch slide of `amount` (positive raises the pitch), within the
 /// range FastTracker's periods have.
 fn slide_pitch(state: &mut super::Channel, amount: i32) {
+    move_pitch(state, amount);
+    state.ft.heard = state.period;
+}
+
+fn move_pitch(state: &mut super::Channel, amount: i32) {
     if state.period == 0 || amount == 0 {
         return;
     }
@@ -1808,6 +2044,40 @@ mod tests {
                 state.period + state.vibrato_delta
             })
             .collect()
+    }
+
+    #[test]
+    fn fasttracker_keeps_what_was_heard_last() {
+        // Each tick's volume, or period, as the voice has it.
+        let ticks = |cells: Vec<Cell>, count: usize| {
+            let mut player = play(cells);
+            (0..count)
+                .map(|_| {
+                    peaks(&mut player, 960);
+                    let state = &player.channels[0];
+                    (state.volume + state.tremolo_delta, state.period + state.vibrato_delta)
+                })
+                .collect::<Vec<_>>()
+        };
+        let fx = |effect: u8, param: u8| Cell { effect, param, ..Cell::default() };
+        let half = Cell { vol_cmd: VolCmd::Volume, vol: 32, ..cell(49, 1) };
+        // A tremolo's last volume stays after it, until one is set.
+        let tremolo = ticks(vec![half, fx(7, 0x4F), Cell::default(), fx(12, 32)], 24);
+        assert!(tremolo[11].0 != 32);
+        assert!(tremolo[12..18].iter().all(|tick| tick.0 == tremolo[11].0));
+        assert_eq!(tremolo[18].0, 32);
+        // A slide in the effect column overrides the volume column's vibrato.
+        let vibrato = |effect, param| Cell { vol_cmd: VolCmd::VibratoDepth, vol: 15, effect, param, ..Cell::default() };
+        let speed = Cell { vol_cmd: VolCmd::VibratoSpeed, vol: 8, ..cell(49, 1) };
+        let alone = ticks(vec![speed, vibrato(0, 0)], 12);
+        let beside = ticks(vec![speed, vibrato(1, 1)], 12);
+        assert!(alone[8].1 != alone[0].1);
+        assert_eq!(beside[8].1, beside[0].1 - 2 * 4);
+        // `R6y` leaves 44 of 64, not two thirds nor five eighths.
+        assert_eq!(ticks(vec![cell(49, 1), fx(27, 0x66)], 12)[11].0, 44);
+        // A slide in the volume column is not `A00`'s to remember.
+        let down = Cell { vol_cmd: VolCmd::SlideDown, vol: 2, ..Cell::default() };
+        assert_eq!(ticks(vec![cell(49, 1), down, fx(10, 0), Cell::default()], 18)[17].0, 54);
     }
 
     #[test]

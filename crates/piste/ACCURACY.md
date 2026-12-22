@@ -53,6 +53,13 @@ rest are at the faintest volumes, where the Sound Blaster's eight bits
 round coarsely, and at extreme pitches, which fold over differently at its
 22 kHz. On AdLib channels every tick agrees.
 
+Songs FastTracker 2 saved are checked the same way against ft2play, with
+envelopes, automatic vibrato, row delays and both kinds of periods. Every
+tick agrees for each effect alone and for most songs of all of them mixed;
+the rest, down to 97%, are ticks where slides have run off the top of the
+range and the note is played at millions of samples a second. (This holds
+for songs OpenMPT did not make: those follow OpenMPT.)
+
 st3play itself is corrected in one place: for notes above 65535 Hz it
 works out the pitch in signed arithmetic that overflows, and some of them
 race through their sample and fall silent. Scream Tracker divided
