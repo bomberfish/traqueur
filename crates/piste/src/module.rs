@@ -702,6 +702,34 @@ pub struct UltraSample {
     pub finetune: i16,
 }
 
+/// A song's patterns as Farandole Composer keeps them, whose effects are its
+/// own.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Farandole {
+    /// By the number the order list gives them.
+    pub patterns: Vec<FarPattern>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FarPattern {
+    /// The last row it plays.
+    pub last: usize,
+    pub cells: Vec<FarCell>,
+}
+
+/// A cell of one of them, as the file has it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FarCell {
+    /// Counting from 1, 0 for none.
+    pub note: u8,
+    /// Counting from 0.
+    pub sample: u8,
+    /// 1..=16, 0 for none.
+    pub volume: u8,
+    /// The effect in the upper four bits, its parameter in the others.
+    pub effect: u8,
+}
+
 #[derive(Clone, Debug)]
 pub struct Module {
     pub format: Format,
@@ -835,6 +863,8 @@ pub struct Module {
     pub digitrakker: Option<Box<DigiTrakker>>,
     /// ...and an UltraTracker song's.
     pub ultratracker: Option<Box<UltraTracker>>,
+    /// ...and a Farandole Composer song's.
+    pub farandole: Option<Box<Farandole>>,
     /// Periods are clamped to the Amiga's range (ProTracker, S3M's flag).
     pub amiga_limits: bool,
     /// Music for the Amiga's own sound chip, which the player can imitate.
@@ -934,6 +964,7 @@ impl Module {
             xtracker: None,
             digitrakker: None,
             ultratracker: None,
+            farandole: None,
             amiga_limits: false,
             amiga: false,
             pan_law: if format == Format::Xm { PanLaw::EqualPower } else { PanLaw::Linear },

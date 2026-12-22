@@ -57,9 +57,9 @@ const FEWEST_VOICES: usize = 14;
 /// The card's volumes are logarithmic, 256 to a doubling. A ramp goes through
 /// so many in a frame of the card's, and faster to stop a voice.
 const RAMP: f32 = 17.0;
-const STOP: f32 = 63.0;
+pub(super) const STOP: f32 = 63.0;
 /// Below this nothing is heard.
-const CLOSED: u16 = 0x200;
+pub(super) const CLOSED: u16 = 0x200;
 /// The loudest there is.
 const LOUDEST: u16 = 0xF70;
 
@@ -142,6 +142,18 @@ pub(super) struct State {
     told: bool,
 }
 
+/// Where a volume of the card's is, where it goes and how fast.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Ramp {
+    pub from: u16,
+    pub to: u16,
+    /// Whether it has just begun.
+    pub told: bool,
+    pub pan: u8,
+    /// Steps to each frame of the card's.
+    pub pace: f32,
+}
+
 /// Whether UltraTracker saved the song.
 pub(super) fn made(module: &Module) -> bool {
     module.ultratracker.is_some()
@@ -201,7 +213,7 @@ fn card_volume(volume: u8) -> u16 {
     0x800 + (doublings << 8) + past - (past == 0) as u16
 }
 
-fn gain(volume: u16) -> f32 {
+pub(super) fn gain(volume: u16) -> f32 {
     let linear = |volume: u16| (256 + (volume & 0xFF)) as f32 * ((volume >> 8) as f32).exp2();
     linear(volume) / linear(LOUDEST)
 }
@@ -815,10 +827,20 @@ impl Player {
     /// Sends a voice's volume where the card's ramps take it, and returns the
     /// gains it will come to on either side.
     pub(super) fn ultra_gains(&self, voice: &mut Voice, silenced: bool, separation: f32, scale: f32) -> (f32, f32) {
-        let speed = (self.ultra_card_rate() / self.rate as f64) as f32;
+        let state = self.channels.get(voice.channel).filter(|_| voice.foreground && !silenced);
+        let ramp = state.map(|state| {
+            let now = &state.ultra;
+            Ramp { from: now.level(), to: now.to, told: now.told, pan: now.pan, pace: RAMP }
+        });
+        self.card_gains(voice, ramp, self.ultra_card_rate(), separation, scale)
+    }
+
+    /// The same, for any program that leaves its volumes to the card's ramps.
+    /// Without one, the voice is being stopped.
+    pub(super) fn card_gains(&self, voice: &mut Voice, now: Option<Ramp>, card_rate: f64, separation: f32, scale: f32) -> (f32, f32) {
+        let speed = (card_rate / self.rate as f64) as f32;
         let ratio = |far: f32, ramp: f32| (ramp * speed * far.signum() / 256.0).exp2();
-        let state = self.channels.get(voice.channel).filter(|_| voice.foreground);
-        let Some(now) = state.map(|state| state.ultra).filter(|_| !silenced) else {
+        let Some(now) = now else {
             if self.ramping && voice.card_volume > CLOSED {
                 let far = CLOSED as f32 - voice.card_volume as f32;
                 let gains = (voice.gains.left, voice.gains.right);
@@ -841,9 +863,8 @@ impl Player {
         };
         let gains = sides(now.to);
         if self.ramping && (now.told || voice.fresh || voice.card_volume == 0) {
-            let from = now.level();
-            let far = now.to as f32 - from as f32;
-            voice.gains.slide(sides(from.max(CLOSED + 1)), gains, ratio(far, RAMP), (far.abs() / (RAMP * speed)).ceil() as u32);
+            let far = now.to as f32 - now.from as f32;
+            voice.gains.slide(sides(now.from.max(CLOSED + 1)), gains, ratio(far, now.pace), (far.abs() / (now.pace * speed)).ceil() as u32);
         }
         voice.card_volume = now.to;
         gains

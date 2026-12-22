@@ -1,15 +1,20 @@
 //! Farandole Composer `.far` files.
 //!
 //! Sixteen channels, patterns of any length with a break row in their
-//! header, and effects of the format's own that are translated the way
-//! libopenmpt translates them, into Scream Tracker's letters.
+//! header, and effects of the format's own. The player goes by those as the
+//! file has them (see `player/farandole.rs`); the patterns on show have them
+//! translated the way libopenmpt does, into Scream Tracker's letters.
 
 use crate::load::common::{Cmd, Grid, MAX_PADDING, Retry, Rules, no_pattern, orders, read_sample};
 use crate::load::reader::{LoadError, Pcm, Reader, Result, decode_text};
-use crate::module::{ChannelSetting, Format, Loop, LoopKind, Module, Sample};
+use crate::module::{ChannelSetting, FarCell, FarPattern, Farandole, Format, Loop, LoopKind, Module, Pattern, Sample};
 
 const CHANNELS: usize = 16;
 const HEADER_LENGTH: usize = 98;
+/// The most rows it has room for in a pattern, and how many one that is not
+/// in the file has.
+const MOST_ROWS: usize = 256;
+const BLANK_ROWS: usize = 64;
 /// The message is a screen of lines this wide, without line ends.
 const MESSAGE_WIDTH: usize = 132;
 
@@ -104,14 +109,17 @@ pub fn load(data: &[u8]) -> Result<Module> {
 
     let order_bytes = reader.bytes(256)?;
     let _pattern_count = reader.u8()?;
-    let order_count = reader.u8()? as usize;
+    // (It goes by the end marker alone.)
+    let _order_count = reader.u8()?;
     let restart = reader.u8()? as usize;
     let mut pattern_sizes = [0usize; 256];
     for size in pattern_sizes.iter_mut() {
         *size = reader.u16le()? as usize;
     }
-    module.orders = orders(&order_bytes[..order_count], Some(0xFF), Some(0xFE));
-    module.restart = restart;
+    let order_count = order_bytes.iter().position(|order| *order == 0xFF).unwrap_or(order_bytes.len());
+    module.orders = orders(&order_bytes[..order_count], None, None);
+    module.restart = if restart < order_count { restart } else { 0 };
+    let mut far = Farandole::default();
 
     reader.seek(header_length)?;
     for (index, size) in pattern_sizes.iter().enumerate() {
@@ -120,18 +128,20 @@ pub fn load(data: &[u8]) -> Result<Module> {
         }
         let chunk = reader.bytes_lenient(*size);
         // Two bytes of header, then four bytes per channel per row.
-        let rows = size.saturating_sub(2) / (CHANNELS * 4);
-        if rows == 0 {
-            continue;
-        }
         let mut chunk = Reader::new(chunk);
         let break_row = chunk.u8().unwrap_or(0) as usize;
+        // It plays the row after the one named, too, whether or not the file
+        // has it.
+        let last = (break_row + 1).min(MOST_ROWS - 1);
+        let rows = (size.saturating_sub(2) / (CHANNELS * 4)).clamp(last + 1, MOST_ROWS);
+        let mut cells = vec![FarCell::default(); rows * CHANNELS];
         // What used to be the pattern's tempo.
         let _ = chunk.u8();
         let mut grid = Grid::new(rows, CHANNELS);
-        for event in grid.events.iter_mut() {
+        for (event, cell) in grid.events.iter_mut().zip(&mut cells) {
             let Ok(bytes) = chunk.bytes(4) else { break };
             let (note, instrument, volume, effect) = (bytes[0], bytes[1], bytes[2], bytes[3]);
+            *cell = FarCell { note, sample: instrument, volume, effect };
             if (1..=72).contains(&note) {
                 event.note = note + 36;
                 event.instrument = instrument.saturating_add(1);
@@ -156,14 +166,29 @@ pub fn load(data: &[u8]) -> Result<Module> {
             event.param = if event.cmd == Cmd::None { 0 } else { param };
         }
         // The row the pattern ends at, if it is not the last.
-        if break_row > 0 && break_row + 2 < rows {
-            grid.write_effect(break_row + 1, Cmd::Break, 0, Retry::NextRow);
+        if last + 1 < rows {
+            grid.write_effect(last, Cmd::Break, 0, Retry::NextRow);
         }
         if module.patterns.len() <= index {
             module.patterns.resize_with(index + 1, no_pattern);
+            far.patterns.resize_with(index + 1, FarPattern::default);
         }
         module.patterns[index] = grid.pattern(&rules);
+        far.patterns[index] = FarPattern { last, cells };
     }
+    // One the file lacks is blank.
+    for order in &module.orders {
+        let index = *order as usize;
+        if module.patterns.len() <= index {
+            module.patterns.resize_with(index + 1, no_pattern);
+            far.patterns.resize_with(index + 1, FarPattern::default);
+        }
+        if module.patterns[index].rows == 0 {
+            module.patterns[index] = Pattern { rows: BLANK_ROWS, cells: vec![Default::default(); BLANK_ROWS * CHANNELS] };
+            far.patterns[index].last = BLANK_ROWS - 1;
+        }
+    }
+    module.farandole = Some(Box::new(far));
 
     // Samples: a bit per slot says which are there.
     let Ok(map) = reader.bytes(8) else { return Ok(module) };
@@ -181,7 +206,9 @@ pub fn load(data: &[u8]) -> Result<Module> {
         let mut loop_start = header.u32le()?;
         let mut loop_end = header.u32le()?;
         let kind = header.u8()?;
-        let loop_flags = header.u8()?;
+        // It loops whatever has somewhere to loop from, not what this says.
+        let _loop_flags = header.u8()?;
+        let looped = loop_end >= 5;
         let pcm = Pcm { bits16: kind & 1 != 0, ..Pcm::default() };
         if pcm.bits16 {
             length /= 2;
@@ -196,7 +223,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
         sample.volume = (volume as u32 * 4).min(64) as u8;
         (sample.data, _) = read_sample(&mut reader, pcm, length as usize, &mut padding);
         let end = loop_end.min(sample.data.len() as u32);
-        if loop_flags & 8 != 0 && end > loop_start {
+        if looped && end > loop_start {
             sample.loop_ = Loop { kind: LoopKind::Forward, start: loop_start, end };
         }
     }
@@ -206,7 +233,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::module::{NOTE_NONE, ORDER_SKIP, VolCmd};
+    use crate::module::{NOTE_NONE, VolCmd};
 
     /// A file with one four-row pattern (number 1; slot 0 is empty) and
     /// one sample in slot 1.
@@ -228,6 +255,8 @@ mod tests {
         file.extend(message);
         let mut orders = [0xFFu8; 256];
         orders[..3].copy_from_slice(&[1, 0xFE, 1]);
+        // (Past the end.)
+        orders[4] = 1;
         file.extend(orders);
         file.extend([2, 3, 0]);
         let rows = 4;
@@ -269,14 +298,20 @@ mod tests {
         assert_eq!(module.slide_hertz, Some((36318, 1024)));
         assert!(module.one_loop_at_a_time);
         assert_eq!(module.vibrato, crate::module::Vibrato::Plain { shift: 6, rests: false });
-        assert_eq!(module.orders, vec![1, ORDER_SKIP, 1]);
+        assert_eq!(module.orders, vec![1, 0xFE, 1]);
         assert_eq!(module.channel_settings[3].pan, 0x38);
-        assert_eq!(module.patterns.len(), 2);
+        assert_eq!(module.patterns.len(), 255);
         assert_eq!(module.patterns[0].rows, 0);
         let pattern = &module.patterns[1];
         assert_eq!((pattern.rows, pattern.cells.len()), (4, 64));
         let cell = pattern.cells[0];
         assert_eq!((cell.note, cell.instrument, cell.vol_cmd, cell.vol), (49, 2, VolCmd::Volume, 64));
+        // The player has it as it was, and pattern 254, which the file lacks,
+        // as 64 blank rows.
+        let far = module.farandole.as_ref().unwrap();
+        assert_eq!((far.patterns[1].last, far.patterns[254].last), (2, 63));
+        assert_eq!(far.patterns[1].cells[0], FarCell { note: 13, sample: 1, volume: 16, effect: 0x12 });
+        assert_eq!(module.patterns[254].rows, 64);
         // Slide up 2: a fine slide.
         assert_eq!((cell.effect, cell.param), (6, 0xF2));
         // Slide to volume 3.
@@ -308,6 +343,22 @@ mod tests {
         file[pattern] = 2;
         let module = load(&file).unwrap();
         assert!(module.patterns[1].cells[16..].iter().all(|cell| cell.is_empty()));
+        // One past the rows the file has adds what is missing.
+        file[pattern] = 9;
+        let module = load(&file).unwrap();
+        assert_eq!((module.patterns[1].rows, module.farandole.unwrap().patterns[1].last), (11, 10));
+    }
+
+    #[test]
+    fn whatever_has_a_loop_end_loops() {
+        let mut file = demo();
+        let sample = file.len() - 8 - 2;
+        // Its flag says no, its end is far enough.
+        file[sample + 1] = 0;
+        assert_eq!(load(&file).unwrap().samples[1].loop_.kind, LoopKind::Forward);
+        file[sample + 1] = 8;
+        file[sample - 4] = 4;
+        assert_eq!(load(&file).unwrap().samples[1].loop_, Loop::default());
     }
 
     #[test]

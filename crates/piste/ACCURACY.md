@@ -195,6 +195,7 @@ windows over about the first half minute.
 | DigiTrakker 3.2, Gravis Ultrasound | 53 | 0.588 to 0.999 |
 | UltraTracker 1.5, Gravis Ultrasound | 15 | 0.880 to 0.980 |
 | UltraTracker 1.61, Gravis Ultrasound | 12 | 0.612 to 0.944 |
+| Farandole Composer 1.00, Gravis Ultrasound | 37 | 0.307 to 0.781 |
 
 FastTracker 2.09 is also compared sample by sample, with the emulator's mixer
 set to its 44,000 Hz and the emulator's own filters undone. That explains the
@@ -678,6 +679,68 @@ What remains:
 - three things read but not copied: a voice that has stopped holds its last
   value, a break past row 63 plays what lies after the pattern, and `E90`
   before any other number stops the program.
+
+### Farandole Composer
+
+Farandole Composer plays on a Gravis Ultrasound only. Its files do not say
+which version saved them: all 37 of Modland's have the same number in the
+header, and every version writes it. Two use effects that came with 0.94 and
+0.95; the rest could be from any. 1.00, a rewrite, was read from memory and is
+the one piste follows.
+
+All 37 were recorded in it for 46 seconds, and a small song of 71 cases that
+goes through every effect. The mean went from 0.334 to 0.560. That is low for
+notes that are right, and nearly all of it is in when each starts: the program
+waits for one volume ramp to end before it tells the card of the next, so the
+notes of a row come in one after another, and in DOSBox-X a ramp ends only on
+the next thousandth of a second. With that copied, and the best of four starts,
+the mean is 0.789. With each channel let start by itself, within 6 ms, piste's
+channels account for 0.962 of the songs on average, and for less than 0.9 of
+one. In the small song nearly every fiftieth of a second matches.
+
+That one, 2862bbfb, has a tempo effect on every row, and each starts the timer
+afresh once the program gets to it. What the program itself takes, some 2 ms a
+row in the emulator, is added every time, and piste, which takes it for
+nothing, comes out a quarter of a second ahead after 24 seconds. Past those
+rows it matches as the others do. In two more (923351cb and a8d6a0d6) the same
+2 to 4 ms decide whether a crowded row runs into one call of the timer or two.
+One song, f888b1ae, scores less than before, 0.640 against 0.700: it used to
+drift by 130 ms, which the scoring follows, and now does not, but its channels
+echo each other closely enough for a thousandth of a second to matter.
+
+The small song was played in 0.96 and 0.94 as well, and the same rules hold for
+both, down to the notes that are out of tune, but for three things none of the
+37 songs shows: 0.94 lacks the effects that came later; in 0.96 a `Cx` without
+a note silences the channel; and in 0.94 a note repeated faster than its row
+has room for goes on sounding. 0.92 and 0.93 were not played.
+
+Read, and heard in the small song:
+
+- The timer is called four times a row, for 128 divided by the tempo, plus the
+  fine tempo. It counts to 65,535 at most, so slower tempos have the count
+  halved and a call or more added, and are not in proportion. `04` puts that
+  right and `05` puts it back.
+- Notes come from a table that is not quite in tune.
+- A note without a volume is silent, and the volume column sets the level.
+- `1x` and `2x` are heard a call after the row starts, `Bx` stays until the
+  next, and `5x` sets the depth of every channel's vibrato.
+- A slide to a louder volume, when it ends, also ends a slide to a note.
+
+Read only:
+
+- A pattern ends with the row after the one its header names. One the file
+  lacks is 64 blank rows, which five songs end with.
+- A sample loops if its loop ends at 5 or later, whatever its flag says. No
+  song has the two disagree.
+- `03` stops the note.
+
+What remains:
+
+- how long the program itself took, which depends on the machine, and how long
+  a real card takes to start a note. piste counts the ramps alone;
+- the emulator's balance, as for UltraTracker;
+- two things read but not copied: a blank pattern whose length is not 64
+  comes back as 64 rows, and one whose header names row 255 never ends.
 
 ### Future Composer
 

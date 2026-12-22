@@ -333,6 +333,11 @@ impl Player {
         if super::ultratracker::made(module) {
             return self.ultra_row(channel, cell);
         }
+        if super::farandole::made(module) {
+            // (The row is read elsewhere: this is for show.)
+            self.channels[channel].cell = cell;
+            return;
+        }
         if super::composer669::made(module) {
             return self.composer_row(song, channel, cell);
         }
