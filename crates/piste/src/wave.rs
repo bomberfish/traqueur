@@ -201,6 +201,9 @@ pub(crate) enum Layout {
     /// Backwards through the whole sample, then on to and fro over all
     /// of it.
     Bouncing,
+    /// Forwards, through a sustain loop of the other kind: to and fro for
+    /// one that starts over, and the other way about (UltraTracker).
+    Turned,
 }
 
 /// A sample laid out backwards: playing these forwards plays it in
@@ -213,6 +216,10 @@ pub(crate) struct Reversed {
     whole: Wave,
     /// A ping-pong loop over everything, for [`Layout::Bouncing`].
     bouncing: Wave,
+    /// For [`Layout::Turned`], forwards; empty unless `held`.
+    turned: Wave,
+    /// `looped` is through the sample's sustain loop, not its other.
+    held: bool,
 }
 
 /// A sample's playback layouts.
@@ -245,18 +252,24 @@ impl Prepared {
     /// The same, with the ping-pong loops turning as `turn` says.
     #[cfg(test)]
     pub fn take_turning(sample: &mut Sample, turn: Turn) -> Prepared {
-        Prepared::take_with(sample, turn, false)
+        Prepared::take_with(sample, turn, false, false)
     }
 
-    /// The same, with the backwards layouts too if `backwards`.
-    pub fn take_with(sample: &mut Sample, turn: Turn, backwards: bool) -> Prepared {
+    /// The same, with the backwards layouts too if `backwards`: through the
+    /// sustain loop if `held`.
+    pub fn take_with(sample: &mut Sample, turn: Turn, backwards: bool, held: bool) -> Prepared {
         let frames = std::mem::take(&mut sample.data);
         let right = std::mem::take(&mut sample.right);
         let length = frames.len() as u32;
         let reversed = (backwards && length > 0).then(|| {
             let mirrored: Vec<i16> = frames.iter().rev().copied().collect();
             let mirrored_right: Vec<i16> = right.iter().rev().copied().collect();
-            let loop_ = sample.loop_;
+            let loop_ = if held { sample.sustain } else { sample.loop_ };
+            let kind = match loop_.kind {
+                LoopKind::PingPong => LoopKind::Forward,
+                LoopKind::Forward => LoopKind::PingPong,
+                LoopKind::None => LoopKind::None,
+            };
             let looped = if loop_.is_active() && loop_.end <= length {
                 Loop { start: length - loop_.end, end: length - loop_.start, ..loop_ }
             } else {
@@ -267,6 +280,8 @@ impl Prepared {
                 looped: Wave::build_stereo(&mirrored, &mirrored_right, looped, turn),
                 whole: Wave::build_stereo(&mirrored, &mirrored_right, Loop::default(), turn),
                 bouncing: Wave::build_stereo(&mirrored, &mirrored_right, everything, turn),
+                turned: if held { Wave::build_stereo(&frames, &right, Loop { kind, ..loop_ }, turn) } else { Wave::default() },
+                held,
             })
         });
         let main = Wave::build_stereo(&frames, &right, sample.loop_, turn);
@@ -293,6 +308,7 @@ impl Prepared {
             (Layout::Backwards, Some(reversed), _) => &reversed.looped,
             (Layout::Whole, Some(reversed), _) => &reversed.whole,
             (Layout::Bouncing, Some(reversed), _) => &reversed.bouncing,
+            (Layout::Turned, Some(reversed), _) => &reversed.turned,
         }
     }
 
@@ -308,14 +324,18 @@ impl Prepared {
         let fixed = |frames: u32| (frames as u64) << FRAC_BITS;
         let wave = self.wave(false, layout);
         let ping_pong = match layout {
+            Layout::Backwards if self.reversed.as_ref().is_some_and(|reversed| reversed.held) => {
+                self.sustain_loop.kind == LoopKind::PingPong
+            }
             Layout::Forwards | Layout::Backwards => self.main_loop.kind == LoopKind::PingPong,
+            Layout::Turned => self.sustain_loop.kind == LoopKind::Forward,
             Layout::Whole => false,
             Layout::Bouncing => true,
         };
         // A run back through an unrolled ping-pong loop, folded over.
         let folded = if ping_pong { wave.fold(position, self.turn).0 } else { position };
         match layout {
-            Layout::Forwards => folded,
+            Layout::Forwards | Layout::Turned => folded,
             _ => fixed(self.frames).saturating_sub(folded + ONE),
         }
     }
@@ -327,7 +347,7 @@ impl Prepared {
         let original = self.to_original(position, from);
         let frames = (self.frames as u64) << FRAC_BITS;
         match to {
-            Layout::Forwards => original,
+            Layout::Forwards | Layout::Turned => original,
             _ => frames.saturating_sub(original + ONE),
         }
     }
@@ -470,7 +490,7 @@ mod tests {
     #[test]
     fn backwards_layouts_mirror_the_sample() {
         let mut sample = Sample { data: frames(), loop_: Loop { kind: LoopKind::Forward, start: 2, end: 6 }, ..Sample::default() };
-        let prepared = Prepared::take_with(&mut sample, Turn::AtEnd, true);
+        let prepared = Prepared::take_with(&mut sample, Turn::AtEnd, true, false);
         assert!(prepared.has_reversed());
         // The loop, mirrored: frames 5, 4, 3, 2 over and over.
         let looped = prepared.wave(false, Layout::Backwards);
@@ -487,7 +507,7 @@ mod tests {
         assert_eq!(prepared.turn_around(at(6), Layout::Backwards, Layout::Forwards), at(3));
         // Without the effects that want them, there are none.
         let mut sample = Sample { data: frames(), ..Sample::default() };
-        let plain = Prepared::take_with(&mut sample, Turn::AtEnd, false);
+        let plain = Prepared::take_with(&mut sample, Turn::AtEnd, false, false);
         assert!(!plain.has_reversed());
         assert_eq!(plain.wave(false, Layout::Backwards).data, plain.main.data);
     }

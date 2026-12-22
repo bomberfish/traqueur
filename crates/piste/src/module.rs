@@ -667,6 +667,40 @@ pub struct DSample {
     pub end: u32,
     pub bits16: bool,
 }
+/// A song's patterns as UltraTracker keeps them, two effects to a cell, and
+/// what else of it plays only in its own way.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UltraTracker {
+    /// The version of the file format: 4 is UltraTracker 1.6's, 3 is 1.5's.
+    pub version: u8,
+    /// Each pattern's cells, row by row.
+    pub patterns: Vec<Vec<UltraCell>>,
+    pub samples: Vec<UltraSample>,
+}
+
+/// A cell of one of UltraTracker's patterns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UltraCell {
+    /// 1..=96, 0 for none.
+    pub note: u8,
+    pub instrument: u8,
+    /// Two effects: the lower four bits' parameter is `low`, the upper's
+    /// `high`.
+    pub effects: u8,
+    pub low: u8,
+    pub high: u8,
+}
+
+/// What UltraTracker knows of a sample besides its frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UltraSample {
+    /// 0..=255, a step along a logarithmic scale.
+    pub volume: u8,
+    /// The rate of its middle C, in hertz.
+    pub speed: u16,
+    /// Added to whatever rate it plays at, in hertz.
+    pub finetune: i16,
+}
 
 #[derive(Clone, Debug)]
 pub struct Module {
@@ -799,6 +833,8 @@ pub struct Module {
     pub xtracker: Option<Box<XTracker>>,
     /// ...and a DigiTrakker file.
     pub digitrakker: Option<Box<DigiTrakker>>,
+    /// ...and an UltraTracker song's.
+    pub ultratracker: Option<Box<UltraTracker>>,
     /// Periods are clamped to the Amiga's range (ProTracker, S3M's flag).
     pub amiga_limits: bool,
     /// Music for the Amiga's own sound chip, which the player can imitate.
@@ -897,6 +933,7 @@ impl Module {
             st2_vibrato: false,
             xtracker: None,
             digitrakker: None,
+            ultratracker: None,
             amiga_limits: false,
             amiga: false,
             pan_law: if format == Format::Xm { PanLaw::EqualPower } else { PanLaw::Linear },

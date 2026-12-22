@@ -42,13 +42,14 @@ impl Song {
         module.quirks.unset(Quirk::VblankSuspect);
         // Impulse Tracker's ping-pong loops turn a frame early; ModPlug
         // Tracker played its own files with the usual kind.
-        let turn = if module.format == Format::It && !module.quirks.has(Quirk::ModPlugPingPong) {
+        let turn = if module.format == Format::It && !module.quirks.has(Quirk::ModPlugPingPong) && module.ultratracker.is_none() {
             Turn::OnLastFrame
         } else {
             Turn::AtEnd
         };
         // Backwards layouts, for songs with effects that play backwards.
         let backwards = crate::player::plays_backwards(&module);
+        let held = module.ultratracker.is_some();
         if module.amiga {
             crate::paula::prepare();
         }
@@ -67,11 +68,11 @@ impl Song {
                 let (frames, loop_) = (sample.data.len() as u32, sample.loop_);
                 let lead = tails && sample.right.is_empty() && loop_.is_active() && loop_.start == 0 && loop_.end < frames;
                 if !lead {
-                    return Prepared::take_with(sample, turn, backwards);
+                    return Prepared::take_with(sample, turn, backwards, held);
                 }
                 sample.data.extend_from_within(..loop_.end as usize);
                 sample.loop_ = Loop { start: frames, end: frames + loop_.end, ..loop_ };
-                let mut prepared = Prepared::take_with(sample, turn, backwards);
+                let mut prepared = Prepared::take_with(sample, turn, backwards, held);
                 sample.loop_ = loop_;
                 prepared.frames = frames;
                 prepared

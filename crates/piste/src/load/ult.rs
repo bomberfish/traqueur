@@ -1,19 +1,41 @@
 //! UltraTracker `.ult` files.
 //!
 //! Patterns are stored a channel at a time, run-length packed, with two
-//! effects per cell: as in libopenmpt, one of them moves to the volume
-//! column where it can, else the more important one is kept. Sample loops
-//! are held until the key is released, so they load as sustain loops.
+//! effects per cell. They are kept whole for the player (see
+//! `player/ultratracker.rs`); the patterns on show, as in libopenmpt, move
+//! one of them to the volume column where they can, else keep the more
+//! important. Effect `5xC` leaves a sample's loop, so they load as sustain
+//! loops.
 
 use crate::load::common::{
     Cmd, Event, Grid, MAX_PADDING, Retry, Rules, combine, is_global, orders, padded_text, read_sample,
 };
 use crate::load::reader::{LoadError, Pcm, Reader, Result};
-use crate::module::{ChannelSetting, Format, Loop, LoopKind, Module, Sample, VolCmd};
+use crate::module::{
+    ChannelSetting, Format, Loop, LoopKind, Module, Sample, UltraCell, UltraSample, UltraTracker, VolCmd,
+};
 
 const SIGNATURE: &[u8] = b"MAS_UTrack_V00";
 const ROWS: usize = 64;
 const MAX_CHANNELS: usize = 192;
+/// Where a song has no balances, all is in the middle.
+const MIDDLE: u8 = 7;
+
+/// What a volume of the first version's comes to in the later ones', which
+/// are steps along a logarithmic scale. (From UltraTracker's own loader.)
+const FIRST_VOLUMES: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 6, 7, 7, 7, 8, 8,
+    8, 8, 9, 9, 9, 10, 10, 10, 11, 11, 12, 9, 9, 10, 10, 10, 12, 12, 13, 13, 14, 14, 15, 15,
+    16, 16, 17, 18, 19, 20, 21, 22, 22, 23, 24, 25, 26, 27, 29, 30, 30, 31, 32, 33, 34, 35, 37, 39,
+    40, 41, 43, 44, 46, 47, 48, 50, 54, 58, 62, 68, 73, 78, 83, 89, 94, 97, 101, 105, 109, 117, 121, 125,
+    131, 138, 147, 154, 164, 172, 180, 188, 197, 205, 212, 220, 229, 235, 245, 255,
+];
 
 /// One of a cell's two effects.
 fn effect(command: u8, mut param: u8, version: u8) -> (Cmd, u8) {
@@ -68,10 +90,25 @@ fn effect(command: u8, mut param: u8, version: u8) -> (Cmd, u8) {
     (cmd, param)
 }
 
+/// A cell as UltraTracker's loader leaves it.
+fn cell(note: u8, rest: &[u8], version: u8) -> UltraCell {
+    let mut cell = UltraCell { note, instrument: rest[0], effects: rest[1], low: rest[2], high: rest[3] };
+    for (effect, parameter) in [(cell.effects & 15, &mut cell.low), (cell.effects >> 4, &mut cell.high)] {
+        match effect {
+            // The first version's volumes were even steps.
+            0x0C if version == b'1' => *parameter = FIRST_VOLUMES[*parameter as usize],
+            // There were no arpeggios before the third.
+            0 if version < b'3' => *parameter = 0,
+            _ => {}
+        }
+    }
+    cell
+}
+
 /// Reads one packed event into `event` (which keeps what the new event
-/// does not set). Returns how many rows it fills and the effect that
-/// found no room in the cell.
-fn read_event(event: &mut Event, source: &mut Reader, version: u8) -> (usize, (Cmd, u8)) {
+/// does not set). Returns how many rows it fills, the effect that found no
+/// room in the cell, and the cell whole.
+fn read_event(event: &mut Event, source: &mut Reader, version: u8) -> (usize, (Cmd, u8), UltraCell) {
     let mut repeat = 1;
     let mut note = source.u8().unwrap_or(0);
     if note == 0xFC {
@@ -81,7 +118,8 @@ fn read_event(event: &mut Event, source: &mut Reader, version: u8) -> (usize, (C
     event.note = if (1..97).contains(&note) { note + 24 } else { 0 };
     let rest = source.bytes(4).unwrap_or(&[0; 4]);
     event.instrument = rest[0];
-    let (mut first, mut second) = (effect(rest[1] & 0x0F, rest[2], version), effect(rest[1] >> 4, rest[3], version));
+    let cell = cell(note, rest, version);
+    let (mut first, mut second) = (effect(cell.effects & 0x0F, cell.low, version), effect(cell.effects >> 4, cell.high, version));
     let none = (Cmd::None, 0);
 
     // Offsets are in units of four bytes, or finer with both effects.
@@ -94,20 +132,20 @@ fn read_event(event: &mut Event, source: &mut Reader, version: u8) -> (usize, (C
     };
     if first.0 == Cmd::Offset && second.0 == Cmd::Offset {
         wide_offset(event, ((second.1 as u32) << 8 | first.1 as u32) >> 6);
-        return (repeat, none);
+        return (repeat, none, cell);
     } else if first.0 == Cmd::Offset {
         let offset = first.1 as u32 * 4;
         first.1 = offset.min(255) as u8;
         if offset > 0xFF && second.0 != Cmd::Offset && weight_below_offset(second.0) {
             wide_offset(event, offset);
-            return (repeat, none);
+            return (repeat, none, cell);
         }
     } else if second.0 == Cmd::Offset {
         let offset = second.1 as u32 * 4;
         second.1 = offset.min(255) as u8;
         if offset > 0xFF && weight_below_offset(first.0) {
             wide_offset(event, offset);
-            return (repeat, none);
+            return (repeat, none, cell);
         }
     } else if first.0 == second.0 {
         second.0 = Cmd::None;
@@ -117,7 +155,7 @@ fn read_event(event: &mut Event, source: &mut Reader, version: u8) -> (usize, (C
     }
     (second, first) = combine(second, first);
     let lost = event.fill_two(first, second);
-    (repeat, lost)
+    (repeat, lost, cell)
 }
 
 /// Whether an effect gives way to a sample offset.
@@ -165,6 +203,8 @@ pub fn load(data: &[u8]) -> Result<Module> {
     module.title = padded_text(title);
     module.old_effects = true;
     module.compatible_gxx = true;
+    module.pan_law = crate::module::PanLaw::EqualPower;
+    let mut ultra = UltraTracker { version: version - b'0', ..UltraTracker::default() };
     // A tone portamento goes on until the next note.
     module.glide_carry = crate::module::GlideCarry::UntilNote;
     let lines: Vec<String> = reader.bytes(message_lines * 32)?.chunks(32).map(padded_text).collect();
@@ -174,6 +214,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
     let sample_count = reader.u8()? as usize;
     let mut lengths = Vec::with_capacity(sample_count);
     let mut bits16 = Vec::with_capacity(sample_count);
+    let mut places = Vec::with_capacity(sample_count);
     for _ in 0..sample_count {
         let mut sample = Sample { c5_speed: 8363, volume: 64, global_volume: 64, ..Sample::default() };
         // Version 1.6 added the speed, before the finetune. Headers the
@@ -191,20 +232,23 @@ pub fn load(data: &[u8]) -> Result<Module> {
         let mut loop_end = header.u32le()?;
         let size_start = header.u32le()?;
         let size_end = header.u32le()?;
-        let volume = header.u8()?;
+        let volume = match (header.u8()?, version) {
+            (volume, b'1') => FIRST_VOLUMES[volume as usize],
+            (volume, _) => volume,
+        };
         let flags = header.u8()?;
         let speed = if version >= b'4' { header.u16le()? as u32 } else { 8363 };
         let finetune = header.u16le()? as i16;
+        ultra.samples.push(UltraSample { volume, speed: speed as u16, finetune });
+        places.push((size_start, flags & 4 != 0));
         let mut length = 0;
         if size_end > size_start {
             length = size_end - size_start;
             sample.volume = ((volume as u32 + 2) / 4).min(64) as u8;
             // Doubled to fit the note range.
             sample.c5_speed = speed * 2;
-            if finetune != 0 {
-                let ratio = 2f64.powf(finetune as f64 / (12.0 * 32768.0));
-                sample.c5_speed = (sample.c5_speed as f64 * ratio).round() as u32;
-            }
+            // (The finetune is hertz, whatever the note: at its middle C.)
+            sample.c5_speed = (sample.c5_speed as i32 + finetune as i32 * 2).max(1) as u32;
             if flags & 4 != 0 {
                 loop_start /= 2;
                 loop_end /= 2;
@@ -215,7 +259,8 @@ pub fn load(data: &[u8]) -> Result<Module> {
             }
         }
         lengths.push(length as usize);
-        bits16.push(flags & 4 != 0 && length != 0);
+        sample.bits16 = flags & 4 != 0 && length != 0;
+        bits16.push(sample.bits16);
         module.samples.push(sample);
     }
 
@@ -226,28 +271,27 @@ pub fn load(data: &[u8]) -> Result<Module> {
     }
     let pattern_count = reader.u8()? as usize + 1;
     module.channels = channels;
-    for channel in 0..channels {
+    for _ in 0..channels {
         let pan = if version >= b'3' {
-            ((reader.u8().unwrap_or(0) & 0x0F) << 4) + 8
-        } else if channel & 1 != 0 {
-            192
+            reader.u8().unwrap_or(0) & 0x0F
         } else {
-            64
-        };
+            MIDDLE
+        } * 17;
         module.channel_settings.push(ChannelSetting { pan, ..ChannelSetting::default() });
     }
 
     let mut grids: Vec<Grid> = (0..pattern_count).map(|_| Grid::new(ROWS, channels)).collect();
+    ultra.patterns = vec![vec![UltraCell::default(); ROWS * channels]; pattern_count];
     let mut fix_speeds = false;
     for channel in 0..channels {
         let mut event = Event::default();
-        for grid in grids.iter_mut() {
+        for (grid, cells) in grids.iter_mut().zip(&mut ultra.patterns) {
             if reader.remaining() < 5 {
                 break;
             }
             let mut row = 0;
             while row < ROWS {
-                let (repeat, lost) = read_event(&mut event, &mut reader, version);
+                let (repeat, lost, whole) = read_event(&mut event, &mut reader, version);
                 if lost.0 != Cmd::None && is_global(lost.0, lost.1) {
                     grid.write_effect(row, lost.0, lost.1, Retry::NextRow);
                 }
@@ -260,6 +304,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
                     if let Some(cell) = grid.get_mut(row, channel) {
                         *cell = event;
                     }
+                    cells[row * channels + channel] = whole;
                     row += 1;
                 }
             }
@@ -285,12 +330,41 @@ pub fn load(data: &[u8]) -> Result<Module> {
     for ((sample, length), bits16) in module.samples.iter_mut().zip(lengths).zip(bits16) {
         let pcm = Pcm { bits16, ..Pcm::default() };
         (sample.data, _) = read_sample(&mut reader, pcm, length, &mut padding);
+    }
+    run_on(&mut module.samples, &places);
+    for sample in &mut module.samples {
         sample.sustain.end = sample.sustain.end.min(sample.data.len() as u32);
         if sample.sustain.start >= sample.sustain.end {
             sample.sustain = Loop::default();
         }
     }
+    module.ultratracker = Some(Box::new(ultra));
     Ok(module)
+}
+
+/// A loop may end a little past its sample: the card then plays what lies
+/// there in its memory, which is the sample put after it. (The file says
+/// where each is.)
+fn run_on(samples: &mut [Sample], places: &[(u32, bool)]) {
+    const FURTHEST: usize = 256;
+    for index in 0..samples.len() {
+        let (place, wide) = places[index];
+        let length = samples[index].data.len();
+        let missing = (samples[index].sustain.end as usize).saturating_sub(length);
+        if wide || length == 0 || missing == 0 || missing > FURTHEST {
+            continue;
+        }
+        let beyond: Vec<i16> = (0..missing)
+            .map(|frame| {
+                let at = place as usize + length + frame;
+                let found = samples.iter().zip(places).find_map(|(other, &(start, wide))| {
+                    other.data.get(at.checked_sub(start as usize)?).filter(|_| !wide)
+                });
+                found.copied().unwrap_or(0)
+            })
+            .collect();
+        samples[index].data.extend(beyond);
+    }
 }
 
 #[cfg(test)]
@@ -338,6 +412,20 @@ mod tests {
     }
 
     #[test]
+    fn a_16_bit_sample_is_marked_as_one() {
+        // (Offsets into one with a loop count bytes.)
+        let mut file = demo();
+        let flags = SIGNATURE.len() + 1 + 32 + 1 + 32 + 1 + 32 + 12 + 16 + 1;
+        assert_eq!(file[flags], 8);
+        assert!(!load(&file).unwrap().samples[0].bits16);
+        file[flags] = 8 | 4;
+        file.extend([0; 8]);
+        let sample = &load(&file).unwrap().samples[0];
+        assert!(sample.bits16);
+        assert_eq!((sample.sustain.start, sample.sustain.end, sample.data.len()), (1, 3, 8));
+    }
+
+    #[test]
     fn loads_a_small_file() {
         let module = load(&demo()).unwrap();
         assert_eq!(module.type_name, "ult");
@@ -347,7 +435,7 @@ mod tests {
         assert_eq!(module.message, "a line");
         assert_eq!(module.orders, vec![0, ORDER_SKIP, 0]);
         assert_eq!(module.channels, 1);
-        assert_eq!(module.channel_settings[0].pan, 0xC8);
+        assert_eq!(module.channel_settings[0].pan, 0xCC);
         let cells = &module.patterns[0].cells;
         assert_eq!(cells.len(), 64);
         // Volume 0x80 ends up in the volume column, the slide as the effect.

@@ -370,8 +370,7 @@ impl Player {
         }
         self.poly.main_before = self.poly.main;
         self.update_voices(song);
-        // (Many notes at once can take longer than a tick.)
-        self.poly.waiting = self.voices.iter().any(|voice| voice.active && voice.wait > 0);
+        self.poly_wait();
 
         let step = pace(self.tempo).max(1);
         let interrupts = (65_536 - self.poly.phase).div_ceil(step).max(1);
@@ -716,6 +715,12 @@ impl Player {
         let quietest = (from as f32 - to as f32) / 16.0;
         let start = if voice.fresh { (gains.0 * quietest.exp2(), gains.1 * quietest.exp2()) } else { (voice.gains.left, voice.gains.right) };
         voice.gains.slide(start, gains, (pace * far.signum() / 256.0).exp2(), (far.abs() / pace).ceil() as u32);
+    }
+
+    /// Notes whether any voice waits for its turn.
+    pub(super) fn poly_wait(&mut self) {
+        // (Many notes at once can take longer than a tick.)
+        self.poly.waiting = self.voices.iter().any(|voice| voice.active && voice.wait > 0);
     }
 
     /// How many of some frames there are before a waiting voice's turn.

@@ -330,6 +330,9 @@ impl Player {
         if super::polytracker::made(module) {
             return self.poly_row(song, channel, cell);
         }
+        if super::ultratracker::made(module) {
+            return self.ultra_row(channel, cell);
+        }
         if super::composer669::made(module) {
             return self.composer_row(song, channel, cell);
         }

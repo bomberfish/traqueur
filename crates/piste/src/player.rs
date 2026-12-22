@@ -19,6 +19,7 @@ mod protracker;
 mod screamtracker;
 mod screamtracker2;
 mod synth;
+mod ultratracker;
 mod xtracker;
 pub(crate) mod multitracker;
 mod ultrasound;
@@ -216,6 +217,8 @@ struct Channel {
     composer: composer669::State,
     /// ...and DigiTrakker.
     dt: digitrakker::State,
+    /// ...and UltraTracker.
+    ultra: ultratracker::State,
     /// ...which a vibrato or a tone portamento takes up from its second
     /// tick, the first still playing the arpeggio's.
     st3_restore_due: bool,
@@ -270,6 +273,7 @@ fn own_way(module: &Module) -> bool {
         || polytracker::made(module)
         || composer669::made(module)
         || digitrakker::made(module)
+        || ultratracker::made(module)
 }
 
 /// Whether any of a module's effects play samples backwards, so that its
@@ -277,6 +281,7 @@ fn own_way(module: &Module) -> bool {
 pub(crate) fn plays_backwards(module: &Module) -> bool {
     use crate::module::{EFFECT_PLAY_BACKWARDS, EFFECT_REVERSE_SAMPLE};
     module.xtracker.as_ref().is_some_and(|song| xtracker::uses(song, xtracker::INVERT))
+        || module.ultratracker.as_ref().is_some_and(|song| ultratracker::turns(song))
         || module.format != Format::Xm && module.patterns.iter().any(|pattern| {
             pattern.cells.iter().any(|cell| (EFFECT_PLAY_BACKWARDS..=EFFECT_REVERSE_SAMPLE).contains(&cell.effect))
         })
@@ -382,6 +387,8 @@ pub struct Player {
     composer: composer669::Clock,
     /// DigiTrakker's in another.
     dt: digitrakker::Clock,
+    /// UltraTracker's in another.
+    ultra: ultratracker::Clock,
     /// Samples ProTracker's `EFx` has changed, as they now are.
     inverted: Vec<(usize, Vec<i16>)>,
     /// Where the row after this one is, as things stand.
@@ -601,6 +608,7 @@ impl Player {
             st2: Default::default(),
             xt: Default::default(),
             poly: Default::default(),
+            ultra: Default::default(),
             composer: Default::default(),
             dt: Default::default(),
             inverted: Vec::new(),
@@ -950,6 +958,7 @@ impl Player {
             st2: self.st2.clone(),
             xt: self.xt.clone(),
             poly: self.poly.clone(),
+            ultra: self.ultra.clone(),
             composer: self.composer.clone(),
             dt: self.dt.clone(),
             inverted: self.inverted.clone(),
@@ -1110,6 +1119,7 @@ impl Player {
         if polytracker::made(module) {
             self.poly_reset(module);
         }
+        self.ultra_reset(module);
         self.composer = Default::default();
         self.dt_reset(module);
         self.voices = (0..module.channels + BACKGROUND_VOICES).map(|_| Voice::default()).collect();
@@ -1448,6 +1458,9 @@ impl Player {
         if digitrakker::made(module) {
             return self.dt_tick(&song);
         }
+        if ultratracker::made(module) {
+            return self.ultra_tick(&song);
+        }
         self.scream_random = ((self.scream_random as u32 * 0xCDEF) >> 16).wrapping_add(0x1727) as u16;
         if !self.row_started {
             let last = (self.order, self.row, self.pattern);
@@ -1736,7 +1749,7 @@ impl Player {
         if screamtracker2::made(module) {
             return self.st2_next();
         }
-        if xtracker::made(module) || digitrakker::made(module) {
+        if xtracker::made(module) || digitrakker::made(module) || ultratracker::made(module) {
             return;
         }
         if protracker::orders(module, self.quirks) {
@@ -2963,6 +2976,7 @@ impl Player {
             let xt = xtracker::made(module) && (voice.channel < self.channels.len());
             let (poly, composer) = (own && polytracker::made(module), own && composer669::made(module));
             let digi = digitrakker::made(module) && voice.channel < self.channels.len();
+            let ultra = ultratracker::made(module);
             voice.cursor.increment = if voice.halted.is_some() {
                 0
             } else if xt {
@@ -2977,6 +2991,8 @@ impl Player {
                 self.composer_increment(song, &voice)
             } else if digi && own {
                 self.dt_increment(&voice)
+            } else if own && ultra {
+                self.ultra_increment(&voice)
             } else if voice.dying && !voice.foreground && (fasttracker::own(module) || own_way(module)) {
                 // FastTracker 2 lets a note it has stopped fade out at the
                 // pitch it had. (The trackers with a way of their own have
@@ -3079,6 +3095,8 @@ impl Player {
                 self.composer_level(voice.channel)
             } else if digi && own {
                 self.dt_level(voice.channel)
+            } else if own && ultra {
+                self.ultra_level(voice.channel)
             } else {
                 level
             };
@@ -3176,6 +3194,9 @@ impl Player {
             }
             if digi {
                 (left, right) = self.dt_gains(&mut voice, silenced, separation, master / 32768.0);
+            }
+            if ultra {
+                (left, right) = self.ultra_gains(&mut voice, silenced, separation, master / 32768.0);
             }
             if self.ramping && polytracker::made(module) {
                 self.poly_ramp(&mut voice, silenced, (left, right));

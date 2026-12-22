@@ -193,6 +193,8 @@ windows over about the first half minute.
 | PolyTracker 2.03, Gravis Ultrasound | 25 | 0.469 to 0.920 |
 | Composer 669 1.3, Sound Blaster Pro at 21,739 Hz | 26 | 0.863 to 0.996 |
 | DigiTrakker 3.2, Gravis Ultrasound | 53 | 0.588 to 0.999 |
+| UltraTracker 1.5, Gravis Ultrasound | 15 | 0.880 to 0.980 |
+| UltraTracker 1.61, Gravis Ultrasound | 12 | 0.612 to 0.944 |
 
 FastTracker 2.09 is also compared sample by sample, with the emulator's mixer
 set to its 44,000 Hz and the emulator's own filters undone. That explains the
@@ -615,6 +617,67 @@ What remains:
 - an envelope number past the last one, likewise in none of them;
 - the Sound Blaster, which 3.0 added, was not compared;
 - the emulator pans twice as far as the card's manual says, as noted above.
+
+### UltraTracker
+
+UltraTracker plays on a Gravis Ultrasound only, and each file says which
+version of the format it is. Of Modland's 91 songs, 44 are of version 4, which
+UltraTracker 1.6 and 1.61 save, and 33 of version 3, which 1.5 saves; 12 are of
+version 1 and two of version 2, from programs that were not found. 1.5, 1.6 and
+1.61 were each read from memory. The players of 1.6 and 1.61 are the same,
+instruction for instruction; 1.5's is another. The same version 3 song scores
+0.98 against 1.5 and 0.54 against 1.6, so piste plays version 4 as 1.6 does
+and the rest as 1.5 does.
+
+Twenty-seven songs were recorded for 46 seconds, 12 of version 4 in 1.61 and
+the rest (four of version 1, two of version 2) in 1.5, and a small one of 63
+cases that goes through every effect, in both. The mean went from 0.309 to
+0.838 for version 4, and from 0.657 to 0.929 for the others. What is left is
+nearly all in when each note starts, up to a thousandth of a second out: a new
+note waits for the last to be ramped down, and in DOSBox-X a ramp ends only on
+the next thousandth. With that copied, and the best of ten starts, the two are
+0.914 and about 0.935. With each channel let start by itself, piste's channels
+account for 0.85 to 0.995 of the 11 songs tried so, all at the same level but
+for the balance below; in two followed without a gap, for 0.99 or more wherever
+no note was starting. In the small song nearly every fiftieth of a second
+matches by itself.
+
+Heard in the small song, as well as read. In both versions:
+
+- The card's volumes are logarithmic. A new one is meant to be there at once,
+  but a sixteenth of the last is added to where its ramp begins, which for a
+  loud one comes round to nothing: those come in over about 5 ms.
+- A note's finetune is in hertz, whatever its pitch.
+- `9xx` counts 1,024 frames of a sample, or as many bytes of a 16-bit one if it
+  loops.
+- `5xx` plays a sample backwards, or without its loop, and `5xC` lets it out of
+  its loop.
+
+And where they differ:
+
+| | 1.5 | 1.6 and 1.61 |
+|---|---|---|
+| A tick | the PC's timer, a whole number of times a second | the card's, in steps of 0.32 ms |
+| A new tempo | at once | a tick later |
+| Pitches | whole periods | eight times finer, from a table for each sample |
+| Slides without a number | nothing | the last, up and down sharing it |
+| Fine slides and volumes | the first tick | the second |
+| Arpeggio | from the second tick, and the note stays where it ends | from the first, and it goes back |
+| Tremolo, and delayed rows (`E8x`) | none | |
+| `5x2` with a loop | once through, backwards | goes round backwards |
+
+What remains:
+
+- how long a real card takes to start a note. piste takes the ramp's own
+  length and nothing for the program's own work;
+- versions 1 and 2. Version 1's volumes are on another scale, and 1.5 has the
+  table to convert them; that 1.5's rules are otherwise those of the programs
+  that saved them is assumed;
+- the emulator's balance, which takes twice as much off the far side as the
+  card's is said to. piste keeps to the latter, as for Scream Tracker 3;
+- three things read but not copied: a voice that has stopped holds its last
+  value, a break past row 63 plays what lies after the pattern, and `E90`
+  before any other number stops the program.
 
 ### Future Composer
 
