@@ -333,6 +333,9 @@ impl Player {
         if super::composer669::made(module) {
             return self.composer_row(song, channel, cell);
         }
+        if super::digitrakker::made(module) {
+            return self.dt_row(song, channel, cell);
+        }
         if super::protracker::by_register(module, quirks) {
             return self.protracker_row(song, channel, cell);
         }

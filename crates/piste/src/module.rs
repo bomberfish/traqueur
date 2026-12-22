@@ -585,6 +585,89 @@ pub struct XCell {
     pub effects: [Option<(u8, u8)>; 3],
 }
 
+/// A song of DigiTrakker's as its file has it: two effects to a cell, and
+/// envelopes, a fade and a vibrato for each sample of an instrument.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DigiTrakker {
+    /// One for each of the song's patterns, row by row, a cell for each of
+    /// the module's channels.
+    pub patterns: Vec<Vec<DCell>>,
+    /// By number, from 1 on. One that is missing is empty.
+    pub instruments: Vec<Vec<DZone>>,
+    /// The volume, panning and frequency envelopes, by number.
+    pub envelopes: [Vec<DEnvelope>; 3],
+    pub samples: Vec<DSample>,
+    /// How many channels it plays: what follows them is muted.
+    pub channels: u8,
+    /// Each channel's balance, 0..=127.
+    pub balances: [u8; 32],
+    /// 0..=255.
+    pub main_volume: u8,
+    /// The ticks to a row (0 for 256) and the beats a minute.
+    pub speed: u8,
+    pub tempo: u8,
+    /// Its versions up to 2.3 play whole ticks a second only.
+    pub whole_ticks: bool,
+}
+
+/// A cell of DigiTrakker's: the note (1..=120, or 255 for a key-off), the
+/// instrument, the volume and one from there, all 0 for none; then two
+/// effects and their parameters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DCell {
+    pub note: u8,
+    pub instrument: u8,
+    pub volume: u8,
+    pub effects: [(u8, u8); 2],
+}
+
+/// The part of one of DigiTrakker's instruments that plays one sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DZone {
+    /// 0 for none.
+    pub sample: u8,
+    /// Its highest note, counting from 0.
+    pub highest: u8,
+    pub volume: Option<u8>,
+    pub balance: Option<u8>,
+    /// The numbers of its envelopes: volume, panning, frequency.
+    pub envelopes: [Option<u8>; 3],
+    pub fadeout: u16,
+    pub vibrato: AutoVibrato,
+}
+
+impl Default for DZone {
+    /// Without a sample, it turns the channel's volume off.
+    fn default() -> DZone {
+        DZone {
+            sample: 0, highest: 0, volume: Some(0), balance: None, envelopes: [None; 3], fadeout: 0xFFFF,
+            vibrato: AutoVibrato::default(),
+        }
+    }
+}
+
+/// An envelope of DigiTrakker's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DEnvelope {
+    /// Ticks from the point before and value, 0..=63. The first point with
+    /// no ticks ends it.
+    pub points: [(u8, u8); 15],
+    pub sustain: Option<u8>,
+    pub loop_: Option<(u8, u8)>,
+}
+
+/// A sample as DigiTrakker counts it: in bytes, also in 16 bits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DSample {
+    /// What it plays a C-4 at.
+    pub rate: u32,
+    /// The last byte.
+    pub last: u32,
+    /// The end of what is played, which a loop can bring forward.
+    pub end: u32,
+    pub bits16: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Module {
     pub format: Format,
@@ -714,6 +797,8 @@ pub struct Module {
     pub st2_vibrato: bool,
     /// What an X-Tracker file has that the patterns here cannot hold.
     pub xtracker: Option<Box<XTracker>>,
+    /// ...and a DigiTrakker file.
+    pub digitrakker: Option<Box<DigiTrakker>>,
     /// Periods are clamped to the Amiga's range (ProTracker, S3M's flag).
     pub amiga_limits: bool,
     /// Music for the Amiga's own sound chip, which the player can imitate.
@@ -811,6 +896,7 @@ impl Module {
             st2_first_tempo: 0,
             st2_vibrato: false,
             xtracker: None,
+            digitrakker: None,
             amiga_limits: false,
             amiga: false,
             pan_law: if format == Format::Xm { PanLaw::EqualPower } else { PanLaw::Linear },

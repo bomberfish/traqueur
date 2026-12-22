@@ -7,8 +7,9 @@
 //! sample data, optionally packed with Digitrakker's own delta/Huffman
 //! scheme. Only the first chunk of each name is used.
 //!
-//! The song plays by Impulse Tracker's rules, as in libopenmpt, and the
-//! conversion follows libopenmpt's loader:
+//! The song is kept whole in [`Module::digitrakker`], which is what
+//! [`crate::player`] goes by. The patterns and instruments beside it are
+//! there to be shown, in Impulse Tracker's terms as libopenmpt has them:
 //!
 //! - Notes are stored as they are (1..=120); anything higher is a key-off.
 //!   A sample's `c5_speed` is twice the file's C-4 rate.
@@ -23,34 +24,19 @@
 //!   sample, and the vibrato, volume and panning go to the samples
 //!   themselves.
 //!
-//! What the data model cannot hold and is therefore dropped:
+//! What the data model cannot hold is missing from what is shown:
 //!
-//! - the high byte of a sample offset above 0xFF00 (libopenmpt keeps it in
-//!   a volume-column command the model lacks; the offset's low byte stays);
+//! - the high byte of a sample offset above 0xFF00;
 //! - "set finetune" (`E5x`), which Impulse Tracker has no letter for;
-//! - a sample "without default volume" (it plays at the volume in the
-//!   file's sample header, or full volume);
 //! - channel and pattern names, and the composer (appended to the message
 //!   as a line instead).
-//!
-//! Digitrakker's pitch works on periods that do not depend on the
-//! sample's rate (C-5 is always period 856), which the module declares as
-//! `Pitch::OctavePeriods`. Other things it does differently from Impulse
-//! Tracker are approximated in the data:
-//!
-//! - Pitch envelopes are 3/8 as deep as Impulse Tracker's, so their values
-//!   are scaled towards the centre on load.
-//! - A volume envelope that reaches its end holds its last value; only a
-//!   key-off starts the fade-out. Envelopes without a loop therefore get one
-//!   on their last point, which makes Impulse Tracker's rules do the same.
-//! - A tempo below 32 would be a tempo slide to Impulse Tracker, so the
-//!   "set tempo" effect is raised to 32 (as OpenMPT does when editing).
 
 use crate::load::chunk::{self, Data, PadBudget};
 use crate::load::fxconv::{Cmd, Fx, VOL_OFFSET, combine_effects, pattern_from};
 use crate::load::reader::{LoadError, Pcm, Result};
 use crate::module::{
-    AutoVibrato, ChannelSetting, Envelope, EnvelopePoint, Format, Instrument, Loop, LoopKind, Module, NOTE_OFF, Sample, VolCmd,
+    AutoVibrato, ChannelSetting, DCell, DEnvelope, DSample, DZone, DigiTrakker, Envelope, EnvelopePoint, Format, Instrument, Loop, LoopKind, Module, NOTE_OFF, Sample,
+    VolCmd,
 };
 
 const SIGNATURE: &[u8] = b"DMDL";
@@ -58,6 +44,8 @@ const MAX_CHANNELS: usize = 32;
 const INFO_SIZE: usize = 91;
 const SAMPLE_HEADER_SIZE: usize = 14;
 const ENVELOPE_SIZE: usize = 33;
+/// The most samples an instrument has.
+const MAX_ZONES: usize = 16;
 
 /// The first chunk named `id`, as libopenmpt picks it.
 fn find_chunk<'a>(chunks: &[([u8; 2], &'a [u8])], id: &[u8; 2]) -> Option<Data<'a>> {
@@ -134,13 +122,125 @@ pub fn load(data: &[u8]) -> Result<Module> {
         module.message.push_str(&composer);
     }
 
-    read_samples(&chunks, version, &mut module);
+    let mut own = DigiTrakker { main_volume: header[56], speed: header[57], tempo: header[58], whole_ticks: version < 0x11, ..DigiTrakker::default() };
+    for (balance, setup) in own.balances.iter_mut().zip(setup) {
+        *balance = setup & 0x7F;
+    }
+    read_samples(&chunks, version, &mut module, &mut own);
     read_instruments(&chunks, &mut module);
-    read_patterns(&chunks, version, &mut module);
+    own.instruments = if version < 0x10 { sample_instruments(&chunks) } else { zones(&chunks) };
+    own.envelopes = [(b"VE", VOLUME_ENVELOPE), (b"PE", PANNING_ENVELOPE), (b"FE", FREQUENCY_ENVELOPE)]
+        .map(|(id, blank)| envelopes(&chunks, id, &blank));
+    read_patterns(&chunks, version, &mut module, &mut own);
+    own.channels = channels_played(setup, &own.patterns, channels);
+    // A loop that some effect may leave holds only until it does.
+    if crate::player::unloops(&own) {
+        for sample in &mut module.samples {
+            sample.sustain = std::mem::take(&mut sample.loop_);
+        }
+    }
+    module.digitrakker = Some(Box::new(own));
     // Scream Tracker's periods an octave down, the sample's rate applied
     // after: Digitrakker's slides do not depend on the rate.
     module.pitch = crate::module::Pitch::OctavePeriods;
     Ok(module)
+}
+
+/// How many channels DigiTrakker plays: up to the last that is not muted,
+/// and of those up to the last with anything in it.
+fn channels_played(setup: &[u8], patterns: &[Vec<DCell>], channels: usize) -> u8 {
+    let last = setup.iter().rposition(|byte| byte & 0x80 == 0).unwrap_or(0).min(channels - 1);
+    let blank = |channel: usize| {
+        let mut cells = patterns.iter().flat_map(|cells| cells.iter().skip(channel).step_by(channels));
+        cells.all(|cell| *cell == DCell::default())
+    };
+    let used = (0..=last).rev().find(|channel| !blank(*channel)).unwrap_or(0);
+    (0..=used).rev().find(|channel| setup[*channel] & 0x80 == 0).unwrap_or(0) as u8 + 1
+}
+
+/// What DigiTrakker has where the song has no envelope: a point's ticks and
+/// value by turns, then its flags and the ends of its loop.
+const VOLUME_ENVELOPE: [u8; 32] = [
+    1, 0x37, 4, 0x3F, 5, 0x29, 7, 0x0C, 5, 0x13, 9, 9, 0x38, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12, 0x63,
+];
+const PANNING_ENVELOPE: [u8; 32] = [
+    1, 0x20, 0x0B, 0x2A, 0x0F, 0x2F, 0x11, 0x2A, 0x17, 0x13, 0x10, 0x0F, 0x10, 0x13, 0x0D, 0x1F, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x21, 0x70,
+];
+const FREQUENCY_ENVELOPE: [u8; 32] = [
+    1, 0x1F, 0x0B, 0x34, 0x16, 0x3F, 0x15, 0x3B, 0x10, 0x31, 0x0E, 0x23, 0x0C, 0x15, 0x0C, 6, 0x15, 0, 0x1A, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0x12, 0x90,
+];
+
+fn envelopes(chunks: &[([u8; 2], &[u8])], id: &[u8; 2], blank: &[u8]) -> Vec<DEnvelope> {
+    let read = |stored: &[u8]| {
+        let mut envelope = DEnvelope::default();
+        for (point, pair) in envelope.points.iter_mut().zip(stored.chunks_exact(2)) {
+            *point = (pair[0], pair[1]);
+        }
+        let (flags, ends) = (stored[30], stored[31]);
+        envelope.sustain = (flags & 0x10 != 0).then_some(flags & 15);
+        envelope.loop_ = (flags & 0x20 != 0).then_some((ends & 15, ends >> 4));
+        envelope
+    };
+    let mut envelopes = vec![read(blank); 64];
+    for (envelope, stored) in envelopes.iter_mut().zip(read_envelopes(chunks, id)) {
+        if let Some(stored) = stored {
+            *envelope = read(&stored[1..]);
+        }
+    }
+    envelopes
+}
+
+/// The instruments as DigiTrakker has them.
+fn zones(chunks: &[([u8; 2], &[u8])]) -> Vec<Vec<DZone>> {
+    let mut instruments = Vec::new();
+    let Some(mut chunk) = find_chunk(chunks, b"II") else { return instruments };
+    for _ in 0..chunk.u8() {
+        let (Some(number), count) = (chunk.exact(1).map(|byte| byte[0] as usize), chunk.u8() as usize) else { break };
+        let Some(stored) = chunk.exact(32 + SAMPLE_HEADER_SIZE * count).filter(|_| number > 0) else { continue };
+        if instruments.len() < number {
+            instruments.resize(number, Vec::new());
+        }
+        let used = |value: u8, flags: u8| (flags & 0x40 != 0).then_some(value);
+        let envelope = |flags: u8| (flags & 0x80 != 0).then_some(flags & 0x3F);
+        instruments[number - 1] = stored[32..]
+            .chunks_exact(SAMPLE_HEADER_SIZE)
+            .take(MAX_ZONES)
+            // (It looks no further than the first without a sample.)
+            .take_while(|zone| zone[0] != 0)
+            .map(|zone| DZone {
+                sample: zone[0],
+                highest: zone[1],
+                volume: used(zone[2].wrapping_sub(1), zone[3]),
+                balance: used(zone[4] & 0x7F, zone[5]),
+                envelopes: [envelope(zone[3]), envelope(zone[5]), envelope(zone[13])],
+                fadeout: u16::from_le_bytes([zone[6], zone[7]]),
+                vibrato: AutoVibrato { rate: zone[8], depth: zone[9], sweep: zone[10], waveform: zone[11] },
+            })
+            .collect();
+    }
+    instruments
+}
+
+/// Before there were instruments, each sample was one.
+fn sample_instruments(chunks: &[([u8; 2], &[u8])]) -> Vec<Vec<DZone>> {
+    let mut instruments = Vec::new();
+    let Some(mut chunk) = find_chunk(chunks, b"IS") else { return instruments };
+    for _ in 0..chunk.u8() {
+        let Some(stored) = chunk.exact(56 + 1) else { break };
+        let number = stored[0] as usize;
+        if number == 0 {
+            break;
+        }
+        if instruments.len() < number {
+            instruments.resize(number, Vec::new());
+        }
+        // (No volume is the channel's own.)
+        let volume = stored[55].checked_sub(1);
+        instruments[number - 1] = vec![DZone { sample: number as u8, highest: 119, volume, ..DZone::default() }];
+    }
+    instruments
 }
 
 /// Widens the channel count to cover every channel a pattern has a track on.
@@ -164,7 +264,7 @@ fn pattern_channels(mut patterns: Data, mut channels: usize, version: u8) -> usi
     channels
 }
 
-fn read_samples(chunks: &[([u8; 2], &[u8])], version: u8, module: &mut Module) {
+fn read_samples(chunks: &[([u8; 2], &[u8])], version: u8, module: &mut Module, own: &mut DigiTrakker) {
     let Some(mut info) = find_chunk(chunks, b"IS") else { return };
     // Without sample data the samples are silent.
     let mut data = find_chunk(chunks, b"SA").unwrap_or_default();
@@ -178,6 +278,7 @@ fn read_samples(chunks: &[([u8; 2], &[u8])], version: u8, module: &mut Module) {
         }
         if module.samples.len() < index {
             module.samples.resize(index, blank_sample());
+            own.samples.resize(index, DSample::default());
         }
         let mut sample = blank_sample();
         sample.name = info.padded_text(32);
@@ -187,8 +288,6 @@ fn read_samples(chunks: &[([u8; 2], &[u8])], version: u8, module: &mut Module) {
         let mut length = info.u32le();
         let mut loop_start = info.u32le();
         let loop_length = info.u32le();
-        let looped = loop_length != 0;
-        let mut loop_end = loop_start.saturating_add(loop_length);
         let volume = info.u8();
         if version < 0x10 {
             sample.volume = scale_volume(volume);
@@ -197,8 +296,6 @@ fn read_samples(chunks: &[([u8; 2], &[u8])], version: u8, module: &mut Module) {
         let bits16 = flags & 0x01 != 0;
         if bits16 {
             length /= 2;
-            loop_start /= 2;
-            loop_end /= 2;
         }
         let length = (length as usize).min(chunk::MAX_SAMPLE_FRAMES);
 
@@ -211,11 +308,16 @@ fn read_samples(chunks: &[([u8; 2], &[u8])], version: u8, module: &mut Module) {
             }
         }
 
-        let frames = sample.data.len() as u32;
-        loop_end = loop_end.min(frames);
-        if looped && loop_start < loop_end {
+        // It plays up to the last byte, not past it, so that a loop to the
+        // sample's end leaves that out.
+        let last = ((sample.data.len() as u32) << bits16 as u32).saturating_sub(1);
+        let end = if loop_length != 0 { loop_start.saturating_add(loop_length).min(last) } else { last };
+        own.samples[index - 1] = DSample { rate: c4_speed, last, end, bits16 };
+        let end = end >> bits16 as u32;
+        loop_start >>= bits16 as u32;
+        if loop_length != 0 && loop_start < end {
             let kind = if flags & 0x02 != 0 { LoopKind::PingPong } else { LoopKind::Forward };
-            sample.loop_ = Loop { kind, start: loop_start, end: loop_end };
+            sample.loop_ = Loop { kind, start: loop_start, end };
         }
         module.samples[index - 1] = sample;
     }
@@ -433,7 +535,7 @@ fn read_instruments(chunks: &[([u8; 2], &[u8])], module: &mut Module) {
     module.use_instruments = !module.instruments.is_empty();
 }
 
-fn read_patterns(chunks: &[([u8; 2], &[u8])], version: u8, module: &mut Module) {
+fn read_patterns(chunks: &[([u8; 2], &[u8])], version: u8, module: &mut Module, own: &mut DigiTrakker) {
     let mut tracks: Vec<&[u8]> = vec![&[]];
     if let Some(mut chunk) = find_chunk(chunks, b"TR") {
         let count = chunk.u16le();
@@ -454,20 +556,22 @@ fn read_patterns(chunks: &[([u8; 2], &[u8])], version: u8, module: &mut Module) 
                 None => (pattern_channels, rows) = (0, 1),
             }
         }
-        let mut cmds = vec![Cmd::default(); rows * channels];
+        let mut cells = vec![DCell::default(); rows * channels];
         for channel in 0..pattern_channels {
             let track = chunk.u16le() as usize;
             if track == 0 || track >= tracks.len() || channel >= channels {
                 continue;
             }
-            unpack_track(tracks[track], rows, |row| row * channels + channel, &mut cmds);
+            unpack_track(tracks[track], rows, |row| row * channels + channel, &mut cells);
         }
+        let cmds: Vec<Cmd> = cells.iter().map(shown).collect();
+        own.patterns.push(cells);
         module.patterns.push(pattern_from(&cmds, rows, Format::It));
     }
 }
 
 /// Unpacks one track into the cells `at(row)` of a pattern.
-fn unpack_track(track: &[u8], rows: usize, at: impl Fn(usize) -> usize, cmds: &mut [Cmd]) {
+fn unpack_track(track: &[u8], rows: usize, at: impl Fn(usize) -> usize, cells: &mut [DCell]) {
     let mut track = Data::new(track);
     let mut row = 0;
     while row < rows && track.can_read(1) {
@@ -479,12 +583,12 @@ fn unpack_track(track: &[u8], rows: usize, at: impl Fn(usize) -> usize, cmds: &m
             // The previous row again, x + 1 times.
             1 => {
                 if row > 0 {
-                    let previous = cmds[at(row - 1)];
+                    let previous = cells[at(row - 1)];
                     for _ in 0..=x {
                         if row >= rows {
                             break;
                         }
-                        cmds[at(row)] = previous;
+                        cells[at(row)] = previous;
                         row += 1;
                     }
                 }
@@ -492,28 +596,28 @@ fn unpack_track(track: &[u8], rows: usize, at: impl Fn(usize) -> usize, cmds: &m
             // A copy of row x.
             2 => {
                 if row > x {
-                    cmds[at(row)] = cmds[at(x)];
+                    cells[at(row)] = cells[at(x)];
                 }
                 row += 1;
             }
             _ => {
-                let cmd = &mut cmds[at(row)];
-                if x & 0x01 != 0 {
-                    let note = track.u8();
-                    cmd.note = if note > 120 { NOTE_OFF } else { note };
-                }
-                if x & 0x02 != 0 {
-                    cmd.instrument = track.u8();
-                }
-                let volume = if x & 0x04 != 0 { track.u8() } else { 0 };
-                let effects = if x & 0x08 != 0 { track.u8() } else { 0 };
-                let param1 = if x & 0x10 != 0 { track.u8() } else { 0 };
-                let param2 = if x & 0x20 != 0 { track.u8() } else { 0 };
-                import_commands(cmd, volume, effects & 0x0F, effects >> 4, param1, param2);
+                let mut field = |bit: usize| if x & bit != 0 { track.u8() } else { 0 };
+                let (note, instrument, volume, numbers) = (field(1), field(2), field(4), field(8));
+                let effects = [(numbers & 15, field(16)), (numbers >> 4, field(32))];
+                cells[at(row)] = DCell { note, instrument, volume, effects };
                 row += 1;
             }
         }
     }
+}
+
+/// A cell as it is shown.
+fn shown(cell: &DCell) -> Cmd {
+    let note = if cell.note > 120 { NOTE_OFF } else { cell.note };
+    let mut cmd = Cmd { note, instrument: cell.instrument, ..Cmd::default() };
+    let [(first, param1), (second, param2)] = cell.effects;
+    import_commands(&mut cmd, cell.volume, first, second, param1, param2);
+    cmd
 }
 
 /// Translates one Digitrakker effect. `command` is 0..=15 for the effects
@@ -791,6 +895,28 @@ mod tests {
         let cell = pattern.cells[3];
         assert_eq!((cell.vol_cmd, cell.vol, cell.effect, cell.param), (VolCmd::Panning, 12, 20, 0x90));
         assert!(pattern.cells[2].is_empty());
+    }
+
+    #[test]
+    fn keeps_what_digitrakker_plays() {
+        let module = load(&tiny()).unwrap();
+        let own = module.digitrakker.unwrap();
+        assert_eq!((own.channels, own.main_volume, own.speed, own.tempo), (2, 255, 5, 140));
+        assert_eq!(own.balances[..2], [0x20, 0x60]);
+        // Both effects, and a volume of 0 to 254.
+        let cell = own.patterns[0][3];
+        assert_eq!(cell, DCell { note: 0, instrument: 0, volume: 0, effects: [(8, 0x18), (7, 0x90)] });
+        let zones = &own.instruments[0];
+        assert_eq!((zones[0].sample, zones[0].highest, zones[0].volume, zones[0].balance), (1, 59, Some(199), Some(0x40)));
+        assert_eq!((zones[0].envelopes, zones[0].fadeout), ([Some(2), None, None], 16));
+        assert_eq!((zones[1].volume, zones[1].balance), (None, None));
+        // An envelope from the file, and one the song lacks.
+        assert_eq!(own.envelopes[0][2].points[..4], [(1, 0), (4, 63), (8, 20), (0, 0)]);
+        assert_eq!((own.envelopes[0][2].sustain, own.envelopes[0][2].loop_), (Some(1), None));
+        assert_eq!(own.envelopes[1][0].points[0], (1, 0x20));
+        // The last frame is never played.
+        assert_eq!(own.samples[0], DSample { rate: 11025, last: 3, end: 3, bits16: false });
+        assert_eq!(own.samples[1], DSample { rate: 11025, last: 2, end: 2, bits16: false });
     }
 
     #[test]

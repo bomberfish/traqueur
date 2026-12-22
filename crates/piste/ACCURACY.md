@@ -192,6 +192,7 @@ windows over about the first half minute.
 | X-Tracker 1.03, Gravis Ultrasound | 23 | 0.837 to 0.998 |
 | PolyTracker 2.03, Gravis Ultrasound | 25 | 0.469 to 0.920 |
 | Composer 669 1.3, Sound Blaster Pro at 21,739 Hz | 26 | 0.863 to 0.996 |
+| DigiTrakker 3.2, Gravis Ultrasound | 53 | 0.588 to 0.999 |
 
 FastTracker 2.09 is also compared sample by sample, with the emulator's mixer
 set to its 44,000 Hz and the emulator's own filters undone. That explains the
@@ -551,6 +552,70 @@ What remains:
 - UNIS 669, another program, for the Ultrasound. The two songs known to be from
   it play as they did before, and have not been compared.
 
+### DigiTrakker
+
+DigiTrakker 3.2 was played on an Ultrasound, the only card its versions before
+3.0 knew. All 61 of Modland's songs were recorded for about 50 seconds from
+their start. Five are left out because nothing was heard: they have
+994 KB of samples or more, and the card held 1 MB. Three more come from
+version 2.3, and are compared with that instead. For the other 53 the mean went
+from 0.560 to 0.905.
+
+As with PolyTracker, ticks start on the PC's timer, here 500 times a second, and
+where the first falls is chance. piste takes the middle. Given the start that
+suits each recording best, out of 13 tried, the mean is 0.973 and the lowest
+0.901.
+
+The program's player and loader were read in full from memory. Four small songs
+that go through its effects, 86 seconds in all, were recorded too. Heard in
+those, unless it says otherwise:
+
+- Both of a cell's effects act. (piste kept one, and dropped the other.) Each
+  column has effects of its own, with memories of their own.
+- Each sample of an instrument has its own envelopes, fade and vibrato. A
+  key-off starts the fade on the same tick. An instrument the song lacks turns
+  the volume off.
+- Periods are the same for every sample, and the card's own steps follow. The
+  more channels a song has, the lower the rate the card plays at.
+- An arpeggio goes base, high, low. Vibrato and tremolo move on the first tick
+  too, and their place in the wave is never reset.
+- `EFx` starts the sample again even without a note. `ECx` only takes the volume
+  to 0, and comes by the row's last tick at the latest.
+- In a delayed row (`EEx`) slides are played again each time.
+- `E6x` without a start goes to the top of its pattern. `B00` goes to where the
+  song starts over, and a jump past the end is none.
+- A tempo of 0 stops the song. Some end that way, or with a tempo of 1: piste
+  used to play on at 32. (Read.)
+- A loop to a sample's very end leaves its last value out. (Read.)
+- Notes that start together wait until the card has been told of every channel:
+  40 millionths of a second for each note, and 7 to 11 for each channel without
+  one. This is counted from the code, at a millionth for each word, as for
+  X-Tracker. With it, the densest song went from 0.70 to 0.88 in a passage where
+  the timer's start made no difference.
+
+Version 2.3 plays only whole ticks a second: 146 beats a minute are 58, not
+58.4. Files say whether they are from before 2.99, and those get this. In 2.3
+itself its three songs score 0.991, 0.738 and 0.590, from 0.457, 0.186 and 0.147,
+and 0.991, 0.926 and 0.769 with their best start. The last two are the same
+song, whose fast arpeggios on very short loops part at the least difference.
+Version 2.2 has the same rule in its code, but would not start in the emulator.
+Its two songs were compared with 3.2 only.
+
+What remains:
+
+- versions 2.99 to 3.2 write the same files, and all get 3.2's rules. By its
+  notes, 3.1 changed `EDx` without a note, `EEx` beside other effects and the
+  timer. These earlier versions were not run;
+- a pitch reaches the card a little later when other channels start notes, and
+  piste changes them all at once. Two arpeggios on short loops drift apart by
+  about 7 frames in a second and a half for want of it, as far as can be told;
+- `E8x` can also make a plain loop turn back on itself, or the reverse. piste
+  only takes samples out of their loops, and back. None of the 61 songs needs
+  more;
+- an envelope number past the last one, likewise in none of them;
+- the Sound Blaster, which 3.0 added, was not compared;
+- the emulator pans twice as far as the card's manual says, as noted above.
+
 ### Future Composer
 
 Future Composer's own 68000 replay routines (1.3 and 1.4) are run in the same
@@ -632,7 +697,6 @@ more.
 |---|---|
 | Core corpus, all formats | 197 / 246 |
 | DigiBooster Pro | 81 / 88 (every real song) |
-| Digitrakker | 17 / 35 (every real song) |
 | OctaMED | 73 / 101 |
 | DigiBooster 1 | 73 / 73 |
 
