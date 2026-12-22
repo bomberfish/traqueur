@@ -568,11 +568,25 @@ impl Player {
                 self.next_start_row = 0;
             }
             Fx::SetVolume(p) => state.volume = (p as i32).min(64),
+            Fx::SetPan(_) if module.fixed_panning => {}
+            Fx::SetPan(p) if module.ultrasound.is_some() => {
+                state.pan = p as i32;
+                self.ultrasound_again(channel);
+            }
             Fx::SetPan(p) => {
                 state.pan = p as i32;
                 state.surround = false;
                 state.restore_pan = None;
                 state.panbrello_hold = 0;
+            }
+            // The Sound Blaster Pro's sides are fixed, but for `SAx`: as
+            // they are, swapped, or both.
+            Fx::HighOffset(p) if module.fixed_panning && p < 8 => {
+                state.pan = match (p, module.channel_settings.get(channel).map_or(128, |setting| setting.pan)) {
+                    (0 | 2, pan) => pan as i32,
+                    (1 | 3, pan @ (0 | 255)) => 255 - pan as i32,
+                    _ => 128,
+                };
             }
             Fx::Surround(on) => state.surround = on,
             Fx::LedFilter(on) => self.led_filter = on,
@@ -712,6 +726,8 @@ impl Player {
                     self.fine_delay += p as u32;
                 }
             }
+            // (Scream Tracker counts down from it, and 0 is no count.)
+            Fx::NoteCut(0) if format == Format::S3m && self.quirks.has(Quirk::St3PeriodLimits) => {}
             Fx::NoteCut(0) if format != Format::It => state.volume = 0,
             Fx::SetMacro(p) if format == Format::It => state.active_macro = p,
             Fx::Filter(p) | Fx::SmoothFilter(p) if format == Format::It => self.run_macro(song, channel, p, fx),
@@ -1124,8 +1140,14 @@ impl Player {
                 // and stops the note for good: a volume command after it
                 // has nothing to bring back.
                 if tick == (at as u32).max(1) {
+                    let sampled = module.channel_settings.get(channel).is_some_and(|setting| setting.adlib.is_none());
                     if format == Format::It {
                         self.voices[channel].cut();
+                    } else if format == Format::S3m && self.quirks.has(Quirk::St3PeriodLimits) && sampled {
+                        // Scream Tracker takes the note's speed away, not
+                        // its volume: only an effect that sets the pitch,
+                        // or a new note, brings back the sound.
+                        self.voices[channel].halted = Some((state.period, state.vibrato_delta, state.arpeggio_semitones));
                     } else {
                         state.volume = 0;
                     }

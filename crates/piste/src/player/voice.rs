@@ -138,6 +138,14 @@ pub(super) struct Voice {
     pub stopping: bool,
     /// Just started: its first ramp is the short one.
     pub fresh: bool,
+    /// On a Gravis Ultrasound, the balance the note started with.
+    pub balance: Option<u8>,
+    /// On a Gravis Ultrasound, the whole sample the voice had reached as
+    /// the last tick began.
+    pub reached: u64,
+    /// Scream Tracker's note cut: the voice stands still until its pitch
+    /// (period, vibrato and arpeggio) next changes from this.
+    pub halted: Option<(i32, i32, i32)>,
     /// The pattern channel it belongs to.
     pub channel: usize,
     pub sample: usize,

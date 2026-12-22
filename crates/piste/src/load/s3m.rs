@@ -465,11 +465,30 @@ pub fn load(data: &[u8]) -> Result<Module> {
         // The Ultrasound driver ignores the master volume.
         if gus {
             mix_volume = 48;
+            module.mix_rate = None;
+            let voices = match header.ultra_clicks {
+                voices @ (24 | 32) if header.cwtv >= 0x1310 => voices,
+                _ => 16,
+            };
+            module.ultrasound = Some(crate::module::Ultrasound { voices, stereo });
+            // A card that has played a sample out keeps its pitch, and a
+            // retrigger plays it again.
+            module.retrigger_restarts_ended_notes = true;
         } else if !stereo {
             // The Sound Blaster's mono mix puts every channel on both
             // sides at the master volume, where in stereo each has one
             // side to itself: twice as loud, heard in mono.
             mix_volume = master_level * 2;
+        }
+    }
+    if st3 && !gus && !tracker.is_empty() {
+        // The Sound Blaster Pro has a left and a right and nothing between,
+        // and Scream Tracker there takes no notice of panning.
+        module.fixed_panning = true;
+        for (channel, setting) in module.channel_settings.iter_mut().zip(&header.channels) {
+            if channel.adlib.is_none() && stereo && *setting != 0xFF {
+                channel.pan = if setting & 8 != 0 { 255 } else { 0 };
+            }
         }
     }
     // Scream Tracker's period limits are kept for files Scream Tracker

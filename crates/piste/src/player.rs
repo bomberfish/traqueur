@@ -12,6 +12,7 @@ mod effects;
 mod fasttracker;
 mod impulse;
 mod synth;
+mod ultrasound;
 mod voice;
 
 use std::sync::Arc;
@@ -1032,6 +1033,13 @@ impl Player {
             let samples = (mix_rate * 125 / (self.tempo.max(1) * 50)).max(1);
             return Some(self.rate as f64 * samples as f64 / mix_rate as f64 / self.tempo_factor);
         }
+        // On a Gravis Ultrasound the PC's own timer, at 1193182 Hz, counts
+        // the ticks: Scream Tracker asks it for a whole number a second.
+        if module.ultrasound.is_some() && self.quirks.has(Quirk::St3PeriodLimits) {
+            let hertz = (self.tempo * 50 / 125).max(19);
+            let count = 1_193_180 / hertz;
+            return Some(self.rate as f64 * count as f64 * 132.0 / 157_500_000.0 / self.tempo_factor);
+        }
         if !amiga {
             return None;
         }
@@ -1456,6 +1464,24 @@ impl Player {
             }
         }
         quietest
+    }
+
+    /// Panning a note that sounds, on a Gravis Ultrasound: Scream Tracker
+    /// starts it over on another of the card's voices, from where it last
+    /// saw it, a tick ago.
+    fn ultrasound_again(&mut self, channel: usize) {
+        let voice = &self.voices[channel];
+        if !voice.active || voice.fresh || voice.dying || voice.halted.is_some() {
+            return;
+        }
+        let slot = self.background_slot();
+        let mut old = self.voices[channel].clone();
+        (old.foreground, old.dying) = (false, true);
+        self.voices[slot] = old;
+        let voice = &mut self.voices[channel];
+        voice.cursor.position = voice.reached;
+        voice.gains = Default::default();
+        voice.fresh = true;
     }
 
     /// Moves a channel's sounding note out of the way of a new one,
@@ -2110,6 +2136,9 @@ impl Player {
                 effects::bend(state.period, -state.vibrato_delta, rule)
             };
             voice.arpeggio = state.arpeggio_semitones;
+            if voice.halted.is_some_and(|pitch| pitch != (state.period, state.vibrato_delta, state.arpeggio_semitones)) {
+                voice.halted = None;
+            }
             if voice.arpeggio != 0 && module.format == Format::Mod && module.pitch == Pitch::Family {
                 // ProTracker finds the note its period is in the table, and
                 // plays the table's period for the note so many above.
@@ -2291,7 +2320,9 @@ impl Player {
             let frequency = self.frequency(module, period, voice.c5_speed) * self.pitch_factor;
             let step = (frequency / self.rate as f64).clamp(0.0, 1024.0);
             let scream = module.format == Format::S3m && module.pitch == Pitch::Family && self.quirks.has(Quirk::St3PeriodLimits);
-            voice.cursor.increment = if let (true, Some(mix_rate)) = (scream && period >= 1.0 && self.pitch_factor == 1.0, module.mix_rate) {
+            voice.cursor.increment = if voice.halted.is_some() {
+                0
+            } else if let (true, Some(mix_rate)) = (scream && period >= 1.0 && self.pitch_factor == 1.0, module.mix_rate) {
                 // Scream Tracker's from a frequency in whole hertz, its
                 // clock over a whole period, then in sixteenths of sixteen
                 // bits at its own mixing rate: the pitch that comes out.
@@ -2302,6 +2333,8 @@ impl Player {
                 // falls short of the 22000 Hz Scream Tracker counts on.
                 let constant: u64 = if mix_rate == 22000 { 210 } else { 233 };
                 ((speed * 1_000_000) << (FRAC_BITS - 16)) / ((256 - constant) * self.rate as u64)
+            } else if let (true, Some(card)) = (scream && period >= 1.0 && self.pitch_factor == 1.0, module.ultrasound) {
+                ultrasound::increment(card, period as u32, voice.fresh, self.rate)
             } else if module.format == Format::Xm
                 && matches!(module.type_name.as_str(), "xm" | "mo3")
                 && !self.quirks.has(Quirk::ModPlugPeriods)
@@ -2376,7 +2409,10 @@ impl Player {
                 || muted.get(voice.channel).copied().unwrap_or(false)
                 || module.channel_settings.get(voice.channel).is_some_and(|setting| setting.muted);
             // (A Scream Tracker note slid up to a period of 0 stops.)
-            let stopped = module.format == Format::S3m && self.quirks.has(Quirk::St3PeriodLimits) && voice.period == 0;
+            // (Nor does one that has been cut, until its pitch changes.)
+            let stopped = module.format == Format::S3m
+                && self.quirks.has(Quirk::St3PeriodLimits)
+                && (voice.period == 0 || voice.halted.is_some());
             let level = if silenced || stopped { 0.0 } else { level };
 
             // Panning, with the envelope pulling towards either side.
@@ -2392,6 +2428,8 @@ impl Player {
                 let room = if pan >= 128 { 256 - pan } else { pan };
                 pan = (pan + envelope_pan * room / 32).clamp(0, 255);
             }
+            // (All the way to a side is all the way.)
+            let pan = if module.fixed_panning && pan == 255 { 256 } else { pan };
             let position = (0.5 + (pan as f32 - 128.0) / 256.0 * separation).clamp(0.0, 1.0);
             let (pan_left, pan_right) = match module.pan_law {
                 // FastTracker keeps power constant across the field.
@@ -2421,6 +2459,18 @@ impl Player {
                     left = (((64 - pan) * mix * volume) >> 14) as f32 / full * scale;
                     right = ((pan * mix * volume) >> 14) as f32 / full * scale;
                 }
+            }
+            if let (Some(card), None) = (module.ultrasound, &sample.adlib) {
+                // The card takes a new balance only as a note starts.
+                let balance = match voice.balance {
+                    Some(balance) if !voice.fresh => balance,
+                    _ => if card.stereo { (pan >> 4) as u8 } else { 7 },
+                };
+                voice.balance = Some(balance);
+                voice.reached = voice.cursor.position >> FRAC_BITS << FRAC_BITS;
+                let volume = (level * 64.0) as u32;
+                let gains = if silenced || stopped { (0.0, 0.0) } else { ultrasound::gains(volume, balance) };
+                (left, right) = (gains.0 * master / 32768.0, gains.1 * master / 32768.0);
             }
             let mut ramp = if voice.fresh { ramp_fresh } else { ramp_normal };
             // FastTracker: a change from one level to another, as an
@@ -4132,6 +4182,43 @@ mod tests {
         let mut player = Player::new(Song::new(scream), 48_000);
         render(&mut player, 960);
         assert_eq!(player.voices[0].cursor.increment, ((24909u64 * 1_000_000) << (FRAC_BITS - 16)) / (46 * 48_000));
+    }
+
+    #[test]
+    fn scream_tracker_note_cuts_wait_for_a_pitch() {
+        // Cut on tick 1, the note stays silent through a volume of its own
+        // and comes back with a slide, going on from where it stopped.
+        let cut = Cell { note: 61, instrument: 1, effect: 19, param: 0xC1, ..Cell::default() };
+        let loud = Cell { vol_cmd: VolCmd::Volume, vol: 64, ..Cell::default() };
+        let slide = Cell { effect: 5, param: 1, ..Cell::default() };
+        let mut player = Player::new(Song::new(module(Format::S3m, vec![cut, loud, slide])), 48_000);
+        let row = 5760;
+        let (left, _) = render(&mut player, row * 3);
+        let peak = |from: usize| left[from..from + 960].iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        assert!(peak(0) > 0.01);
+        assert!(peak(row + 960) == 0.0, "{}", peak(row + 960));
+        assert!(peak(row * 2 + 1920) > 0.01);
+    }
+
+    #[test]
+    fn panning_on_an_ultrasound_restarts_the_voice_a_tick_back() {
+        let pan = Cell { effect: 19, param: 0x8C, ..Cell::default() };
+        let mut scream = module(Format::S3m, vec![note(61), pan]);
+        scream.samples[0].data.resize(65536, 0);
+        scream.samples[0].loop_ = Loop::default();
+        scream.ultrasound = Some(crate::module::Ultrasound { voices: 16, stereo: true });
+        let mut player = Player::new(Song::new(scream.clone()), 48_000);
+        let tick = player.tick_frames() as usize;
+        render(&mut player, tick * 5 + 10);
+        let reached = player.voices[0].reached;
+        render(&mut player, tick);
+        assert!(player.voices[0].cursor.position < reached + (tick as u64 / 4 << FRAC_BITS));
+        assert_eq!(player.voices[0].balance, Some(0xC));
+        // The Sound Blaster Pro pays no heed.
+        (scream.ultrasound, scream.fixed_panning) = (None, true);
+        let mut player = Player::new(Song::new(scream), 48_000);
+        render(&mut player, tick * 7);
+        assert_eq!(player.channels[0].pan, 128);
     }
 
     #[test]

@@ -533,6 +533,15 @@ pub struct Echo {
     pub channels: Vec<bool>,
 }
 
+/// How Scream Tracker 3 drove a Gravis Ultrasound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ultrasound {
+    /// Hardware voices in use: 16, 24 or 32. The more of them, the lower
+    /// the card's output rate.
+    pub voices: u8,
+    pub stereo: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Module {
     pub format: Format,
@@ -579,6 +588,12 @@ pub struct Module {
     /// The rate the tracker itself mixed at, where its pitches were worked
     /// out against it in whole steps: Scream Tracker's Sound Blaster mix.
     pub mix_rate: Option<u32>,
+    /// The Gravis Ultrasound a Scream Tracker file was saved with, whose
+    /// pitches, levels and timing it was heard at.
+    pub ultrasound: Option<Ultrasound>,
+    /// Channels keep to their own sides whatever the song's panning
+    /// commands say, as on the Sound Blaster Pro.
+    pub fixed_panning: bool,
     /// Pitch slides are linear in pitch (XM linear table, IT linear slides)
     /// rather than in Amiga periods.
     pub linear_slides: bool,
@@ -701,6 +716,8 @@ impl Module {
             mix_volume: 48,
             pan_separation: 128,
             mix_rate: None,
+            ultrasound: None,
+            fixed_panning: false,
             linear_slides: false,
             old_effects: false,
             compatible_gxx: false,
