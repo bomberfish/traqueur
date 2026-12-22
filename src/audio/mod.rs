@@ -16,6 +16,7 @@
 
 mod output;
 mod scope;
+mod scrub;
 
 pub use scope::{SCOPE_CAPACITY, ScopeStore};
 
@@ -30,7 +31,8 @@ use parking_lot::Mutex;
 
 use piste::Player;
 
-use crate::automix::{Deck, Decks, Plan};
+use crate::automix::{Deck, Decks, Plan, Rendered};
+use scrub::Scrubber;
 
 /// Frames rendered per block. Small enough that row changes are reported
 /// with ~5 ms precision.
@@ -197,6 +199,11 @@ pub enum Command {
     Pause,
     Stop,
     SeekSeconds(f64),
+    /// The seek bar is being dragged, with the pointer at this time: while
+    /// playing, the song is heard from there.
+    Scrub(f64),
+    /// The drag ended at this time: carry on from it.
+    ScrubEnd(f64),
     SeekOrderRow(i32, i32),
     SetMutes(Vec<bool>),
     SetSettings(RenderSettings),
@@ -423,6 +430,11 @@ struct Renderer {
     decks: Decks<Box<LoadedTrack>>,
     settings: RenderSettings,
     mutes: Vec<bool>,
+    /// The seek bar is being dragged while the song plays.
+    scrub: Option<Scrubber>,
+    /// Where a drag has got to while nothing is heard: only the last of
+    /// the moves waiting is sought.
+    seek_pending: Option<f64>,
     /// Absolute frames pushed into the ring so far.
     written: u64,
     left: Vec<f32>,
@@ -445,6 +457,8 @@ impl Renderer {
             decks: Decks::default(),
             settings: RenderSettings::default(),
             mutes: Vec::new(),
+            scrub: None,
+            seek_pending: None,
             written: 0,
             left: vec![0.0; BLOCK],
             right: vec![0.0; BLOCK],
@@ -468,6 +482,7 @@ impl Renderer {
             }
             self.handle(command);
         }
+        self.settle();
         if maintain {
             self.maintain_output();
         }
@@ -490,6 +505,7 @@ impl Renderer {
                 }
             }
 
+            self.settle();
             self.maintain_output();
 
             if self.wants_block() {
@@ -549,7 +565,12 @@ impl Renderer {
         }
         let rate = output.rate as u64;
         let callback = self.shared.callback_frames.load(Ordering::Relaxed) as u64;
-        let target = (rate / 20).max(callback * 3).max(BLOCK as u64 * 4);
+        let target = if self.scrub.is_some() {
+            // Kept short, for the sound to follow the pointer closely.
+            (callback * 2 + BLOCK as u64 * 2).max(BLOCK as u64 * 4)
+        } else {
+            (rate / 20).max(callback * 3).max(BLOCK as u64 * 4)
+        };
         let read = self.shared.read_frames.load(Ordering::Acquire);
         self.written.saturating_sub(read) < target
     }
@@ -577,13 +598,45 @@ impl Renderer {
         }
     }
 
+    /// Seeks to where a silent drag has got to.
+    fn settle(&mut self) {
+        if let Some(seconds) = self.seek_pending.take() {
+            self.seek(|player| player.seek_exact(seconds));
+        }
+    }
+
+    /// Whether a drag of the seek bar is to be heard.
+    fn audible(&self) -> bool {
+        self.output.is_some() && self.shared.is_playing() && self.decks.current().is_some()
+    }
+
+    fn scrub_to(&mut self, seconds: f64) {
+        if !self.audible() {
+            self.scrub = None;
+            self.seek_pending = Some(seconds);
+        } else if let Some(scrub) = &mut self.scrub {
+            scrub.move_to(seconds);
+        } else {
+            // What is buffered plays out: dropping it would click.
+            self.decks.cancel();
+            self.shared.ended.store(false, Ordering::Release);
+            self.shared.timeline.lock().clear();
+            self.scrub = Some(Scrubber::new(seconds));
+        }
+    }
+
     fn handle(&mut self, command: Command) {
+        if !matches!(command, Command::Scrub(_)) {
+            // It comes after any drag before it.
+            self.settle();
+        }
         match command {
             Command::Load { track, flush, play } => {
                 self.taps.clear();
                 self.taps.resize(track.channels * BLOCK, 0.0);
                 self.shared.scopes.lock().reset(track.generation, track.channels);
                 self.decks.set_current(Some(track));
+                self.scrub = None;
                 self.mutes.clear();
                 self.apply_settings();
                 self.shared.ended.store(false, Ordering::Release);
@@ -596,6 +649,7 @@ impl Renderer {
             }
             Command::Unload => {
                 self.decks.set_current(None);
+                self.scrub = None;
                 self.shared.playing.store(false, Ordering::Release);
                 self.shared.ended.store(false, Ordering::Release);
                 self.flush();
@@ -607,13 +661,30 @@ impl Renderer {
                 }
                 self.shared.playing.store(true, Ordering::Release);
             }
-            Command::Pause => self.shared.playing.store(false, Ordering::Release),
+            Command::Pause => {
+                self.shared.playing.store(false, Ordering::Release);
+                // Silent from here: the drag, if any, only moves.
+                if let (Some(scrub), Some(track)) = (self.scrub.take(), self.decks.current_mut()) {
+                    track.player.seek_exact(scrub.target());
+                }
+            }
             Command::Stop => {
                 self.decks.cancel();
                 self.shared.playing.store(false, Ordering::Release);
                 self.seek(|player| player.seek(0, 0));
             }
-            Command::SeekSeconds(seconds) => self.seek(|player| player.seek_seconds(seconds)),
+            Command::SeekSeconds(seconds) => self.seek(|player| player.seek_exact(seconds)),
+            Command::Scrub(seconds) => self.scrub_to(seconds),
+            Command::ScrubEnd(seconds) => match &mut self.scrub {
+                Some(scrub) if self.shared.is_playing() => {
+                    scrub.release(seconds);
+                    self.shared.timeline.lock().clear();
+                }
+                _ => {
+                    self.scrub = None;
+                    self.seek_pending = Some(seconds);
+                }
+            },
             Command::SeekOrderRow(order, row) => {
                 self.seek(|player| player.seek(order.max(0) as usize, row.max(0) as usize))
             }
@@ -646,6 +717,7 @@ impl Renderer {
     /// Repositions the player and drops what was buffered from before.
     /// A transition under way is called off: the song on show plays on.
     fn seek(&mut self, reposition: impl Fn(&mut Player)) {
+        self.scrub = None;
         self.decks.cancel();
         let Some(track) = self.decks.current_mut() else { return };
         reposition(&mut track.player);
@@ -680,7 +752,17 @@ impl Renderer {
             vu: (0..track.channels).map(|channel| player.channel_level(channel)).collect(),
         };
 
-        let rendered = self.decks.render(self.written, rate, &mut self.left, &mut self.right, Some(&mut self.taps));
+        let rendered = match &mut self.scrub {
+            // (Around automix, which would take a jump for the song's own.)
+            Some(scrub) => {
+                scrub.render(player, &mut self.left, &mut self.right, Some(&mut self.taps));
+                if scrub.done(rate) {
+                    self.scrub = None;
+                }
+                Rendered { frames: BLOCK, ..Rendered::default() }
+            }
+            None => self.decks.render(self.written, rate, &mut self.left, &mut self.right, Some(&mut self.taps)),
+        };
         let frames = rendered.frames;
         if frames == 0 {
             self.shared.ended.store(true, Ordering::Release);

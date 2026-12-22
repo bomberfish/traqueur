@@ -1183,6 +1183,10 @@ impl Traqueur {
     /// playing state and position whenever they change other than by the
     /// clock running on.
     fn tell_media(&mut self) {
+        // Told where a drag ends, not of every move in it.
+        if self.seek_preview.is_some() {
+            return;
+        }
         let Some(media) = self.media.as_mut() else { return };
         let song = self.track.as_ref().map(|track| crate::media::NowPlaying {
             title: track.display_title().to_string(),
@@ -1253,11 +1257,25 @@ impl Traqueur {
     }
 
     pub(crate) fn seek_to(&mut self, seconds: f64, cx: &mut Context<Self>) {
+        self.seek_with(Command::SeekSeconds, seconds, cx);
+    }
+
+    /// The seek bar is being dragged, with the pointer at `seconds`.
+    pub(crate) fn scrub_to(&mut self, seconds: f64, cx: &mut Context<Self>) {
+        self.seek_with(Command::Scrub, seconds, cx);
+    }
+
+    /// The drag ended at `seconds`.
+    pub(crate) fn end_scrub(&mut self, seconds: f64, cx: &mut Context<Self>) {
+        self.seek_with(Command::ScrubEnd, seconds, cx);
+    }
+
+    fn seek_with(&mut self, command: fn(f64) -> Command, seconds: f64, cx: &mut Context<Self>) {
         if self.track.is_none() {
             return;
         }
         let seconds = seconds.clamp(0.0, (self.duration() - 0.05).max(0.0));
-        self.engine.send(Command::SeekSeconds(seconds));
+        self.engine.send(command(seconds));
         self.snap.seconds = seconds;
         self.wake(cx);
     }
@@ -1484,6 +1502,39 @@ impl Traqueur {
 
     // ---- debug hooks -----------------------------------------------------------
 
+    /// Drags for three seconds, moving every 8 ms: on by 20 s, back, then
+    /// at rest. Prints how long the sound ran dry in that time.
+    #[cfg(debug_assertions)]
+    fn debug_scrub(&mut self, from: f64, cx: &mut Context<Self>) {
+        let xruns = |this: &Self| this.shared.underruns.load(std::sync::atomic::Ordering::Relaxed);
+        let before = xruns(self);
+        self.drag = Some(Drag::Seek);
+        cx.spawn(async move |this, cx| {
+            for step in 0..375u32 {
+                let at = match step {
+                    0..125 => from + step as f64 * 0.16,
+                    125..250 => from + 20.0 - (step - 125) as f64 * 0.08,
+                    _ => from + 10.0,
+                };
+                let moved = this.update(cx, |this, cx| {
+                    this.seek_preview = Some(at);
+                    this.scrub_to(at, cx);
+                });
+                if moved.is_err() {
+                    return;
+                }
+                cx.background_executor().timer(std::time::Duration::from_millis(8)).await;
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.end_drag(cx);
+                eprintln!("scrub done: {} underruns, released at {:.3}", xruns(this) - before, from + 10.0);
+            });
+            cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+            let _ = this.update(cx, |this, _| eprintln!("a second later: {:.3}", this.snap.seconds));
+        })
+        .detach();
+    }
+
     /// Debug builds read `TRAQUEUR_DEBUG` and put the UI into a state a few
     /// seconds after launch, for screenshots without synthetic input.
     #[cfg(debug_assertions)]
@@ -1502,6 +1553,12 @@ impl Traqueur {
                     }
                 }
                 ("pause", _) => self.engine.send(Command::Pause),
+                // `scrub:200`: as if the seek bar were dragged from there.
+                ("scrub", from) => {
+                    if let Ok(from) = from.parse() {
+                        self.debug_scrub(from, cx);
+                    }
+                }
                 // `size:640x400`: the window, in points.
                 ("size", dimensions) => {
                     if let Some((width, height)) = dimensions.split_once('x')

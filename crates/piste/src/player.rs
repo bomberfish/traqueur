@@ -40,6 +40,10 @@ use crate::tables::{
 const BLASTER_BLOCK: i32 = 64;
 const BLASTER_START: i32 = -54;
 
+/// Song seconds between the states kept to seek from, to begin with, and
+/// how many are kept before every other one is dropped.
+const CHECKPOINT_SPACING: f64 = 2.0;
+const CHECKPOINTS: usize = 128;
 /// Voices kept beyond one per channel, for notes still ringing after their
 /// channel has moved on (new-note actions, fade-outs).
 const BACKGROUND_VOICES: usize = 128;
@@ -370,6 +374,9 @@ pub struct Player {
     echo: Option<echo::Echo>,
     /// Scream Tracker's AdLib chip, for songs with AdLib channels.
     adlib: Option<Box<adlib::Adlib>>,
+    /// States passed while seeking, in order of time, to seek from again.
+    checkpoints: Vec<Player>,
+    checkpoint_spacing: f64,
 }
 
 /// Puts a voice's pending sample in place, `past` (in fixed-point frames)
@@ -548,6 +555,8 @@ impl Player {
             audition: None,
             echo: None,
             adlib: None,
+            checkpoints: Vec::new(),
+            checkpoint_spacing: CHECKPOINT_SPACING,
             song,
         };
         player.reset(0, 0);
@@ -567,6 +576,10 @@ impl Player {
 
     /// Changes the output rate; takes effect from the next tick.
     pub fn set_rate(&mut self, rate: u32) {
+        if rate.max(1000) == self.rate {
+            return;
+        }
+        self.forget_checkpoints();
         self.rate = rate.max(1000);
         if self.adlib.is_some() {
             self.adlib = Some(Box::new(adlib::Adlib::new(self.rate)));
@@ -580,24 +593,42 @@ impl Player {
     /// Smooths volume changes over a millisecond or so, which removes the
     /// clicks hard steps make.
     pub fn set_ramping(&mut self, ramping: bool) {
+        if ramping != self.ramping {
+            self.forget_checkpoints();
+        }
         self.ramping = ramping;
     }
 
     /// 100 is the song's own panning, 0 is mono, up to 200.
     pub fn set_stereo_separation(&mut self, percent: u32) {
-        self.separation = percent.min(200) as f32 / 100.0;
+        let separation = percent.min(200) as f32 / 100.0;
+        if separation != self.separation {
+            self.forget_checkpoints();
+        }
+        self.separation = separation;
     }
 
     pub fn set_tempo_factor(&mut self, factor: f64) {
-        self.tempo_factor = factor.clamp(0.05, 16.0);
+        let factor = factor.clamp(0.05, 16.0);
+        if factor != self.tempo_factor {
+            self.forget_checkpoints();
+        }
+        self.tempo_factor = factor;
     }
 
     pub fn set_pitch_factor(&mut self, factor: f64) {
-        self.pitch_factor = factor.clamp(0.05, 16.0);
+        let factor = factor.clamp(0.05, 16.0);
+        if factor != self.pitch_factor {
+            self.forget_checkpoints();
+        }
+        self.pitch_factor = factor;
     }
 
     /// Whether the song starts over when it ends instead of stopping.
     pub fn set_repeat(&mut self, repeat: bool) {
+        if repeat != self.repeat {
+            self.forget_checkpoints();
+        }
         self.repeat = repeat;
     }
 
@@ -605,19 +636,27 @@ impl Player {
     /// memory, period limits and the like). On by default; off gives every
     /// format the same idealised behaviour.
     pub fn set_quirks(&mut self, quirks: bool) {
-        self.quirks = if quirks { self.song.module.quirks } else { Quirks::none() };
+        let quirks = if quirks { self.song.module.quirks } else { Quirks::none() };
+        if quirks != self.quirks {
+            self.forget_checkpoints();
+        }
+        self.quirks = quirks;
     }
 
     /// Which Amiga's sound chip and filters to imitate for MOD files, if
     /// any. With one chosen, MODs ignore the interpolation setting: Paula
     /// did not interpolate.
     pub fn set_amiga(&mut self, amiga: Amiga) {
+        if amiga != self.amiga {
+            self.forget_checkpoints();
+        }
         self.amiga = amiga;
     }
 
     pub fn set_muted(&mut self, channel: usize, muted: bool) {
-        if let Some(slot) = self.muted.get_mut(channel) {
-            *slot = muted;
+        if self.muted.get(channel).is_some_and(|&was| was != muted) {
+            self.forget_checkpoints();
+            self.muted[channel] = muted;
         }
     }
 
@@ -723,14 +762,142 @@ impl Player {
     }
 
     /// Moves to a time in the song by playing up to it with the mixer off,
-    /// so that long notes and loops are where they should be.
+    /// so that long notes and loops are where they should be. Lands on the
+    /// first tick to start at that time or after.
     pub fn seek_seconds(&mut self, seconds: f64) {
-        self.reset(0, 0);
         let seconds = seconds.max(0.0);
+        self.rewind(seconds);
         while !self.ended && self.seconds < seconds {
+            self.keep_checkpoint();
             self.skip_tick();
         }
-        self.frames_left = 0;
+    }
+
+    /// [`seek_seconds`](Self::seek_seconds) to the frame: what is rendered
+    /// next is what sounds at that time, part of the way into a tick.
+    pub fn seek_exact(&mut self, seconds: f64) {
+        let seconds = seconds.max(0.0);
+        self.rewind(seconds);
+        let song = self.song.clone();
+        // (Nearer a tick's end than this is the start of the next.)
+        let half = 0.5 / self.rate as f64 * self.tempo_factor;
+        while !self.ended && self.seconds + half < seconds {
+            self.keep_checkpoint();
+            let frames = self.next_tick();
+            if self.ended {
+                break;
+            }
+            let past = (self.seconds - seconds) / self.tempo_factor * self.rate as f64;
+            self.frames_left = (past.round().max(0.0) as u32).min(frames);
+            self.skip_frames(&song, (frames - self.frames_left) as usize);
+        }
+    }
+
+    /// Goes back to the latest state kept from no later than `seconds`, or
+    /// to the top.
+    fn rewind(&mut self, seconds: f64) {
+        let Some(index) = self.checkpoints.partition_point(|state| state.seconds <= seconds).checked_sub(1) else {
+            self.reset(0, 0);
+            return;
+        };
+        let mut state = self.checkpoints[index].duplicate();
+        // What no tick changes stays as it is now.
+        state.interpolation = self.interpolation;
+        state.amiga_output = self.amiga_output;
+        state.checkpoints = std::mem::take(&mut self.checkpoints);
+        state.checkpoint_spacing = self.checkpoint_spacing;
+        *self = state;
+    }
+
+    /// Called between ticks, on the way from the top. (The echo and the
+    /// AdLib chip cannot be copied: their songs are always replayed.)
+    fn keep_checkpoint(&mut self) {
+        let due = self.checkpoints.last().map_or(0.0, |state| state.seconds) + self.checkpoint_spacing;
+        if self.seconds < due || self.echo.is_some() || self.adlib.is_some() {
+            return;
+        }
+        if self.checkpoints.len() == CHECKPOINTS {
+            let mut index = 0;
+            self.checkpoints.retain(|_| {
+                index += 1;
+                index % 2 == 0
+            });
+            self.checkpoint_spacing *= 2.0;
+        }
+        let state = self.duplicate();
+        self.checkpoints.push(state);
+    }
+
+    fn forget_checkpoints(&mut self) {
+        self.checkpoints.clear();
+        self.checkpoint_spacing = CHECKPOINT_SPACING;
+    }
+
+    /// The state between ticks, without the echo, the AdLib chip or the
+    /// states kept. (Every field is named, so that a new one is not missed.)
+    fn duplicate(&self) -> Player {
+        Player {
+            song: self.song.clone(),
+            rate: self.rate,
+            interpolation: self.interpolation,
+            ramping: self.ramping,
+            separation: self.separation,
+            tempo_factor: self.tempo_factor,
+            pitch_factor: self.pitch_factor,
+            repeat: self.repeat,
+            quirks: self.quirks,
+            amiga: self.amiga,
+            amiga_output: self.amiga_output,
+            led_filter: self.led_filter,
+            mmx: self.mmx,
+            muted: self.muted.clone(),
+            order: self.order,
+            row: self.row,
+            pattern: self.pattern,
+            tick: self.tick,
+            tick_heard: self.tick_heard,
+            speed: self.speed,
+            tempo: self.tempo,
+            tempo_fraction: self.tempo_fraction,
+            tick_carry: self.tick_carry,
+            global_volume: self.global_volume,
+            pending_tempo: self.pending_tempo,
+            pattern_delay: self.pattern_delay,
+            fine_delay: self.fine_delay,
+            pass: self.pass,
+            jump_order: self.jump_order,
+            break_row: self.break_row,
+            loop_jump: self.loop_jump,
+            scream_flow: self.scream_flow.clone(),
+            protracker_flow: self.protracker_flow.clone(),
+            inverted: self.inverted.clone(),
+            next_order: self.next_order,
+            next_row: self.next_row,
+            broke: self.broke,
+            next_start_row: self.next_start_row,
+            visited: self.visited.clone(),
+            loop_states: self.loop_states.clone(),
+            ended: self.ended,
+            row_started: self.row_started,
+            row_done: self.row_done,
+            channels: self.channels.clone(),
+            voices: self.voices.clone(),
+            scratch: vec![0.0; CHUNK],
+            scratch_right: vec![0.0; CHUNK],
+            frames_left: self.frames_left,
+            blaster_due: self.blaster_due,
+            rows_begun: self.rows_begun,
+            row_frames: self.row_frames,
+            seconds: self.seconds,
+            random: self.random,
+            scream_random: self.scream_random,
+            impulse_seed: self.impulse_seed,
+            audition: self.audition,
+            echo: None,
+            adlib: None,
+            checkpoints: Vec::new(),
+            checkpoint_spacing: CHECKPOINT_SPACING,
+        }
     }
 
     /// Plays the next tick with the mixer off, as seeking does, and returns
@@ -799,6 +966,8 @@ impl Player {
         self.break_row = None;
         self.loop_jump = None;
         self.scream_flow = Default::default();
+        self.protracker_flow = Default::default();
+        self.tick_carry = 0.0;
         self.broke = false;
         self.next_start_row = 0;
         self.loop_states.clear();
@@ -3328,6 +3497,60 @@ mod tests {
         sought.seek_seconds(1.0);
         assert_eq!((sought.order(), sought.row()), (played.order(), played.row()));
         assert!(sought.active_voices() <= 1);
+    }
+
+    /// A looped note, its volume sliding: something to hear at every time.
+    fn sliding() -> Arc<Song> {
+        let mut cells = vec![note(61)];
+        cells.resize(64, Cell::default());
+        for (row, cell) in cells.iter_mut().enumerate().skip(1) {
+            (cell.effect, cell.param) = (0xA, if row % 8 < 4 { 0x02 } else { 0x20 });
+        }
+        Song::new(module(Format::Mod, cells))
+    }
+
+    #[test]
+    fn exact_seeking_renders_what_playing_would() {
+        let song = sliding();
+        let fresh = || {
+            let mut player = Player::new(song.clone(), 48_000);
+            player.set_ramping(false);
+            player.set_amiga(Amiga::Off);
+            player
+        };
+        let mut played = fresh();
+        let (mut left, mut right) = (vec![0.0; 200_000], vec![0.0; 200_000]);
+        played.render(&mut left, &mut right, None);
+        // Part of the way into ticks, on their edges, and at the top.
+        for frame in [0, 1, 959, 960, 961, 48_123, 100_000, 190_001] {
+            let mut sought = fresh();
+            sought.seek_exact(frame as f64 / 48_000.0);
+            let (mut after, mut other) = (vec![0.0; 2000], vec![0.0; 2000]);
+            sought.render(&mut after, &mut other, None);
+            assert_eq!(after, left[frame..frame + 2000], "frame {frame}");
+            assert_eq!(other, right[frame..frame + 2000], "frame {frame}");
+        }
+    }
+
+    #[test]
+    fn seeking_from_a_kept_state_is_seeking_from_the_top() {
+        let mut module = sliding().module.clone();
+        module.orders = vec![0; 4];
+        let song = Song::new(module);
+        let mut reused = Player::new(song.clone(), 48_000);
+        reused.seek_exact(25.0);
+        assert!(reused.checkpoints.len() > 5);
+        for seconds in [24.0, 3.217, 17.0, 1.0, 29.9] {
+            let mut fresh = Player::new(song.clone(), 48_000);
+            fresh.seek_exact(seconds);
+            reused.seek_exact(seconds);
+            assert_eq!((reused.order, reused.row, reused.tick), (fresh.order, fresh.row, fresh.tick));
+            assert_eq!((reused.seconds, reused.rows_begun, reused.row_frames), (fresh.seconds, fresh.rows_begun, fresh.row_frames));
+            assert_eq!(render(&mut reused, 3000), render(&mut fresh, 3000), "at {seconds}");
+        }
+        // A setting that moves things drops what was kept.
+        reused.set_tempo_factor(1.5);
+        assert!(reused.checkpoints.is_empty());
     }
 
     /// Gives a module one instrument that plays sample 1 on every key.

@@ -474,9 +474,9 @@ impl Traqueur {
                 let bounds = self.visuals.borrow().seek_bounds;
                 let seconds = fraction(bounds) as f64 * self.duration();
                 // Scrub: the engine follows the cursor as it moves.
-                if self.seek_preview.is_none_or(|previous| (previous - seconds).abs() > 0.05) {
+                if self.seek_preview != Some(seconds) {
                     self.seek_preview = Some(seconds);
-                    self.seek_to(seconds, cx);
+                    self.scrub_to(seconds, cx);
                 }
             }
             Some(Drag::Volume) => {
@@ -489,7 +489,9 @@ impl Traqueur {
 
     pub(super) fn end_drag(&mut self, cx: &mut Context<Self>) {
         if self.drag.take().is_some() {
-            self.seek_preview = None;
+            if let Some(seconds) = self.seek_preview.take() {
+                self.end_scrub(seconds, cx);
+            }
             self.wake(cx);
         }
     }
