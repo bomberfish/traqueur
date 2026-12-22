@@ -326,11 +326,7 @@ impl Traqueur {
                     .h(t.row * 1.2)
                     .px(t.pad)
                     .child(div().flex_none().w(t.ch * 2.).flex().items_center().child(icon(Icon::Down, t.fg_faint, t.font_size)))
-                    .child(div().min_w_0().truncate().text_color(t.fg_dim).child(if cfg!(target_family = "wasm") {
-                        "or drop modules anywhere"
-                    } else {
-                        "or drop modules and folders anywhere"
-                    })),
+                    .child(div().min_w_0().truncate().text_color(t.fg_dim).child("or drop modules and folders anywhere")),
             )
             .children(self.recent_section(t, cx))
             .child(section("configure", t))

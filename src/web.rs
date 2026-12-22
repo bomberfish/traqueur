@@ -14,8 +14,8 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
-    DragEvent, Event, FileList, FileSystemDirectoryHandle, FileSystemFileHandle, FileSystemHandle,
-    FileSystemHandleKind, HtmlInputElement,
+    DataTransfer, DragEvent, Event, FileList, FileSystemDirectoryEntry, FileSystemDirectoryHandle, FileSystemEntry,
+    FileSystemFileEntry, FileSystemFileHandle, FileSystemHandle, FileSystemHandleKind, HtmlInputElement,
 };
 
 use crate::config::ConfigFile;
@@ -101,13 +101,13 @@ fn listed(files: Option<FileList>) -> Vec<web_sys::File> {
     (0..files.length()).filter_map(|index| files.get(index)).collect()
 }
 
-/// Takes the files of a chooser or a drop and passes on the paths they are
+/// Takes the files of a chooser or a drop and returns the paths they are
 /// held under.
-fn take_files(files: Option<FileList>) {
+fn take_files(files: Vec<web_sys::File>) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = Vec::new();
     // Songs first, for what goes with one to be put beside it.
     let (more, songs): (Vec<_>, Vec<_>) =
-        listed(files).into_iter().partition(|file| track::is_companion(Path::new(&file.name())));
+        files.into_iter().partition(|file| track::is_companion(Path::new(&file.name())));
     for file in songs.into_iter().chain(more) {
         let name = file.name();
         let name = Path::new(&name).file_name().map_or_else(|| "module".into(), |name| name.to_os_string());
@@ -117,8 +117,87 @@ fn take_files(files: Option<FileList>) {
         hold(path.clone(), file.size(), Source::File(file));
         paths.push(path);
     }
-    if !paths.is_empty() {
+    paths
+}
+
+/// Takes what is dropped on the page: files, folders or some of each.
+fn take_drop(transfer: &DataTransfer) {
+    // Everything has to be asked for before the event is over: the browser
+    // takes the list back then.
+    let items = transfer.items();
+    let (mut files, mut folders) = (Vec::new(), Vec::new());
+    for item in (0..items.length()).filter_map(|index| items.get(index)) {
+        match item.webkit_get_as_entry() {
+            Ok(Some(entry)) if entry.is_directory() => folders.push(entry),
+            _ => files.extend(item.get_as_file().ok().flatten()),
+        }
+    }
+    let mut paths = take_files(files);
+    if folders.is_empty() {
+        if !paths.is_empty() {
+            send(paths);
+        }
+        return;
+    }
+    spawn_local(async move {
+        for folder in folders {
+            let path = new_place().join(folder.name());
+            walk_dropped(folder.unchecked_into(), path.clone()).await;
+            paths.push(path);
+        }
         send(paths);
+    });
+}
+
+/// Waits for one of the calls that answer through a pair of functions.
+async fn answer(ask: impl FnOnce(&js_sys::Function, &js_sys::Function)) -> Result<JsValue, JsValue> {
+    let mut ask = Some(ask);
+    let promise = js_sys::Promise::new(&mut |done, failed| {
+        if let Some(ask) = ask.take() {
+            ask(&done, &failed);
+        }
+    });
+    JsFuture::from(promise).await
+}
+
+/// Holds the modules in a dropped folder and those inside it. Unlike the
+/// handles of a picked one, these every browser has.
+async fn walk_dropped(directory: FileSystemDirectoryEntry, path: PathBuf) {
+    let mut left = vec![(directory, path, 0)];
+    while let Some((directory, path, depth)) = left.pop() {
+        let reader = directory.create_reader();
+        loop {
+            // They come so many at a time, and none once there are no more.
+            let some = answer(|done, failed| {
+                let _ = reader.read_entries_with_callback_and_callback(done, failed);
+            });
+            let Ok(some) = some.await else { break };
+            let some: js_sys::Array = some.unchecked_into();
+            if some.length() == 0 {
+                break;
+            }
+            for entry in some.iter() {
+                let entry: FileSystemEntry = entry.unchecked_into();
+                let name = entry.name();
+                if hidden(&name) {
+                    continue;
+                }
+                let path = path.join(&name);
+                if entry.is_directory() {
+                    if depth < track::MAX_DEPTH {
+                        left.push((entry.unchecked_into(), path, depth + 1));
+                    }
+                } else if track::is_module(&path) || track::is_companion(&path) {
+                    let entry: FileSystemFileEntry = entry.unchecked_into();
+                    let Ok(file) = answer(|done, failed| entry.file_with_callback_and_callback(done, failed)).await
+                    else {
+                        continue;
+                    };
+                    let file: web_sys::File = file.unchecked_into();
+                    hold(path, file.size(), Source::File(file));
+                }
+            }
+        }
     }
 }
 
@@ -228,7 +307,10 @@ pub fn intake() -> UnboundedReceiver<Vec<PathBuf>> {
                 if folder {
                     take_folder(input.files());
                 } else {
-                    take_files(input.files());
+                    let paths = take_files(listed(input.files()));
+                    if !paths.is_empty() {
+                        send(paths);
+                    }
                 }
                 // So that choosing the same again is still a change.
                 input.set_value("");
@@ -250,7 +332,9 @@ pub fn intake() -> UnboundedReceiver<Vec<PathBuf>> {
     over.forget();
     let dropped = Closure::<dyn FnMut(DragEvent)>::new(|event: DragEvent| {
         event.prevent_default();
-        take_files(event.data_transfer().and_then(|transfer| transfer.files()));
+        if let Some(transfer) = event.data_transfer() {
+            take_drop(&transfer);
+        }
     });
     let _ = window.add_event_listener_with_callback("drop", dropped.as_ref().unchecked_ref());
     dropped.forget();
