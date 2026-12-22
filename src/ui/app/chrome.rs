@@ -625,7 +625,7 @@ impl Traqueur {
             ("drop files".into(), "open modules or folders"),
             ("click a channel".into(), "mute it"),
             ("alt-click a channel".into(), "solo it"),
-            ("right-click a scope".into(), "solo it"),
+            ("right-click a channel".into(), "solo it"),
             ("right-click elsewhere".into(), "a menu for what is there"),
             ("double-click the pattern".into(), "play from there"),
             ("click an order".into(), "jump to that pattern"),

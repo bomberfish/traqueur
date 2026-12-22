@@ -382,16 +382,13 @@ impl Traqueur {
                             locate(&track, order, row, offset)
                         };
                         if position.y < layout.body_top {
-                            match (channel, event.button) {
-                                (Some(channel), MouseButton::Right) => entity.update(cx, |this, cx| {
-                                    let items = this.channel_items(channel);
-                                    this.open_menu(items, position, window, cx);
-                                }),
-                                (Some(channel), MouseButton::Left) => {
-                                    let solo = event.modifiers.alt || event.modifiers.platform;
-                                    entity.update(cx, |this, cx| this.toggle_mute(channel, solo, cx));
-                                }
-                                _ => {}
+                            let solo = match event.button {
+                                MouseButton::Left => event.modifiers.alt || event.modifiers.platform,
+                                MouseButton::Right => true,
+                                _ => return,
+                            };
+                            if let Some(channel) = channel {
+                                entity.update(cx, |this, cx| this.toggle_mute(channel, solo, cx));
                             }
                         } else if event.button == MouseButton::Right {
                             let at = pointed().map(|found| (found.order, found.row as i32));
