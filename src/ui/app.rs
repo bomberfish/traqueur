@@ -128,6 +128,9 @@ pub const PLAYLIST_CONTEXT: &str = "Playlist";
 pub(crate) const TITLEBAR_HEIGHT: f32 = 26.;
 pub(crate) const TRAFFIC_LIGHTS_WIDTH: f32 = 74.;
 
+/// Shown for the output device when there is none.
+const NO_AUDIO: &str = "no audio";
+
 /// The narrowest the playlist, the details pane, and what lies between them.
 const SIDEBAR_MIN: f32 = 140.;
 const DETAIL_MIN: f32 = 200.;
@@ -321,6 +324,24 @@ pub(crate) enum NoticeLevel {
 pub(crate) struct Notice {
     pub text: SharedString,
     pub level: NoticeLevel,
+    since: Instant,
+}
+
+impl Notice {
+    fn new(text: SharedString, level: NoticeLevel) -> Notice {
+        Notice { text, level, since: Instant::now() }
+    }
+
+    /// Whether it went up a moment ago and may not have been read yet.
+    pub fn fresh(&self) -> bool {
+        self.since.elapsed() < Duration::from_secs(6)
+    }
+
+    /// Passing remarks go by themselves; an error stays until something
+    /// takes its place.
+    fn stale(&self) -> bool {
+        self.level == NoticeLevel::Info && !self.fresh()
+    }
 }
 
 /// What the mouse is dragging, for sliders drawn on canvases.
@@ -434,6 +455,8 @@ pub struct Traqueur {
     drag: Option<Drag>,
     /// Position shown while dragging the seek bar, in seconds.
     seek_preview: Option<f64>,
+    /// Where along the seek bar the pointer rests, 0.0..=1.0.
+    seek_hover: Option<f32>,
     bar_drag: bool,
     device: SharedString,
     /// The export running, if one is: what it makes and how far it is.
@@ -610,6 +633,7 @@ impl Traqueur {
             notice: None,
             drag: None,
             seek_preview: None,
+            seek_hover: None,
             bar_drag: false,
             device: "".into(),
             exporting: None,
@@ -649,13 +673,18 @@ impl Traqueur {
             }
         }
 
-        // Settings changed with the keyboard are written out lazily.
+        // Settings changed with the keyboard are written out lazily, and old
+        // notices cleared away.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
-                let alive = this.update(cx, |this, _| {
+                let alive = this.update(cx, |this, cx| {
                     if std::mem::take(&mut this.cfg_dirty) {
                         this.cfg.save();
+                    }
+                    if this.notice.as_ref().is_some_and(Notice::stale) {
+                        this.notice = None;
+                        cx.notify();
                     }
                 });
                 if alive.is_err() {
@@ -706,11 +735,14 @@ impl Traqueur {
         for problem in problems {
             self.error(problem);
         }
-        let volume = self.cfg.config.audio.volume.clamp(0.0, 1.0);
-        // Perceptual taper: the slider's midpoint is about -12 dB.
-        self.shared.set_volume(volume * volume);
+        self.shared.set_volume(Self::volume_gain(self.cfg.config.audio.volume.clamp(0.0, 1.0)));
         self.send_settings();
         cx.notify();
+    }
+
+    /// Perceptual taper: the slider's midpoint is about -12 dB.
+    fn volume_gain(volume: f32) -> f32 {
+        volume * volume
     }
 
     fn send_settings(&self) {
@@ -735,11 +767,11 @@ impl Traqueur {
     }
 
     pub(crate) fn info(&mut self, text: impl Into<SharedString>) {
-        self.notice = Some(Notice { text: text.into(), level: NoticeLevel::Info });
+        self.notice = Some(Notice::new(text.into(), NoticeLevel::Info));
     }
 
     pub(crate) fn error(&mut self, text: impl Into<SharedString>) {
-        self.notice = Some(Notice { text: text.into(), level: NoticeLevel::Error });
+        self.notice = Some(Notice::new(text.into(), NoticeLevel::Error));
     }
 
     fn wake(&mut self, cx: &mut Context<Self>) {
@@ -991,7 +1023,8 @@ impl Traqueur {
         }
         if !info.warnings.is_empty() {
             self.info(info.warnings.lines().next().unwrap_or_default().to_string());
-        } else {
+        } else if self.notice.as_ref().is_some_and(|notice| !notice.fresh()) {
+            // Not a fresh one: it may say why the song before was skipped.
             self.notice = None;
         }
 
@@ -1026,13 +1059,16 @@ impl Traqueur {
             }
             Event::Advanced(generation) => self.automix_advanced(generation, cx),
             Event::DeviceReady { name, rate, channels } => {
-                self.device = format!("{name} {:.1}k {channels}ch", rate as f32 / 1000.0).into();
-                if self.notice.as_ref().is_some_and(|notice| notice.level == NoticeLevel::Error) {
+                // Only the device's own trouble is over, not anyone else's.
+                if self.device.as_ref() == NO_AUDIO
+                    && self.notice.as_ref().is_some_and(|notice| notice.level == NoticeLevel::Error)
+                {
                     self.notice = None;
                 }
+                self.device = format!("{name} {:.1}k {channels}ch", rate as f32 / 1000.0).into();
             }
             Event::DeviceError(error) => {
-                self.device = "no audio".into();
+                self.device = NO_AUDIO.into();
                 self.error(error);
             }
         }
@@ -1152,8 +1188,13 @@ impl Traqueur {
     }
 
     pub(crate) fn set_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
-        self.cfg.config.audio.volume = volume.clamp(0.0, 1.0);
-        self.config_changed(cx);
+        // Not `config_changed`: a drag sends many of these, and nothing else
+        // depends on the level.
+        let volume = volume.clamp(0.0, 1.0);
+        self.cfg.config.audio.volume = volume;
+        self.shared.set_volume(Self::volume_gain(volume));
+        self.cfg_dirty = true;
+        cx.notify();
     }
 
     pub(crate) fn toggle_mute(&mut self, channel: usize, solo: bool, cx: &mut Context<Self>) {
@@ -1391,6 +1432,10 @@ impl Traqueur {
                     if let Ok(percent) = percent.parse::<f64>() {
                         self.set_tempo(percent / 100.0, cx);
                     }
+                }
+                // As if the pointer were that far along the seek bar.
+                ("hover-seek", percent) => {
+                    self.seek_hover = percent.parse::<f32>().ok().map(|percent| percent / 100.0);
                 }
                 ("error", text) => self.error(text.to_string()),
                 ("mute", channel) => {

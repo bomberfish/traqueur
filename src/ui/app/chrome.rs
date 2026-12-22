@@ -53,8 +53,10 @@ impl Traqueur {
             .as_ref()
             .map(|track| format!("{} {}ch", track.format.to_lowercase(), track.channels).into());
 
-        let position = format_time(self.position());
         let duration = format_time(self.duration());
+        // As wide as the length from the start, so that nothing to its right
+        // moves when the minutes gain a digit.
+        let position = format!("{:>width$}", format_time(self.position()), width = duration.len());
         let volume = self.cfg.config.audio.volume;
 
         let mut bar = div()
@@ -151,7 +153,10 @@ impl Traqueur {
                     .when(!artist.is_empty(), |d| {
                         d.child(div().flex_shrink(1.).min_w_0().truncate().text_color(t.fg_dim).child(artist))
                     })
-                    .children(format.map(|format| div().flex_none().text_color(t.fg_faint).child(format))),
+                    // The first to go where there is no room for both.
+                    .children(format.map(|format| {
+                        div().flex_shrink(100.).min_w_0().truncate().text_color(t.fg_faint).child(format)
+                    })),
             );
 
         // Right-hand side.
@@ -328,13 +333,16 @@ impl Traqueur {
     // ---- seek bar --------------------------------------------------------------
 
     /// A bar-graph outline of the whole song; click or drag to seek.
-    pub(super) fn render_seek_bar(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_seek_bar(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let overview = self.overview.clone();
         let duration = self.duration();
         let fraction = if duration > 0.0 { (self.position() / duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
         let loaded = self.track.is_some();
         let visuals = self.visuals.clone();
         let (played, pending, line, faint) = (t.fg, t.fg_faint, t.accent, t.border);
+        // The time under the pointer, which is where a click would go.
+        let pointed = self.seek_hover.filter(|_| loaded).zip(self.mono.clone());
+        let theme = pointed.is_some().then(|| t.clone());
 
         let bars = canvas(
             |_, _, _| (),
@@ -388,11 +396,27 @@ impl Traqueur {
                         line,
                     ));
                 }
+                if let (Some((at, mono)), Some(t)) = (&pointed, &theme) {
+                    let x = snap(bounds.left() + width * *at, scale);
+                    window.paint_quad(fill(
+                        Bounds::new(point(x, bounds.top()), size(px(1.), bounds.size.height)),
+                        t.fg_dim,
+                    ));
+                    let text = format_time(*at as f64 * duration);
+                    let label = size(t.ch * (text.len() as f32 + 1.0), t.row);
+                    // To the right of the pointer, or its left near the end.
+                    let left = if x + px(1.) + label.width > bounds.right() { x - label.width } else { x + px(1.) };
+                    let origin = point(left, snap(bounds.top() + (bounds.size.height - t.row) / 2.0, scale));
+                    window.paint_quad(fill(Bounds::new(origin, label), t.bg_alt));
+                    let baseline = origin.y + mono.baseline(t.font_size, t.row, window);
+                    mono.paint(window, &text, point(left + t.ch * 0.5, baseline), t.font_size, t.ch, t.fg);
+                }
             },
         )
         .size_full();
 
         div()
+            .id("seek")
             .flex_none()
             .w_full()
             .h(seek_height(t))
@@ -401,6 +425,18 @@ impl Traqueur {
             .border_color(t.border)
             .when(loaded, |d| d.cursor_pointer())
             .child(bars)
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                let bounds = this.visuals.borrow().seek_bounds;
+                if this.track.is_some() && bounds.size.width > px(0.) {
+                    this.seek_hover = Some(((event.position.x - bounds.left()) / bounds.size.width).clamp(0.0, 1.0));
+                    cx.notify();
+                }
+            }))
+            .on_hover(cx.listener(|this, inside: &bool, _, cx| {
+                if !inside && this.seek_hover.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, _, cx| {
@@ -448,22 +484,29 @@ impl Traqueur {
     // ---- status bar ------------------------------------------------------------
 
     pub(super) fn render_status_bar(&self, t: &Theme) -> Div {
-        let (text, color): (SharedString, Hsla) = match (&self.notice, &self.exporting) {
-            (_, Some((format, progress))) => {
-                let done = progress.done.load(std::sync::atomic::Ordering::Relaxed) as f32 / 10.0;
-                (format!("exporting {format} {done:.0}%").into(), t.yellow)
-            }
-            (Some(notice), None) => (
-                notice.text.clone(),
-                if notice.level == NoticeLevel::Error { t.red } else { t.fg_dim },
-            ),
-            (None, None) => (self.device.clone(), t.fg_faint),
-        };
+        let mut exports: Vec<String> = Vec::new();
+        if let Some((format, progress)) = &self.exporting {
+            let done = progress.done.load(std::sync::atomic::Ordering::Relaxed) as f32 / 10.0;
+            exports.push(format!("exporting {format} {done:.0}%"));
+        }
         #[cfg(not(target_family = "wasm"))]
-        let (text, color) = match &self.video_export {
-            Some(export) => (format!("exporting video {:.0}%", export.percent()).into(), t.yellow),
-            None => (text, color),
+        if let Some(export) = &self.video_export {
+            exports.push(format!("exporting video {:.0}%", export.percent()));
+        }
+        // An export can take minutes: what happens meanwhile is shown for a
+        // moment before its progress comes back.
+        let notice = self.notice.as_ref().filter(|notice| exports.is_empty() || notice.fresh());
+        let (text, color): (SharedString, Hsla) = match notice {
+            Some(notice) => {
+                (notice.text.clone(), if notice.level == NoticeLevel::Error { t.red } else { t.fg_dim })
+            }
+            None if !exports.is_empty() => (exports.join(", ").into(), t.yellow),
+            None => (self.device.clone(), t.fg_faint),
         };
+        // The whole of it, where the bar has no room.
+        let full = notice.map(|notice| {
+            tip(if notice.level == NoticeLevel::Error { "error" } else { "notice" }, None, Some(&notice.text))
+        });
 
         let mut right = div().flex().flex_none().items_center().gap(t.ch * 1.5);
         if let Some(track) = &self.track {
@@ -474,15 +517,16 @@ impl Traqueur {
             };
             right = right
                 .child(self.stat(format!("{:02}/{:02}", snap.order, track.orders.len()), "ord", t.fg_dim, t))
-                .child(self.stat(format!("{:02}", snap.pattern), "pat", t.fg_dim, t))
+                // Numbered as in the order list, which is hexadecimal too.
+                .child(self.stat(number(snap.pattern), "pat", t.fg_dim, t))
                 .child(self.stat(
                     format!("{}/{}", number(snap.row), number(rows as i32)),
                     "row",
                     t.fg_dim,
                     t,
                 ))
-                .child(self.stat(format!("{}", snap.speed), "spd", t.fg_dim, t))
-                .child(self.stat(format!("{:.0}", snap.bpm), "bpm", t.fg_dim, t))
+                .child(self.stat(format!("{:>2}", snap.speed), "spd", t.fg_dim, t))
+                .child(self.stat(format!("{:>3.0}", snap.bpm), "bpm", t.fg_dim, t))
                 .child(self.stat(
                     format!("{:>2}/{}", snap.playing_channels, track.channels),
                     "ch",
@@ -497,7 +541,7 @@ impl Traqueur {
             }
         }
         let load = self.shared.load() * 100.0;
-        right = right.child(self.stat(format!("{load:.1}%"), "cpu", t.fg_faint, t));
+        right = right.child(self.stat(format!("{load:>4.1}%"), "cpu", t.fg_faint, t));
         let underruns = self.shared.underruns.load(std::sync::atomic::Ordering::Relaxed);
         if underruns > 0 {
             right = right.child(self.stat(format!("{underruns}"), "xruns", t.orange, t));
@@ -516,7 +560,16 @@ impl Traqueur {
             .bg(t.bg_alt)
             .border_t_1()
             .border_color(t.border)
-            .child(div().flex_1().min_w_0().truncate().text_color(color).child(text))
+            .child(
+                div()
+                    .id("status")
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(color)
+                    .child(text)
+                    .when_some(full, |d, full| d.tooltip(full)),
+            )
             .child(right)
     }
 

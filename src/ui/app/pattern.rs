@@ -546,6 +546,7 @@ impl Traqueur {
             .bg(t.bg_alt)
             .border_b_1()
             .border_color(t.border)
+            .cursor_pointer()
             .child(strip)
     }
 }
