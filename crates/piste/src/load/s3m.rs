@@ -295,7 +295,13 @@ pub fn load(data: &[u8]) -> Result<Module> {
     module.orders = orders;
     module.amiga_limits = header.flags & 0x10 != 0;
     module.st2_vibrato = header.flags & 1 != 0;
-    module.fast_volume_slides = header.flags & 0x40 != 0 || header.cwtv == 0x1300;
+    // (Scream Tracker 3.00 always slid on a row's first tick too, and 3.01
+    // never does, whatever the flag says. From 3.03 on the flag decides.)
+    module.fast_volume_slides = match header.cwtv {
+        0x1300 => true,
+        0x1301 => false,
+        _ => header.flags & 0x40 != 0,
+    };
     // Its first versions played some effects otherwise.
     if st3 && header.cwtv < 0x1320 {
         module.quirks.set(Quirk::ScreamTracker303);
@@ -841,6 +847,7 @@ mod tests {
         assert_eq!(module.global_volume, 128);
         assert_eq!(module.tracker, "Scream Tracker 3.00 (GUS)");
         assert!(load_with(&|file| file.flags = 0x40).fast_volume_slides);
+        assert!(!load_with(&|file| (file.cwtv, file.flags) = (0x1301, 0x40)).fast_volume_slides);
         for (cwtv, before_3_03, before_3_20) in [(0x1300, true, true), (0x1301, true, true), (0x1303, false, true), (0x1320, false, false)] {
             let quirks = load_with(&|file| file.cwtv = cwtv).quirks;
             assert_eq!((quirks.has(Quirk::ScreamTracker301), quirks.has(Quirk::ScreamTracker303)), (before_3_03, before_3_20));

@@ -341,6 +341,9 @@ and `SB0` beside a row delay marks the next row. `S1x` rounds differently in
 11 play differently for it in their first four minutes. Six of those were
 played in 3.01, and each comes closer to it, the most from 0.815 to 0.950.
 libxmp's two tests of 3.01's loops now come out as long as it says too.
+The flag for fast volume slides does nothing in 3.01, played with it and
+without, where 3.03 and 3.21 obey it; those for the Amiga's limits and Scream
+Tracker 2's vibrato work in all three.
 Version 3.00 was not to be found: piste treats it as 3.01, with the volume
 slides on every tick that 3.20's notes say it had.
 
