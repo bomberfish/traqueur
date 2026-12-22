@@ -368,6 +368,9 @@ pub fn load(data: &[u8]) -> Result<Module> {
         module.quirks = super::modplug_quirks(Format::It);
     }
     module.tracker = origin.tracker;
+    if matches!(module.tracker.as_str(), "Impulse Tracker 2.13" | "Impulse Tracker 2.14") && !module.old_effects {
+        module.quirks.set(crate::quirks::Quirk::EnvelopesSkipTicks);
+    }
     if crate::player::heard_with_mmx(&module) {
         // Impulse Tracker's Sound Blaster 16 MMX driver widens samples of eight bits by
         // writing them into both bytes, so that a sample turned upside down
@@ -1734,6 +1737,7 @@ mod tests {
         assert_eq!(module.patterns[0].cells.len(), 12);
         // With its edit history present this is Impulse Tracker's work.
         assert_eq!(module.tracker, "Impulse Tracker 2.14");
+        assert!(module.quirks.has(crate::quirks::Quirk::EnvelopesSkipTicks));
 
         // Without the names the patterns decide.
         file.extra.truncate(2 + 16 + 4896);

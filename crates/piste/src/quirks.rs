@@ -156,10 +156,14 @@ pub enum Quirk {
     /// channel's period, which the sounding note takes up when a later
     /// tick writes the period out.
     UnplayedDelaySetsPeriod,
+    /// Impulse Tracker 2.13 and 2.14, before its first patch: an envelope
+    /// passes over the last tick before each of its points, so that it runs
+    /// fast. (Not with old effects on.)
+    EnvelopesSkipTicks,
 }
 
 impl Quirk {
-    pub const ALL: [Quirk; 43] = [
+    pub const ALL: [Quirk; 44] = [
         Quirk::VblankTiming,
         Quirk::VblankSuspect,
         Quirk::TempoOnSecondTick,
@@ -203,6 +207,7 @@ impl Quirk {
         Quirk::ProTrackerOscillators,
         Quirk::ChannelFinetune,
         Quirk::UnplayedDelaySetsPeriod,
+        Quirk::EnvelopesSkipTicks,
     ];
 
     /// A short name for display.
@@ -251,6 +256,7 @@ impl Quirk {
             Quirk::ProTrackerOscillators => "ProTracker vibrato",
             Quirk::ChannelFinetune => "finetune per channel",
             Quirk::UnplayedDelaySetsPeriod => "unplayed delays set the period",
+            Quirk::EnvelopesSkipTicks => "envelopes skip ticks",
         }
     }
 }

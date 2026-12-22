@@ -2627,8 +2627,9 @@ impl Player {
                 let paused = |envelope: &crate::module::Envelope, cursor: &EnvelopeCursor| {
                     if fasttracker || !envelope.enabled { None } else { cursor.held(envelope) }
                 };
+                let skips = self.quirks.has(Quirk::EnvelopesSkipTicks);
                 if runs(&instrument.volume_envelope, voice.volume_envelope_on) {
-                    let (value, ended) = voice.volume_envelope.step(&instrument.volume_envelope, released, fasttracker);
+                    let (value, ended) = voice.volume_envelope.step(&instrument.volume_envelope, released, fasttracker, skips);
                     envelope_volume = value / 64.0;
                     if ended && module.format == Format::It {
                         // The envelope's end starts the fade; ending on
@@ -2643,13 +2644,13 @@ impl Player {
                     envelope_volume = value / 64.0;
                 }
                 if runs(&instrument.panning_envelope, voice.panning_envelope_on) {
-                    let (value, _) = voice.panning_envelope.step(&instrument.panning_envelope, released, fasttracker);
+                    let (value, _) = voice.panning_envelope.step(&instrument.panning_envelope, released, fasttracker, skips);
                     envelope_pan = if impulse { (value - 32.0).floor() as i32 } else { (value - 32.0) as i32 };
                 } else if let Some(value) = paused(&instrument.panning_envelope, &voice.panning_envelope) {
                     envelope_pan = if impulse { (value - 32.0).floor() as i32 } else { (value - 32.0) as i32 };
                 }
                 let pitch = if runs(&instrument.pitch_envelope, voice.pitch_envelope_on) {
-                    Some(voice.pitch_envelope.step(&instrument.pitch_envelope, released, fasttracker).0)
+                    Some(voice.pitch_envelope.step(&instrument.pitch_envelope, released, fasttracker, skips).0)
                 } else {
                     paused(&instrument.pitch_envelope, &voice.pitch_envelope)
                 };

@@ -15,10 +15,13 @@ pub(super) struct EnvelopeCursor {
 impl EnvelopeCursor {
     /// The envelope's value now (0.0..=64.0), then moves on a tick. Also
     /// returns whether the envelope has run to its end.
-    pub fn step(&mut self, envelope: &Envelope, released: bool, fasttracker: bool) -> (f32, bool) {
+    pub fn step(&mut self, envelope: &Envelope, released: bool, fasttracker: bool, skips: bool) -> (f32, bool) {
         let points = &envelope.points;
         let Some(last) = points.last() else { return (64.0, true) };
         if !fasttracker {
+            if skips {
+                self.skip_to_point(envelope);
+            }
             return self.step_impulse(envelope, released);
         }
 
@@ -63,6 +66,15 @@ impl EnvelopeCursor {
     /// moving, or `None` if it has not been read at all.
     pub fn held(&self, envelope: &Envelope) -> Option<f32> {
         (self.tick > 0 && !envelope.points.is_empty()).then(|| value_at_impulse(envelope, self.tick - 1))
+    }
+
+    /// Moves from the tick before a point to the point itself, unless
+    /// there is a point on that tick as well.
+    fn skip_to_point(&mut self, envelope: &Envelope) {
+        let after = envelope.points.iter().find(|point| point.tick >= self.tick);
+        if after.is_some_and(|point| self.tick > 0 && point.tick == self.tick + 1) {
+            self.tick += 1;
+        }
     }
 
     /// Impulse Tracker's envelope clock. `tick` is the position the next
@@ -420,7 +432,7 @@ mod tests {
     fn envelopes_interpolate_and_end() {
         let envelope = envelope(&[(0, 64), (4, 0)]);
         let mut cursor = EnvelopeCursor::default();
-        let values: Vec<f32> = (0..6).map(|_| cursor.step(&envelope, false, false).0).collect();
+        let values: Vec<f32> = (0..6).map(|_| cursor.step(&envelope, false, false, false).0).collect();
         assert_eq!(values, [64.0, 48.0, 32.0, 16.0, 0.0, 0.0]);
         assert!(cursor.ended);
     }
@@ -431,11 +443,11 @@ mod tests {
         envelope.sustain = Some((1, 1));
         let mut cursor = EnvelopeCursor::default();
         for _ in 0..10 {
-            cursor.step(&envelope, false, true);
+            cursor.step(&envelope, false, true, false);
         }
         assert_eq!(cursor.tick, 2);
-        assert_eq!(cursor.step(&envelope, true, true).0, 64.0);
-        assert_eq!(cursor.step(&envelope, true, true).0, 48.0);
+        assert_eq!(cursor.step(&envelope, true, true, false).0, 64.0);
+        assert_eq!(cursor.step(&envelope, true, true, false).0, 48.0);
     }
 
     #[test]
@@ -444,7 +456,7 @@ mod tests {
         let mut envelope = envelope(&[(0, 64), (4, 0)]);
         envelope.loop_ = Some((0, 1));
         let mut cursor = EnvelopeCursor::default();
-        let values: Vec<f32> = (0..9).map(|_| cursor.step(&envelope, true, true).0).collect();
+        let values: Vec<f32> = (0..9).map(|_| cursor.step(&envelope, true, true, false).0).collect();
         // The end point shares its tick with the start: a cycle is 4 ticks.
         assert_eq!(values, [64.0, 48.0, 32.0, 16.0, 64.0, 48.0, 32.0, 16.0, 64.0]);
     }
@@ -455,7 +467,7 @@ mod tests {
         // the last point.
         let envelope = envelope(&[(0, 64), (2, 0)]);
         let mut cursor = EnvelopeCursor::default();
-        let steps: Vec<(f32, bool)> = (0..4).map(|_| cursor.step(&envelope, false, false)).collect();
+        let steps: Vec<(f32, bool)> = (0..4).map(|_| cursor.step(&envelope, false, false, false)).collect();
         assert_eq!(steps, [(64.0, false), (32.0, false), (0.0, true), (0.0, true)]);
     }
 
@@ -463,7 +475,7 @@ mod tests {
     fn two_points_on_one_tick_give_impulse_tracker_the_first() {
         let envelope = envelope(&[(0, 64), (0, 40), (4, 0)]);
         let mut cursor = EnvelopeCursor::default();
-        let values: Vec<f32> = (0..3).map(|_| cursor.step(&envelope, false, false).0).collect();
+        let values: Vec<f32> = (0..3).map(|_| cursor.step(&envelope, false, false, false).0).collect();
         assert_eq!(values, [64.0, 30.0, 20.0]);
     }
 
@@ -476,10 +488,10 @@ mod tests {
         envelope.loop_ = Some((0, 1));
         let mut cursor = EnvelopeCursor::default();
         for _ in 0..12 {
-            cursor.step(&envelope, false, false);
+            cursor.step(&envelope, false, false, false);
         }
-        assert_eq!(cursor.step(&envelope, false, false).0, 0.0);
-        let values: Vec<f32> = (0..4).map(|_| cursor.step(&envelope, true, false).0).collect();
+        assert_eq!(cursor.step(&envelope, false, false, false).0, 0.0);
+        let values: Vec<f32> = (0..4).map(|_| cursor.step(&envelope, true, false, false).0).collect();
         assert_eq!(values, [64.0, 48.0, 32.0, 64.0]);
     }
 
@@ -488,8 +500,26 @@ mod tests {
         let mut envelope = envelope(&[(0, 0), (2, 64), (4, 0)]);
         envelope.loop_ = Some((0, 1));
         let mut cursor = EnvelopeCursor::default();
-        let values: Vec<f32> = (0..7).map(|_| cursor.step(&envelope, false, false).0).collect();
+        let values: Vec<f32> = (0..7).map(|_| cursor.step(&envelope, false, false, false).0).collect();
         assert_eq!(values, [0.0, 32.0, 64.0, 0.0, 32.0, 64.0, 0.0]);
         assert!(!cursor.ended);
+    }
+
+    #[test]
+    fn impulse_tracker_2_14_envelopes_skip_the_tick_before_a_point() {
+        // The levels a note held in the program itself had, tick by tick.
+        let points = [(0, 64), (3, 64), (6, 15), (12, 28), (16, 14)];
+        let envelope = Envelope {
+            enabled: true,
+            points: points.into_iter().map(|(tick, value)| EnvelopePoint { tick, value }).collect(),
+            sustain: Some((2, 4)),
+            ..Envelope::default()
+        };
+        let levels = |skips: bool| {
+            let mut cursor = EnvelopeCursor::default();
+            (0..14).map(|_| cursor.step(&envelope, false, false, skips).0.round() as i32).collect::<Vec<_>>()
+        };
+        assert_eq!(levels(true), [64, 64, 64, 48, 15, 17, 19, 21, 24, 28, 25, 21, 14, 15]);
+        assert_eq!(levels(false), [64, 64, 64, 64, 48, 31, 15, 17, 19, 21, 24, 26, 28, 25]);
     }
 }
