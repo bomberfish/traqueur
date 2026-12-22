@@ -5,7 +5,8 @@ oscilloscope for every channel, and a replayer written from scratch in
 safe Rust.
 
 Built with [GPUI](https://www.gpui.rs). Runs on macOS, Linux (Wayland and
-X11) and Windows.
+X11) and Windows, and builds to WebAssembly to run
+[in a browser](#in-a-browser).
 
 ## Status
 
@@ -31,21 +32,6 @@ cargo run --release -- song.xm  # open files or folders straight away
 cargo test --workspace
 ```
 
-### In a browser
-
-```sh
-rustup target add wasm32-unknown-unknown
-cargo install wasm-bindgen-cli --version 0.2.130   # the version in Cargo.lock
-web/build.sh                                        # writes web/pkg
-python3 -m http.server -d web                       # then open localhost:8000
-```
-
-The same app, drawn with WebGPU. Files come from the page: drop them on
-it, or use "open modules". A page has one thread and no file system, so
-the audio is rendered from the sound callback and the frame loop rather
-than a thread of its own, settings are kept in the page's storage, and
-opening folders, revealing files and audio export are not there.
-
 There is nothing to install besides a Rust toolchain, a C compiler and
 CMake: no system libraries. The audio encoders used for export (LAME,
 FDK AAC, libvorbis, libopus) are built from sources bundled in their
@@ -57,6 +43,22 @@ run time, not to build: the one set under settings, else one next to
 traqueur, else the first on the `PATH`. Without one the export is not
 offered. The best encoder it has is used: VideoToolbox on macOS, NVENC,
 Quick Sync or VA-API elsewhere, else OpenH264 or x264.
+
+### In a browser
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130   # the version in Cargo.lock
+web/build.sh                                        # writes web/pkg
+python3 -m http.server -d web                       # then open localhost:8000
+```
+
+The same app, compiled to WebAssembly and drawn with WebGPU. Files come
+from the page: drop them on it, or use "open modules". A page has one
+thread and no file system, so the audio is rendered from the sound
+callback and the frame loop rather than a thread of its own, settings are
+kept in the page's storage, and opening folders, revealing files and audio
+export are not there.
 
 ## What it plays
 
