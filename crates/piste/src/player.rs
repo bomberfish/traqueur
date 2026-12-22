@@ -318,14 +318,12 @@ fn swap_in(song: &Song, voice: &mut Voice, past: u64) {
 
 /// Scream Tracker's arpeggio: the period of the note so many above the
 /// channel's last, from its table at the sample's speed.
-fn st3_arpeggio(state: &Channel) -> Option<i32> {
+fn st3_arpeggio(module: &Module, state: &Channel) -> Option<i32> {
     let key = state.note as i32 - 1 + state.arpeggio_semitones;
     if state.note == 0 || !(0..120).contains(&key) {
         return None;
     }
-    let base = (OCTAVE_PERIODS[(key % 12) as usize] as u64) << 5;
-    let divisor = (state.c5_speed.max(1) as u64) << (key / 12);
-    Some((8363 * base / divisor).clamp(1, 1 << 30) as i32)
+    Some(screamtracker::period(module, key, state.c5_speed))
 }
 
 /// How far ProTracker lets a sample offset reach: the loop's end when
@@ -1348,6 +1346,7 @@ impl Player {
             }
             Format::It if self.hertz(module) => Some(-hertz_note(key, c5_speed)),
             Format::Mod => Some(protracker_period(key, finetune, module.type_name == "mod")),
+            Format::S3m => Some(screamtracker::period(module, key, c5_speed)),
             _ => {
                 // Scream Tracker's whole-number arithmetic, remainder dropped.
                 let base = (OCTAVE_PERIODS[(key % 12) as usize] as u64) << 5;
@@ -1764,7 +1763,7 @@ impl Player {
             } else {
                 let period = effects::bend(state.period, -state.vibrato_delta, Slides::Periods) as f64;
                 let period = if state.arpeggio_semitones != 0 {
-                    match st3_arpeggio(state) {
+                    match st3_arpeggio(module, state) {
                         Some(period) => period as f64,
                         None => self.transpose(module, period, state.arpeggio_semitones as f64),
                     }
@@ -2164,7 +2163,7 @@ impl Player {
             if voice.arpeggio != 0 && module.format == Format::S3m && module.pitch == Pitch::Family {
                 // Scream Tracker plays the note so many above the channel's
                 // last, straight from its table.
-                if let Some(period) = st3_arpeggio(state) {
+                if let Some(period) = st3_arpeggio(module, state) {
                     voice.period = period;
                     voice.arpeggio = 0;
                 }

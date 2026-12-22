@@ -607,7 +607,7 @@ impl Player {
             // Scream Tracker's arpeggio plays the note itself on the first
             // tick, whatever a slide had done.
             Fx::Arpeggio(_) if format == Format::S3m && module.arpeggio == Arpeggio::Family && self.quirks.has(Quirk::St3PeriodLimits) => {
-                if let Some(period) = super::st3_arpeggio(state) {
+                if let Some(period) = super::st3_arpeggio(module, state) {
                     state.st3_original.get_or_insert(state.period);
                     state.period = period;
                 }
@@ -1137,7 +1137,7 @@ impl Player {
                     // Scream Tracker sets the period outright from the
                     // note, base ticks too, and leaves it there for a slide
                     // to carry on from.
-                    if let Some(period) = super::st3_arpeggio(state) {
+                    if let Some(period) = super::st3_arpeggio(module, state) {
                         state.st3_original.get_or_insert(state.period);
                         state.period = period;
                         state.arpeggio_semitones = 0;

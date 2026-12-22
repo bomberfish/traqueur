@@ -44,6 +44,11 @@ the right for a Sound Blaster, and it reads the file's panning table by
 sound channel, where Scream Tracker's own files write it by pattern
 column.
 
+st3play itself is corrected in one place: for notes above 65535 Hz it
+works out the pitch in signed arithmetic that overflows, and some of them
+race through their sample and fall silent. Scream Tracker divided
+unsigned.
+
 The IT tests count two files with random swing (swing4, swing5) as ties:
 piste scores 1.000 on both, but libopenmpt's own score moves from run to
 run with its random numbers.

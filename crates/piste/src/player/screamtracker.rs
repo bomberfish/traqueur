@@ -36,6 +36,16 @@ pub(super) fn made(module: &Module) -> bool {
     module.format == Format::S3m && module.tracker.starts_with("Scream Tracker")
 }
 
+/// A note's period at a sample's speed, in whole numbers. Scream Tracker
+/// halves its table for each octave, dropping what is left over, and only
+/// then fits it to the sample; others who write S3M round once.
+pub(super) fn period(module: &Module, key: i32, c5_speed: u32) -> i32 {
+    let base = (crate::tables::OCTAVE_PERIODS[(key % 12) as usize] as u64) << 5;
+    let (octave, speed) = (key / 12, c5_speed.max(1) as u64);
+    let period = if made(module) { 8363 * (base >> octave) / speed } else { 8363 * base / (speed << octave) };
+    period.clamp(1, 1 << 30) as i32
+}
+
 impl State {
     /// A row's effect comes: any but a vibrato, a tremolo or a volume
     /// slide has the next wave start over.
@@ -100,5 +110,20 @@ impl Player {
         }
         let swing = state.scream.swing(state.tremolo_wave, parameter >> 4) * (parameter & 15) as i32;
         state.volume = (state.scream.volume + (swing >> 7)).clamp(0, 63);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn octaves_are_halved_before_the_sample_is_fitted() {
+        // B-5: 907 * 16 >> 5 is 453, and 453 * 8363 / 8183 is 462.
+        let mut module = Module::new(Format::S3m);
+        module.tracker = "Scream Tracker 3.20 - 3.21 (SB)".into();
+        assert_eq!(period(&module, 83, 8183), 462);
+        module.tracker = "OpenMPT 1.31".into();
+        assert_eq!(period(&module, 83, 8183), 463);
     }
 }
