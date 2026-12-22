@@ -274,9 +274,8 @@ The loop rules were checked against libxmp's five tests of them, which give the
 row at every tick for versions 1.00 to 2.10: piste has every one right. In
 2.09 itself a song with two loop ends after one start repeats for ever; piste
 plays the same rows, and ends the song there. Versions before 2.07 would not
-play the test songs, so the rule for `T` rests on the program alone.
-So
-does tremor in 2.00, which was read and not taken over.
+play the test songs, so the rule for `T` rests on the program alone. Tremor
+differs in 2.00 too; that was read there and not taken over.
 
 In its usual mixing mode Impulse Tracker has 128 levels of volume for a voice,
 and the measured levels show it. Its 32-bit modes have 32,768, as piste and
