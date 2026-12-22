@@ -197,6 +197,7 @@ windows over about the first half minute.
 | UltraTracker 1.5, Gravis Ultrasound | 15 | 0.880 to 0.980 |
 | UltraTracker 1.61, Gravis Ultrasound | 12 | 0.612 to 0.944 |
 | Farandole Composer 1.00, Gravis Ultrasound | 37 | 0.307 to 0.781 |
+| Imago Orpheus 1.00, Sound Blaster 16 at 44,100 Hz | 9 | 0.770 to 0.995 |
 
 FastTracker 2.09 is also compared sample by sample, with the emulator's mixer
 set to its 44,000 Hz and the emulator's own filters undone. That explains the
@@ -748,6 +749,78 @@ What remains:
 - the emulator's balance, as for UltraTracker;
 - two things read but not copied: a blank pattern whose length is not 64
   comes back as 64 rows, and one whose header names row 255 never ends.
+
+### Imago Orpheus
+
+Imago Orpheus 1.00, the only version its authors let out, was run in DOSBox-X
+with a Sound Blaster 16 at 44,100 Hz, and its player read from the program. It
+has two effects to a cell and rules of its own for nearly everything, so its
+songs have their own player. Nine are known, all at Modland and all by one
+author; each was recorded for a minute and more, as were three small songs that
+go through every effect, and through jumps, breaks and loops.
+
+By the rules of its Sound Blaster mixer piste comes to between 0.964 and 0.995,
+0.987 on average, where it had 0.758 (0.558 to 0.869). In the small songs, but
+for slides past where its arithmetic wraps, what is left is the grain of eight
+bits.
+
+That is not quite what piste plays for all of them. The mixer has no filter,
+plays 16-bit samples as noise and ping-pong loops as plain ones; the manual
+recommends an AWE32, which has all three, and which DOSBox-X does not imitate.
+Five songs need it, and play by what the program tells that card. Held against
+the Sound Blaster all the same, those still come closer than before:
+
+| Song | Before | Now | By the mixer's rules |
+|---|---|---|---|
+| 12444b54, Arthur | 0.869 | 0.988 | the same |
+| 2f660ad0, Wormhole | 0.645 | 0.995 | the same |
+| 9eacf283, Chronologie | 0.755 | 0.990 | the same |
+| c5585866, Fortified 2 | 0.814 | 0.993 | the same |
+| 3a006045, Behind the Mountains | 0.864 | 0.949 | 0.987 |
+| 64415c6c, Astaris | 0.808 | 0.943 | 0.989 |
+| 8404c71e, Space Music | 0.569 | 0.770 | 0.964 |
+| d11f62ba, Astaris in 16 bits | 0.821 | 0.940 | 0.988 |
+| d7b2b278, Spheric Modulations | 0.793 | 0.880 | 0.994 |
+
+The last three were recorded with their samples turned into eight bits and
+their ping-pong loops written out, as the mixer can play nothing else. (Of
+these the last column is from the first 28 seconds, the others from 68.) As they
+are, they were played on a Gravis Ultrasound, where notes start a millisecond or
+so apart and pitches are coarser, and score about 0.58, 0.59 and 0.73 with that
+card's tempo and pitches put in, where they had 0.28, 0.26 and 0.32. A small
+song of 16-bit and ping-pong samples matches there row by row, nearly all of
+them above 0.95.
+
+3a006045 was saved with every channel but the first turned off, and the program
+plays it so. piste turns them on, as OpenMPT does, and so did the recording.
+
+Read, and heard in the small songs:
+
+- Each column of effects remembers one number for all of them.
+- A vibrato moves as the row starts too, and a fine one is then as deep as the
+  other.
+- A volume between 1 and 64 loses one on its way to the mixer.
+- A fade-out goes by the lower byte of its rate, and never slower than 256 a
+  tick, an error that makes slow ones fast.
+- An offset stays for the notes after it, until an instrument number, and one
+  past the end comes back in by the loop's length.
+- An arpeggio counts in Amiga periods in linear songs too, out of tune.
+- A break past the end of the next pattern leaves that one out.
+- The mixer starts a loop exactly at its start, which puts short ones out of
+  tune.
+
+One thing heard is left out: the mixer has the two sides the wrong way round,
+except for a channel wholly on one of them. piste has them as the pan board
+shows them, and as the Gravis Ultrasound plays them.
+
+Read only: all that is the AWE32's, which is where its filter closes, how much
+resonance a step is, its finer pitches and the timer that calls the player.
+
+What remains:
+
+- the AWE32's chorus and reverb, which all nine songs set for their channels;
+- the filter's real response, which nothing here could be held against;
+- periods slid past zero, which the mixer plays as noise of another kind.
 
 ### Future Composer
 

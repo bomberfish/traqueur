@@ -217,7 +217,7 @@ pub struct Sample {
     /// a mono sample.
     pub right: Vec<i16>,
     /// The file has it in 16 bits, in a format whose sample offsets count
-    /// bytes (PolyTracker).
+    /// bytes (PolyTracker, Imago Orpheus).
     pub bits16: bool,
     pub loop_: Loop,
     /// IT's sustain loop, held until the key is released.
@@ -730,6 +730,56 @@ pub struct FarCell {
     pub effect: u8,
 }
 
+/// A song as Imago Orpheus keeps it, two effects to a cell.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Orpheus {
+    /// It has something that takes a Sound Blaster AWE32: a filter, or
+    /// samples of 16 bits or with ping-pong loops.
+    pub awe32: bool,
+    /// The master volume it starts with, 0..=64.
+    pub master: u8,
+    /// Each pattern's cells, row by row.
+    pub patterns: Vec<Vec<OrpheusCell>>,
+    pub instruments: Vec<OrpheusInstrument>,
+}
+
+/// A cell of one of Imago Orpheus's patterns, as the file has it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrpheusCell {
+    /// The octave in the upper four bits, 160 for a key-off, 255 for none.
+    pub note: u8,
+    pub instrument: u8,
+    /// Each with its parameter.
+    pub effects: [(u8, u8); 2],
+}
+
+impl Default for OrpheusCell {
+    fn default() -> OrpheusCell {
+        OrpheusCell { note: 255, instrument: 0, effects: [(0, 0); 2] }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OrpheusInstrument {
+    /// Which of its samples each note plays, and where the module has those.
+    pub map: Vec<u8>,
+    pub samples: Vec<usize>,
+    /// Of volume, panning and the filter.
+    pub envelopes: [OrpheusEnvelope; 3],
+    /// The lower half of its fade-out rate, all that counts.
+    pub fade: u8,
+}
+
+/// An envelope of Imago Orpheus's: ticks and values, and points by number.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OrpheusEnvelope {
+    pub on: bool,
+    pub points: Vec<(u16, u16)>,
+    pub sustained: bool,
+    pub sustain: u8,
+    pub loop_: Option<(u8, u8)>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Module {
     pub format: Format,
@@ -865,6 +915,8 @@ pub struct Module {
     pub ultratracker: Option<Box<UltraTracker>>,
     /// ...and a Farandole Composer song's.
     pub farandole: Option<Box<Farandole>>,
+    /// ...and an Imago Orpheus song.
+    pub orpheus: Option<Box<Orpheus>>,
     /// Periods are clamped to the Amiga's range (ProTracker, S3M's flag).
     pub amiga_limits: bool,
     /// Music for the Amiga's own sound chip, which the player can imitate.
@@ -965,6 +1017,7 @@ impl Module {
             digitrakker: None,
             ultratracker: None,
             farandole: None,
+            orpheus: None,
             amiga_limits: false,
             amiga: false,
             pan_law: if format == Format::Xm { PanLaw::EqualPower } else { PanLaw::Linear },

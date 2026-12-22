@@ -338,6 +338,11 @@ impl Player {
             self.channels[channel].cell = cell;
             return;
         }
+        if super::orpheus::made(module) {
+            // (So is this one's.)
+            self.channels[channel].cell = cell;
+            return;
+        }
         if super::composer669::made(module) {
             return self.composer_row(song, channel, cell);
         }

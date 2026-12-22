@@ -23,6 +23,7 @@ mod synth;
 mod ultratracker;
 mod xtracker;
 pub(crate) mod multitracker;
+mod orpheus;
 mod ultrasound;
 mod voice;
 
@@ -222,6 +223,8 @@ struct Channel {
     ultra: ultratracker::State,
     /// ...and Farandole Composer.
     far: farandole::State,
+    /// ...and Imago Orpheus.
+    orph: orpheus::State,
     /// ...which a vibrato or a tone portamento takes up from its second
     /// tick, the first still playing the arpeggio's.
     st3_restore_due: bool,
@@ -278,6 +281,7 @@ fn own_way(module: &Module) -> bool {
         || digitrakker::made(module)
         || ultratracker::made(module)
         || farandole::made(module)
+        || orpheus::made(module)
 }
 
 /// Whether any of a module's effects play samples backwards, so that its
@@ -395,6 +399,8 @@ pub struct Player {
     ultra: ultratracker::Clock,
     /// Farandole Composer's in another.
     far: farandole::Clock,
+    /// Imago Orpheus's in another.
+    orph: orpheus::Clock,
     /// Samples ProTracker's `EFx` has changed, as they now are.
     inverted: Vec<(usize, Vec<i16>)>,
     /// Where the row after this one is, as things stand.
@@ -530,6 +536,7 @@ fn protracker_period(key: i32, finetune: i8, own: bool) -> i32 {
 }
 
 pub(crate) use impulse::heard_with_mmx;
+pub(crate) use orpheus::needs_awe32;
 pub(crate) use protracker::Block;
 
 /// Whether the song's own tracker plays an order naming a pattern the file
@@ -616,6 +623,7 @@ impl Player {
             poly: Default::default(),
             ultra: Default::default(),
             far: Default::default(),
+            orph: Default::default(),
             composer: Default::default(),
             dt: Default::default(),
             inverted: Vec::new(),
@@ -967,6 +975,7 @@ impl Player {
             poly: self.poly.clone(),
             ultra: self.ultra.clone(),
             far: self.far.clone(),
+            orph: self.orph.clone(),
             composer: self.composer.clone(),
             dt: self.dt.clone(),
             inverted: self.inverted.clone(),
@@ -1129,6 +1138,7 @@ impl Player {
         }
         self.ultra_reset(module);
         self.far_reset(module);
+        self.orph_reset(module);
         self.composer = Default::default();
         self.dt_reset(module);
         self.voices = (0..module.channels + BACKGROUND_VOICES).map(|_| Voice::default()).collect();
@@ -1473,6 +1483,9 @@ impl Player {
         if farandole::made(module) {
             return self.far_tick(&song);
         }
+        if orpheus::made(module) {
+            return self.orph_tick(&song);
+        }
         self.scream_random = ((self.scream_random as u32 * 0xCDEF) >> 16).wrapping_add(0x1727) as u16;
         if !self.row_started {
             let last = (self.order, self.row, self.pattern);
@@ -1761,7 +1774,7 @@ impl Player {
         if screamtracker2::made(module) {
             return self.st2_next();
         }
-        if xtracker::made(module) || digitrakker::made(module) || ultratracker::made(module) || farandole::made(module) {
+        if xtracker::made(module) || digitrakker::made(module) || ultratracker::made(module) || farandole::made(module) || orpheus::made(module) {
             return;
         }
         if protracker::orders(module, self.quirks) {
@@ -2991,6 +3004,7 @@ impl Player {
             let (poly, composer) = (own && polytracker::made(module), own && composer669::made(module));
             let digi = digitrakker::made(module) && voice.channel < self.channels.len();
             let (ultra, far) = (ultratracker::made(module), farandole::made(module));
+            let orph = own && orpheus::made(module);
             voice.cursor.increment = if voice.halted.is_some() {
                 0
             } else if xt {
@@ -3009,6 +3023,8 @@ impl Player {
                 self.ultra_increment(&voice)
             } else if own && far {
                 self.far_increment(&voice)
+            } else if orph {
+                self.orph_increment(song, &voice)
             } else if voice.dying && !voice.foreground && (fasttracker::own(module) || own_way(module)) {
                 // FastTracker 2 lets a note it has stopped fade out at the
                 // pitch it had. (The trackers with a way of their own have
@@ -3115,6 +3131,8 @@ impl Player {
                 self.ultra_level(voice.channel)
             } else if own && far {
                 self.far_level(voice.channel)
+            } else if orph {
+                self.orph_level(voice.channel)
             } else {
                 level
             };
@@ -3230,6 +3248,9 @@ impl Player {
             if far {
                 (left, right) = self.far_gains(&mut voice, silenced, separation, master / 32768.0);
             }
+            if orph && !silenced {
+                (left, right) = self.orph_gains(voice.channel, separation, master / 32768.0);
+            }
             if self.ramping && polytracker::made(module) {
                 self.poly_ramp(&mut voice, silenced, (left, right));
             }
@@ -3275,6 +3296,8 @@ impl Player {
                     Some(cutoff) => voice.filter.set(f32::from(cutoff), voice.resonance, self.rate),
                     None => voice.filter.disable(),
                 }
+            } else if orpheus::made(module) {
+                self.orph_filter(module, &mut voice);
             } else if module.format == Format::It {
                 // Impulse Tracker's mixer multiplies the cutoff by the filter
                 // envelope as a byte, 0 to 255 out of 256: wide open is 255.

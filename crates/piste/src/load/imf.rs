@@ -1,22 +1,26 @@
 //! Imago Orpheus `.imf` files.
 //!
 //! Instruments with envelopes and key maps over their own samples, and
-//! two effects per cell. As in libopenmpt, the song plays by Impulse
-//! Tracker's rules; one of a cell's two effects moves to the volume
-//! column where it can, else the more important one is kept.
+//! two effects per cell. The player goes by those as the file has them (see
+//! `player/orpheus.rs`). On show they are Impulse Tracker's, as libopenmpt
+//! has them: one of a cell's two effects moves to the volume column where it
+//! can, else the more important one is kept.
 
 use crate::load::common::{Cmd, Event, Grid, MAX_PADDING, Rules, is_global, no_pattern, read_sample};
 use crate::load::reader::{LoadError, Pcm, Reader, Result, decode_text};
 use crate::module::{
     ChannelSetting, Envelope, EnvelopePoint, Format, Instrument, Loop, LoopKind, Module, NOTE_MAX, NOTE_OFF, ORDER_SKIP,
-    Sample,
+    Orpheus, OrpheusCell, OrpheusEnvelope, OrpheusInstrument, Pattern, Sample,
 };
+use crate::player::needs_awe32;
 
 const HEADER_LENGTH: usize = 576;
 const INSTRUMENT_LENGTH: usize = 384;
 const SAMPLE_HEADER_LENGTH: usize = 64;
 const MAX_INSTRUMENTS: usize = 255;
 const MAX_SAMPLES: usize = 4000;
+/// How long a pattern is that the file lacks.
+const BLANK_ROWS: usize = 64;
 
 const EFFECTS: [Cmd; 36] = [
     Cmd::None,
@@ -170,6 +174,18 @@ fn envelope(nodes: &[u8], header: &[u8], shift: u8, mirror: u8) -> Envelope {
     }
 }
 
+/// The same as Imago Orpheus itself reads it.
+fn own_envelope(nodes: &[u8], header: &[u8]) -> OrpheusEnvelope {
+    let word = |at: usize| u16::from_le_bytes([nodes[at], nodes[at + 1]]);
+    OrpheusEnvelope {
+        on: header[4] & 1 != 0,
+        points: (0..header[0].clamp(1, 16) as usize).map(|point| (word(point * 4), word(point * 4 + 2))).collect(),
+        sustained: header[4] & 2 != 0,
+        sustain: header[1],
+        loop_: (header[4] & 4 != 0).then_some((header[2], header[3])),
+    }
+}
+
 pub fn load(data: &[u8]) -> Result<Module> {
     let mut reader = Reader::new(data);
     if data.get(60..64) != Some(b"IM10") {
@@ -216,6 +232,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
     module.mix_volume = amplification;
     module.use_instruments = true;
 
+    let mut own = Orpheus { master, ..Orpheus::default() };
     let mut ignored = [false; 32];
     let mut statuses = 0u64;
     for (index, channel) in channel_headers.chunks_exact(16).take(channels).enumerate() {
@@ -235,7 +252,10 @@ pub fn load(data: &[u8]) -> Result<Module> {
         }
     }
 
-    module.orders = reader.bytes(256)?[..order_count]
+    // (It goes by the last order that is no marker, not by the header.)
+    let orders = reader.bytes(256)?;
+    let order_count = orders.iter().rposition(|order| *order != 0xFF).map_or(0, |last| last + 1);
+    module.orders = orders[..order_count]
         .iter()
         .map(|order| if *order == 0xFF { ORDER_SKIP } else { *order as u16 })
         .collect();
@@ -247,10 +267,12 @@ pub fn load(data: &[u8]) -> Result<Module> {
         let chunk = reader.bytes_lenient(length.checked_sub(4).unwrap_or(usize::MAX));
         if rows == 0 || rows > 1024 {
             module.patterns.push(no_pattern());
+            own.patterns.push(Vec::new());
             continue;
         }
         let mut chunk = Reader::new(chunk);
         let mut grid = Grid::new(rows, channels);
+        let mut cells = vec![OrpheusCell::default(); rows * channels];
         let mut row = 0;
         while row < rows {
             let mask = chunk.u8().unwrap_or(0);
@@ -262,11 +284,13 @@ pub fn load(data: &[u8]) -> Result<Module> {
             // Channels beyond those in use are read and dropped.
             let mut scratch = Event::default();
             let event = grid.get_mut(row, channel).unwrap_or(&mut scratch);
+            let mut cell = OrpheusCell::default();
             if mask & 0x20 != 0 {
                 let (note, instrument) = match chunk.bytes(2) {
                     Ok(bytes) => (bytes[0], bytes[1]),
                     Err(_) => (0, 0),
                 };
+                (cell.note, cell.instrument) = (note, instrument);
                 event.instrument = instrument;
                 event.note = match note {
                     160 => NOTE_OFF,
@@ -279,19 +303,36 @@ pub fn load(data: &[u8]) -> Result<Module> {
             }
             if mask & 0xC0 == 0xC0 {
                 let bytes = chunk.bytes(4).unwrap_or(&[0; 4]);
+                cell.effects = [(bytes[0], bytes[1]), (bytes[2], bytes[3])];
                 event.fill_two(effect(bytes[0], bytes[1]), effect(bytes[2], bytes[3]));
             } else if mask & 0xC0 != 0 {
                 let bytes = chunk.bytes(2).unwrap_or(&[0; 2]);
+                cell.effects[(mask & 0x40 == 0) as usize] = (bytes[0], bytes[1]);
                 match effect(bytes[0], bytes[1]) {
                     (Cmd::Volume, volume) => event.set_volume(volume),
                     effect => (event.cmd, event.param) = effect,
                 }
+            }
+            if channel < channels && !ignored[channel] {
+                cells[row * channels + channel] = cell;
             }
             if ignored[channel] && is_global(event.cmd, event.param) {
                 (event.cmd, event.param) = (Cmd::None, 0);
             }
         }
         module.patterns.push(grid.pattern(&rules));
+        own.awe32 |= needs_awe32(cells.iter());
+        own.patterns.push(cells);
+    }
+    // One the file lacks is blank.
+    for order in module.orders.iter_mut().filter(|order| **order != ORDER_SKIP) {
+        while module.patterns.len() <= *order as usize {
+            module.patterns.push(Pattern { rows: BLANK_ROWS, cells: vec![Default::default(); BLANK_ROWS * channels] });
+            own.patterns.push(Vec::new());
+        }
+        if module.patterns[*order as usize].rows == 0 {
+            *order = ORDER_SKIP;
+        }
     }
 
     // Instruments, each followed by its samples: headers and data in turn.
@@ -301,6 +342,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
         let mut instrument = Instrument::default();
         let Ok(header) = reader.bytes(INSTRUMENT_LENGTH) else {
             module.instruments.push(instrument);
+            own.instruments.push(OrpheusInstrument::default());
             continue;
         };
         instrument.name = decode_text(&header[..32]);
@@ -325,6 +367,13 @@ pub fn load(data: &[u8]) -> Result<Module> {
             fadeout => fadeout * 2,
         };
         module.instruments.push(instrument);
+        let mut played = OrpheusInstrument {
+            map: map.to_vec(),
+            samples: Vec::new(),
+            envelopes: [0, 1, 2].map(|kind| own_envelope(&nodes[kind * 64..][..64], &envelopes[kind * 8..][..8])),
+            fade: header[376],
+        };
+        own.awe32 |= played.envelopes[2].on;
 
         for index in 0..sample_count {
             if reader.remaining() == 0 {
@@ -357,7 +406,9 @@ pub fn load(data: &[u8]) -> Result<Module> {
                 loop_start /= 2;
                 loop_end /= 2;
             }
-            let mut sample = Sample { global_volume: 64, ..Sample::default() };
+            // It plays neither with its own mixer.
+            own.awe32 |= pcm.bits16 || flags & 3 == 3;
+            let mut sample = Sample { global_volume: 64, bits16: pcm.bits16, ..Sample::default() };
             sample.name = filename.clone();
             sample.filename = filename;
             sample.c5_speed = c5_speed;
@@ -379,9 +430,12 @@ pub fn load(data: &[u8]) -> Result<Module> {
                 module.samples.resize_with(number, || Sample { c5_speed: 8363, volume: 64, global_volume: 64, ..Sample::default() });
             }
             module.samples[number - 1] = sample;
+            played.samples.push(number - 1);
         }
+        own.instruments.push(played);
         first_sample = first_sample.saturating_add(sample_count);
     }
+    module.orpheus = Some(Box::new(own));
     Ok(module)
 }
 
@@ -415,7 +469,7 @@ mod tests {
         }
         assert_eq!(file.len(), HEADER_LENGTH);
         let mut orders = [0xFFu8; 256];
-        orders[0] = 0;
+        (orders[0], orders[2]) = (0, 0);
         file.extend(orders);
         // The pattern: two rows. A note with a volume effect; two effects
         // (a pan and a slide up); a key-off; a tempo on a disabled channel.
@@ -477,7 +531,7 @@ mod tests {
         assert_eq!(module.title, "demo");
         assert_eq!((module.channels, module.initial_speed, module.initial_tempo), (2, 5, 140));
         assert_eq!((module.global_volume, module.mix_volume, module.linear_slides), (96, 30, true));
-        assert_eq!(module.orders, vec![0, ORDER_SKIP]);
+        assert_eq!(module.orders, vec![0, ORDER_SKIP, 0]);
         assert_eq!((module.channel_settings[0].pan, module.channel_settings[1].pan), (0, 255));
         assert!(module.channel_settings[1].muted && !module.channel_settings[0].muted);
         let pattern = &module.patterns[0];
