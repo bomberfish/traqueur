@@ -544,6 +544,7 @@ impl Traqueur {
             ("backspace  delete".into(), "remove"),
             (format!("{m}-z"), "undo remove"),
             ("alt-up  alt-down".into(), "reorder (or drag)"),
+            ("left  right".into(), "close, open a folder"),
         ];
         let window_keys: Vec<(String, &str)> = vec![
             (format!("{m}-o"), "add modules"),

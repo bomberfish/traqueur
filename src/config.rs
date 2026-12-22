@@ -6,11 +6,12 @@
 //! from the UI. The playlist lives next to it in `session.json`.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::audio::{Amiga, Interpolation, RenderSettings};
+use crate::playlist;
 
 /// Family name of the bundled font.
 pub const BUNDLED_FONT: &str = "Berkeley Mono";
@@ -583,6 +584,11 @@ impl ConfigFile {
 #[serde(default)]
 pub struct Session {
     pub playlist: Vec<PathBuf>,
+    /// The folder of each entry of `playlist`, in step with it. Apart from
+    /// it so that older builds still read the list.
+    pub folders: Vec<String>,
+    /// The folders shown closed.
+    pub collapsed: Vec<String>,
     pub current: Option<usize>,
     /// Modules and folders opened lately, the latest first.
     pub recent: Vec<PathBuf>,
@@ -603,6 +609,28 @@ impl Session {
             return Session::default();
         }
         read_text(&Self::path()).and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+    }
+
+    /// The entries to bring back, each with its folder: those whose file is
+    /// still there. A session from before there were folders, with songs from
+    /// several directories, is grouped by them.
+    pub fn songs(&self, exists: impl Fn(&Path) -> bool) -> Vec<(PathBuf, String)> {
+        let saved = self.folders.len() == self.playlist.len();
+        let folder = |index: usize| if saved { playlist::clean(&self.folders[index]) } else { String::new() };
+        let mut songs: Vec<(PathBuf, String)> = self
+            .playlist
+            .iter()
+            .enumerate()
+            .filter(|(_, path)| exists(path))
+            .map(|(index, path)| (path.clone(), folder(index)))
+            .collect();
+        if !saved && songs.windows(2).any(|pair| pair[0].0.parent() != pair[1].0.parent()) {
+            let folders = playlist::by_directory(songs.iter().map(|(path, _)| path.as_path()));
+            for ((_, folder), grouped) in songs.iter_mut().zip(folders) {
+                *folder = grouped;
+            }
+        }
+        songs
     }
 
     pub fn save(&self) {
@@ -673,5 +701,28 @@ mod tests {
         assert_eq!(encoding, Encoding::Opus(Opus { bitrate: 160 }));
         export.mp3 = "V2".into();
         assert_eq!(export.encoding_for(std::path::Path::new("a.mp3")).1, Encoding::Mp3(Mp3::Vbr(2)));
+    }
+
+    #[test]
+    fn sessions_keep_folders_and_old_ones_are_grouped() {
+        let session = Session {
+            playlist: ["/a/1", "/gone", "/b/2"].map(PathBuf::from).to_vec(),
+            folders: ["mine", "mine", "mine//deep/"].map(String::from).to_vec(),
+            collapsed: vec!["mine".into()],
+            current: Some(2),
+            ..Session::default()
+        };
+        let back: Session = serde_json::from_str(&serde_json::to_string(&session).unwrap()).unwrap();
+        assert_eq!(back.collapsed, ["mine"]);
+        let here = |path: &Path| path != Path::new("/gone");
+        // Each keeps its own folder, the missing one notwithstanding.
+        let songs = back.songs(here);
+        assert_eq!(songs, [(PathBuf::from("/a/1"), "mine".into()), (PathBuf::from("/b/2"), "mine/deep".into())]);
+
+        let old: Session = serde_json::from_str(r#"{"playlist":["/a/1","/gone","/b/2"],"current":0}"#).unwrap();
+        let folders: Vec<String> = old.songs(here).into_iter().map(|(_, folder)| folder).collect();
+        assert_eq!(folders, ["a", "b"]);
+        let old: Session = serde_json::from_str(r#"{"playlist":["/a/1","/a/2"]}"#).unwrap();
+        assert!(old.songs(here).iter().all(|(_, folder)| folder.is_empty()), "one directory stays flat");
     }
 }

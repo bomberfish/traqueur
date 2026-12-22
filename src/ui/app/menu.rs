@@ -27,6 +27,13 @@ pub(super) enum MenuCmd {
     RemoveDuplicates,
     RemoveMissing,
     ShowInPlaylist,
+    ToggleFolder(String),
+    /// Collapse every folder, or expand them.
+    CollapseAll(bool),
+    /// Remove a folder's level, keeping what is in it.
+    Ungroup(String),
+    #[cfg(not(target_family = "wasm"))]
+    GroupByFolder,
     AddFiles,
     #[cfg(not(target_family = "wasm"))]
     AddFolder,
@@ -169,10 +176,7 @@ impl Traqueur {
                 }
             }
             MenuCmd::PlayNext => self.play_selected_next(cx),
-            MenuCmd::MoveTo { end } => {
-                let gap = if end { self.playlist.len() } else { 0 };
-                self.move_selected_to(gap, cx);
-            }
+            MenuCmd::MoveTo { end } => self.move_selected_to_end(end, cx),
             MenuCmd::Remove => self.remove_selected(cx),
             MenuCmd::KeepOnly => self.keep_selected(cx),
             MenuCmd::Undo => self.undo_remove(cx),
@@ -184,6 +188,11 @@ impl Traqueur {
             MenuCmd::RemoveDuplicates => self.remove_duplicates(cx),
             MenuCmd::RemoveMissing => self.remove_missing(cx),
             MenuCmd::ShowInPlaylist => self.show_in_playlist(window, cx),
+            MenuCmd::ToggleFolder(folder) => self.toggle_folder(&folder, cx),
+            MenuCmd::CollapseAll(shut) => self.set_all_collapsed(shut, cx),
+            MenuCmd::Ungroup(folder) => self.ungroup(&folder, cx),
+            #[cfg(not(target_family = "wasm"))]
+            MenuCmd::GroupByFolder => self.group_by_folder(cx),
             MenuCmd::AddFiles => self.open_dialog(false, cx),
             #[cfg(not(target_family = "wasm"))]
             MenuCmd::AddFolder => self.open_dialog(true, cx),
@@ -258,6 +267,34 @@ impl Traqueur {
         items
     }
 
+    /// For a folder of the playlist, its songs being the selection.
+    pub(super) fn folder_menu(&self, folder: &str) -> Vec<MenuItem> {
+        let Some(first) = self.chosen_entry().and_then(|at| self.playlist.get(at)) else { return Vec::new() };
+        let toggle = if self.collapsed.contains(folder) { "Expand" } else { "Collapse" };
+        let mut items = vec![
+            MenuItem::new("Play", MenuCmd::Play(first.path.clone())).key("enter"),
+            MenuItem::new("Play Next", MenuCmd::PlayNext).key(mod_key!("-enter")),
+            MenuItem::separator(),
+            MenuItem::new(toggle, MenuCmd::ToggleFolder(folder.into())),
+            MenuItem::new("Collapse All", MenuCmd::CollapseAll(true)),
+            MenuItem::new("Expand All", MenuCmd::CollapseAll(false)),
+            MenuItem::separator(),
+            MenuItem::new("Move to Top Level", MenuCmd::Ungroup(folder.into())),
+        ];
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(directory) = self.directory_of(folder) {
+            items.push(MenuItem::new(REVEAL, MenuCmd::Reveal(directory)));
+        }
+        items.extend([
+            MenuItem::separator(),
+            MenuItem::new("Remove from Playlist", MenuCmd::Remove).key("backspace"),
+        ]);
+        if !self.undo.is_empty() {
+            items.push(MenuItem::new("Undo Remove", MenuCmd::Undo).key(mod_key!("-z")));
+        }
+        items
+    }
+
     /// For the playlist pane away from any entry.
     pub(super) fn playlist_menu(&self) -> Vec<MenuItem> {
         let mut items = vec![MenuItem::new("Add Modules...", MenuCmd::AddFiles).key(mod_key!("-o"))];
@@ -270,6 +307,13 @@ impl Traqueur {
             items.extend(SortKey::ALL.map(|key| MenuItem::new(key.label(), MenuCmd::Sort(key))));
             items.push(MenuItem::new("Reverse Order", MenuCmd::Reverse));
             items.push(MenuItem::new("Shuffle Order", MenuCmd::Shuffle));
+            items.push(MenuItem::separator());
+            if self.rows.iter().any(|row| matches!(row, Row::Folder { .. })) {
+                items.push(MenuItem::new("Collapse All", MenuCmd::CollapseAll(true)));
+                items.push(MenuItem::new("Expand All", MenuCmd::CollapseAll(false)));
+            }
+            #[cfg(not(target_family = "wasm"))]
+            items.push(MenuItem::new("Group by Folder", MenuCmd::GroupByFolder));
             items.push(MenuItem::separator());
             items.push(MenuItem::new("Remove Duplicates", MenuCmd::RemoveDuplicates));
             if cfg!(not(target_family = "wasm")) {

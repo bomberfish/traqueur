@@ -51,7 +51,7 @@ fn analysis(analyses: &Analyses, path: &Path, song: &Arc<piste::Song>, rate: u32
 
 impl Traqueur {
     /// The entry to mix into after the current song, if automix applies:
-    /// the next in playlist order (round again when the playlist repeats),
+    /// one asked to play next, or the next in playlist order (round again when the playlist repeats),
     /// not while shuffling or repeating one song.
     fn automix_target(&self) -> Option<(u64, usize, PathBuf, u32)> {
         let playback = &self.cfg.config.playback;
@@ -60,7 +60,9 @@ impl Traqueur {
         }
         let track = self.track.as_ref()?;
         let current = self.current?;
-        let next = if current + 1 < self.playlist.len() {
+        let next = if let Some(queued) = self.queued() {
+            queued
+        } else if current + 1 < self.playlist.len() {
             current + 1
         } else if playback.repeat == Repeat::All && !self.playlist.is_empty() {
             0
@@ -153,12 +155,13 @@ impl Traqueur {
             self.playlist.iter().position(|entry| entry.path == pending.info.path)
         };
         if let Some(index) = index {
+            self.up_next.retain(|next| *next != pending.info.path);
             self.current = Some(index);
             self.history.push(index);
             if self.history.len() > 512 {
                 self.history.remove(0);
             }
-            self.playlist_scroll.scroll_to_item(index, ScrollStrategy::Center);
+            self.scroll_to_entry(index, ScrollStrategy::Center);
             self.save_session();
         }
         self.adopt(generation, index, pending.info, cx);

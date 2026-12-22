@@ -36,10 +36,13 @@ pub enum Icon {
     Close,
     Square,
     Warn,
+    /// A folder's disclosure triangle, closed and open.
+    Collapsed,
+    Expanded,
 }
 
 impl Icon {
-    pub const ALL: [Icon; 30] = [
+    pub const ALL: [Icon; 32] = [
         Icon::Dot,
         Icon::Play,
         Icon::Pause,
@@ -70,6 +73,8 @@ impl Icon {
         Icon::Close,
         Icon::Square,
         Icon::Warn,
+        Icon::Collapsed,
+        Icon::Expanded,
     ];
 
     /// A square grid of cells; `#` is lit. Most icons are 7x7.
@@ -117,6 +122,8 @@ impl Icon {
             Icon::Close => &[".......", "##...##", ".##.##.", "..###..", ".##.##.", "##...##", "......."],
             Icon::Square => &[".......", ".#####.", ".#...#.", ".#...#.", ".#...#.", ".#####.", "......."],
             Icon::Warn => &["...#...", "..###..", "..#.#..", ".##.##.", ".##.##.", "#######", "###.###"],
+            Icon::Collapsed => &[".......", "..#....", "..##...", "..###..", "..##...", "..#....", "......."],
+            Icon::Expanded => &[".......", ".......", ".#####.", "..###..", "...#...", ".......", "......."],
         }
     }
 

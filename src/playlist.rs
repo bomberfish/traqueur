@@ -6,8 +6,16 @@
 //! all come to that, so whatever else refers to entries by index (the song
 //! playing, the selection, the shuffle history) is brought up to date in one
 //! way, with [`new_places`].
+//!
+//! The list is also a tree of folders, but only in the reading of it: each
+//! entry names the folder it is in (`chiptunes/xm`, empty at the top), and
+//! the entries of a folder, those of its subfolders included, sit together in
+//! the flat list. So the order to play in is still just the list's, and
+//! [`rows`] makes the tree out of it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Range;
+use std::path::Path;
 
 /// For each new place, the old index of the entry that goes there. Entries
 /// left out are removed.
@@ -68,6 +76,351 @@ pub fn restore(len: usize, were_at: &[usize]) -> Order {
         order.insert(at.min(order.len()), len + k);
     }
     order
+}
+
+/// A line of the playlist as it is shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Row {
+    Folder {
+        path: String,
+        name: String,
+        depth: usize,
+        /// The entries in it, those of its subfolders included.
+        songs: Range<usize>,
+        collapsed: bool,
+    },
+    Entry {
+        index: usize,
+        depth: usize,
+    },
+}
+
+impl Row {
+    pub fn depth(&self) -> usize {
+        match self {
+            Row::Folder { depth, .. } | Row::Entry { depth, .. } => *depth,
+        }
+    }
+}
+
+/// Whether `folder` is `outer` or somewhere inside it.
+pub fn within(folder: &str, outer: &str) -> bool {
+    outer.is_empty()
+        || folder.strip_prefix(outer).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The folder and all those around it, the outermost first.
+pub fn lineage(folder: &str) -> impl Iterator<Item = &str> {
+    let outer = folder.match_indices('/').map(|(at, _)| &folder[..at]);
+    outer.chain((!folder.is_empty()).then_some(folder))
+}
+
+pub fn parent(folder: &str) -> &str {
+    folder.rsplit_once('/').map_or("", |(parent, _)| parent)
+}
+
+pub fn folder_name(folder: &str) -> &str {
+    folder.rsplit_once('/').map_or(folder, |(_, name)| name)
+}
+
+pub fn join(outer: &str, inner: &str) -> String {
+    match (outer.is_empty(), inner.is_empty()) {
+        (true, _) => inner.to_string(),
+        (_, true) => outer.to_string(),
+        _ => format!("{outer}/{inner}"),
+    }
+}
+
+/// A folder path from outside, made fit to use: no empty names.
+pub fn clean(folder: &str) -> String {
+    folder.split('/').filter(|name| !name.is_empty()).collect::<Vec<_>>().join("/")
+}
+
+/// The lines to show, given each entry's folder. Nothing inside a collapsed
+/// folder gets a line.
+pub fn rows<S: AsRef<str>>(folders: &[S], collapsed: &BTreeSet<String>) -> Vec<Row> {
+    struct Open<'a> {
+        path: &'a str,
+        row: Option<usize>,
+        /// Whether what is inside goes unshown.
+        hides: bool,
+    }
+    fn close(rows: &mut [Row], open: Open, end: usize) {
+        if let Some(Row::Folder { songs, .. }) = open.row.and_then(|row| rows.get_mut(row)) {
+            songs.end = end;
+        }
+    }
+    let mut rows = Vec::new();
+    let mut open: Vec<Open> = Vec::new();
+    for (index, folder) in folders.iter().enumerate() {
+        let folder = folder.as_ref();
+        while open.last().is_some_and(|top| !within(folder, top.path)) {
+            if let Some(top) = open.pop() {
+                close(&mut rows, top, index);
+            }
+        }
+        for path in lineage(folder).skip(open.len()) {
+            let hidden = open.last().is_some_and(|top| top.hides);
+            let shut = collapsed.contains(path);
+            let row = (!hidden).then_some(rows.len());
+            if !hidden {
+                rows.push(Row::Folder {
+                    path: path.to_string(),
+                    name: folder_name(path).to_string(),
+                    depth: open.len(),
+                    songs: index..index,
+                    collapsed: shut,
+                });
+            }
+            open.push(Open { path, row, hides: hidden || shut });
+        }
+        if !open.last().is_some_and(|top| top.hides) {
+            rows.push(Row::Entry { index, depth: open.len() });
+        }
+    }
+    while let Some(top) = open.pop() {
+        close(&mut rows, top, folders.len());
+    }
+    rows
+}
+
+/// Brings the entries of each folder together. A folder stands where its
+/// first entry is, and otherwise nothing changes places.
+pub fn tidy<S: AsRef<str>>(folders: &[S]) -> Order {
+    let mut first: HashMap<&str, usize> = HashMap::new();
+    // Where each entry belongs: by where its outermost folder starts, then
+    // the next one in, and so on down to the entry itself.
+    let keys: Vec<Vec<usize>> = folders
+        .iter()
+        .enumerate()
+        .map(|(index, folder)| {
+            let outer = lineage(folder.as_ref()).map(|path| *first.entry(path).or_insert(index));
+            outer.chain([index]).collect()
+        })
+        .collect();
+    let mut order: Order = (0..folders.len()).collect();
+    order.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
+    order
+}
+
+/// Rearranges the songs of each folder among the places they already have,
+/// so that no folder moves. `arrange` is given one folder's entries (not its
+/// subfolders') and returns them in their new order.
+pub fn within_folders<S: AsRef<str>>(folders: &[S], mut arrange: impl FnMut(&[usize]) -> Vec<usize>) -> Order {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut known: HashMap<&str, usize> = HashMap::new();
+    for (index, folder) in folders.iter().enumerate() {
+        let group = *known.entry(folder.as_ref()).or_insert(groups.len());
+        if group == groups.len() {
+            groups.push(Vec::new());
+        }
+        groups[group].push(index);
+    }
+    let mut order: Order = (0..folders.len()).collect();
+    for group in groups {
+        for (&place, entry) in group.iter().zip(arrange(&group)) {
+            order[place] = entry;
+        }
+    }
+    order
+}
+
+/// Where something dragged would be put down.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Landing {
+    /// Before this entry (the number of entries for the end).
+    pub gap: usize,
+    pub folder: String,
+    pub depth: usize,
+    /// The row the line showing the place is drawn above.
+    pub line: usize,
+    /// The folder's own row, when it is being dropped onto.
+    pub into: Option<usize>,
+}
+
+/// Where a drop on `row` lands, `down` being how far down the row the pointer
+/// is, from 0 to 1. A song's row puts things before or after it, in its
+/// folder. A folder's row puts them in it, at its end, except near its top
+/// edge, which is before the folder. Past the last row is the end of the top
+/// level.
+pub fn landing(rows: &[Row], entries: usize, row: usize, down: f32) -> Landing {
+    match rows.get(row) {
+        None => Landing { gap: entries, folder: String::new(), depth: 0, line: rows.len(), into: None },
+        Some(Row::Entry { index, depth }) => {
+            // The folder is that of the nearest row further out.
+            let folder = rows[..row].iter().rev().find_map(|above| match above {
+                Row::Folder { path, depth: outer, .. } if outer < depth => Some(path.clone()),
+                _ => None,
+            });
+            let lower = usize::from(down > 0.5);
+            Landing {
+                gap: index + lower,
+                folder: folder.unwrap_or_default(),
+                depth: *depth,
+                line: row + lower,
+                into: None,
+            }
+        }
+        Some(Row::Folder { path, depth, songs, .. }) => {
+            if down < 0.25 {
+                let folder = parent(path).to_string();
+                Landing { gap: songs.start, folder, depth: *depth, line: row, into: None }
+            } else {
+                let after = rows[row + 1..].iter().position(|below| below.depth() <= *depth);
+                Landing {
+                    gap: songs.end,
+                    folder: path.clone(),
+                    depth: depth + 1,
+                    line: after.map_or(rows.len(), |after| row + 1 + after),
+                    into: Some(row),
+                }
+            }
+        }
+    }
+}
+
+/// `name`, or `name (2)` and so on until one is not `taken`.
+fn unused(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let mut candidate = name.to_string();
+    let mut number = 1;
+    while taken(&candidate) {
+        number += 1;
+        candidate = format!("{name} ({number})");
+    }
+    candidate
+}
+
+/// Every folder there is, but for `except` and what is inside it.
+fn others<'a, S: AsRef<str>>(folders: &'a [S], except: &str) -> HashSet<&'a str> {
+    folders
+        .iter()
+        .map(AsRef::as_ref)
+        .filter(|folder| !within(folder, except))
+        .flat_map(lineage)
+        .collect()
+}
+
+/// The path `folder` takes on being moved into `to`, with a number if some
+/// other folder there has its name. `None` for a move into itself.
+pub fn moved_folder<S: AsRef<str>>(folders: &[S], folder: &str, to: &str) -> Option<String> {
+    if within(to, folder) {
+        return None;
+    }
+    let taken = others(folders, folder);
+    let name = unused(folder_name(folder), |name| taken.contains(join(to, name).as_str()));
+    Some(join(to, &name))
+}
+
+/// The entry folders after removing the level `folder`: its songs and
+/// subfolders move out into the folder around it. Also returns the new path
+/// of each of those subfolders, after the old one.
+pub fn ungrouped<S: AsRef<str>>(folders: &[S], folder: &str) -> (Vec<String>, Vec<(String, String)>) {
+    let outer = parent(folder);
+    let inner = |path: &str| {
+        let rest = path.strip_prefix(folder)?.strip_prefix('/')?;
+        Some(rest.split('/').next().unwrap_or(rest).to_string())
+    };
+    let mut children: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for path in folders {
+        if let Some(child) = inner(path.as_ref()).filter(|child| seen.insert(child.clone())) {
+            children.push(child);
+        }
+    }
+    let mut taken: HashSet<String> = others(folders, folder).into_iter().map(str::to_string).collect();
+    let renames: Vec<(String, String)> = children
+        .iter()
+        .map(|child| {
+            let name = unused(child, |name| taken.contains(&join(outer, name)));
+            let new = join(outer, &name);
+            taken.insert(new.clone());
+            (join(folder, child), new)
+        })
+        .collect();
+    let folders = folders
+        .iter()
+        .map(|path| {
+            let path = path.as_ref();
+            if path == folder {
+                return outer.to_string();
+            }
+            let renamed = renames.iter().find_map(|(old, new)| renamed(path, old, new));
+            renamed.unwrap_or_else(|| path.to_string())
+        })
+        .collect();
+    (folders, renames)
+}
+
+/// `path` with the folder `old` it is in renamed `new`; `None` if it is not
+/// in `old`.
+pub fn renamed(path: &str, old: &str, new: &str) -> Option<String> {
+    within(path, old).then(|| format!("{new}{}", &path[old.len()..]))
+}
+
+/// The names of the directories leading from `root` to the one `file` is in,
+/// as a folder path. `None` if the file is not under `root`.
+fn below(root: &Path, file: &Path) -> Option<String> {
+    let rest = file.parent()?.strip_prefix(root).ok()?;
+    let names: Vec<_> = rest.iter().map(|name| name.to_string_lossy()).collect();
+    Some(names.join("/"))
+}
+
+/// The folder for the songs of the directory `root`, which is being added,
+/// given where the entries already there come from and which folder each is
+/// in. The same directory added before keeps its folder; another of the same
+/// name gets a number.
+pub fn folder_for<'a>(
+    entries: impl Iterator<Item = (&'a Path, &'a str)>,
+    root: &Path,
+) -> String {
+    let Some(name) = root.file_name().map(|name| name.to_string_lossy().into_owned()) else {
+        return String::new();
+    };
+    let numbered = |folder: &str| {
+        let number = folder.strip_prefix(&name).and_then(|rest| rest.strip_prefix(" (")?.strip_suffix(')'));
+        folder == name || number.is_some_and(|number| number.parse::<u32>().is_ok())
+    };
+    let mut taken = HashSet::new();
+    for (path, folder) in entries {
+        taken.extend(lineage(folder).next());
+        let Some(inner) = below(root, path) else { continue };
+        let outer = if inner.is_empty() {
+            Some(folder)
+        } else {
+            folder.strip_suffix(&inner).and_then(|outer| outer.strip_suffix('/'))
+        };
+        if let Some(outer) = outer.filter(|outer| numbered(folder_name(outer))) {
+            return outer.to_string();
+        }
+    }
+    unused(&name, |name| taken.contains(name))
+}
+
+/// The folder of a song found at `file` under the directory `root`, whose
+/// own folder is `top`.
+pub fn folder_under(top: &str, root: &Path, file: &Path) -> String {
+    join(top, &below(root, file).unwrap_or_default())
+}
+
+/// A folder for each file, named after the directory it is in. Directories
+/// that share a name are told apart by number.
+pub fn by_directory<'a>(files: impl Iterator<Item = &'a Path>) -> Vec<String> {
+    let mut folders: HashMap<&Path, String> = HashMap::new();
+    let mut taken = HashSet::new();
+    files
+        .map(|file| {
+            let Some(directory) = file.parent() else { return String::new() };
+            folders
+                .entry(directory)
+                .or_insert_with(|| {
+                    let Some(name) = directory.file_name() else { return String::new() };
+                    let folder = unused(&name.to_string_lossy(), |name| taken.contains(name));
+                    taken.insert(folder.clone());
+                    folder
+                })
+                .clone()
+        })
+        .collect()
 }
 
 /// The selected entries, the one a shift-click extends from, and the one the
@@ -142,25 +495,50 @@ impl Selection {
         self.cursor = Some(index);
     }
 
+    /// A click on a folder: its songs in place of the selection or, with
+    /// `add`, as well as it.
+    pub fn range(&mut self, songs: Range<usize>, add: bool) {
+        if !add {
+            self.selected.clear();
+        }
+        self.anchor = Some(songs.start);
+        self.cursor = Some(songs.start);
+        self.selected.extend(songs);
+    }
+
     pub fn all(&mut self, len: usize) {
         self.selected = (0..len).collect();
         self.anchor = self.anchor.or((len > 0).then_some(0));
         self.cursor = self.cursor.or(self.anchor);
     }
 
-    /// An arrow key: moves the cursor by `by`, taking the selection with it
-    /// or, with `extend`, stretching it from the anchor. With nothing
-    /// selected it first selects the cursor's entry, or `fallback`'s.
-    pub fn step(&mut self, by: isize, extend: bool, len: usize, fallback: Option<usize>) {
-        let Some(last) = len.checked_sub(1) else { return };
+    /// An arrow key: moves the cursor `by` places among the entries `shown`
+    /// (ascending; those in collapsed folders are left out), taking the
+    /// selection with it or, with `extend`, stretching it from the anchor.
+    /// With nothing selected it first selects the cursor's entry, or
+    /// `fallback`'s.
+    pub fn step(&mut self, by: isize, extend: bool, shown: &[usize], fallback: Option<usize>) {
+        let Some(last) = shown.len().checked_sub(1) else { return };
         if self.selected.is_empty() {
-            let start = self.cursor.or(fallback).unwrap_or(if by < 0 { last } else { 0 });
-            self.only(start.min(last));
+            let start = self.cursor.or(fallback).map(|start| shown.partition_point(|&index| index < start));
+            let start = start.unwrap_or(if by < 0 { last } else { 0 });
+            self.only(shown[start.min(last)]);
             return;
         }
         let from = self.cursor.or_else(|| self.selected.first().copied()).unwrap_or(0);
-        let to = from.saturating_add_signed(by).min(last);
-        if extend { self.extend(to, false) } else { self.only(to) }
+        let at = match shown.binary_search(&from) {
+            Ok(at) => at,
+            // The cursor is out of sight, between two entries: the first step
+            // down is onto the one after it.
+            Err(after) if by > 0 => after.wrapping_sub(1),
+            Err(after) => after,
+        };
+        let to = match at.checked_add_signed(by) {
+            Some(to) => to.min(last),
+            None if by > 0 => (at.wrapping_add(by as usize)).min(last),
+            None => 0,
+        };
+        if extend { self.extend(shown[to], false) } else { self.only(shown[to]) }
     }
 
     /// Follows the entries through an edit (see [`new_places`]).
@@ -225,20 +603,21 @@ mod tests {
     #[test]
     fn arrows_move_and_extend() {
         let mut selection = Selection::default();
-        selection.step(1, false, 5, Some(3));
+        let five = [0, 1, 2, 3, 4];
+        selection.step(1, false, &five, Some(3));
         assert_eq!(selected(&selection), [3]);
-        selection.step(1, true, 5, None);
-        selection.step(1, true, 5, None);
+        selection.step(1, true, &five, None);
+        selection.step(1, true, &five, None);
         assert_eq!(selected(&selection), [3, 4]);
-        selection.step(-1, true, 5, None);
-        selection.step(-1, true, 5, None);
+        selection.step(-1, true, &five, None);
+        selection.step(-1, true, &five, None);
         assert_eq!(selected(&selection), [2, 3]);
-        selection.step(-100, false, 5, None);
+        selection.step(-100, false, &five, None);
         assert_eq!(selected(&selection), [0]);
         selection.clear();
-        selection.step(-1, false, 5, None);
+        selection.step(-1, false, &five, None);
         assert_eq!(selected(&selection), [4]);
-        selection.step(1, false, 0, None);
+        selection.step(1, false, &[], None);
     }
 
     #[test]
@@ -309,5 +688,151 @@ mod tests {
         let mut names: Vec<&str> = selection.indices().iter().map(|&at| titles[order[at]]).collect();
         names.sort_unstable();
         assert_eq!(names, ["apple", "cherry"]);
+    }
+
+    /// The folders of a list written as one string, `-` for the top level.
+    fn folders(list: &str) -> Vec<String> {
+        list.split_whitespace().map(|folder| if folder == "-" { String::new() } else { folder.into() }).collect()
+    }
+
+    fn shut(paths: &[&str]) -> BTreeSet<String> {
+        paths.iter().map(|path| path.to_string()).collect()
+    }
+
+    /// Rows in short: `name/` a folder (`+` if collapsed) with its range, a
+    /// number an entry, each indented a dot per level.
+    fn sketch(rows: &[Row]) -> Vec<String> {
+        rows.iter()
+            .map(|row| {
+                let dots = ".".repeat(row.depth());
+                match row {
+                    Row::Folder { name, songs, collapsed, .. } => {
+                        format!("{dots}{name}/{} {songs:?}", if *collapsed { "+" } else { "" })
+                    }
+                    Row::Entry { index, .. } => format!("{dots}{index}"),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rows_make_a_tree_of_the_list() {
+        let list = folders("- a a/x a/x a b/y/z -");
+        assert_eq!(
+            sketch(&rows(&list, &shut(&[]))),
+            ["0", "a/ 1..5", ".1", ".x/ 2..4", "..2", "..3", ".4", "b/ 5..6", ".y/ 5..6", "..z/ 5..6", "...5", "6"]
+        );
+        assert_eq!(
+            sketch(&rows(&list, &shut(&["a/x", "b"]))),
+            ["0", "a/ 1..5", ".1", ".x/+ 2..4", ".4", "b/+ 5..6", "6"]
+        );
+        // A folder inside a collapsed one is not shown, collapsed or not.
+        assert_eq!(sketch(&rows(&list, &shut(&["a", "a/x", "b/y"]))), ["0", "a/+ 1..5", "b/ 5..6", ".y/+ 5..6", "6"]);
+        // Names that only begin alike are different folders.
+        assert_eq!(sketch(&rows(&folders("a ab a/b"), &shut(&["a"])))[..2], ["a/+ 0..1", "ab/ 1..2"]);
+        assert!(rows::<String>(&[], &shut(&[])).is_empty());
+    }
+
+    #[test]
+    fn tidying_brings_folders_together() {
+        assert_eq!(tidy(&folders("a - b a - b")), [0, 3, 1, 2, 5, 4]);
+        assert_eq!(tidy(&folders("a/x b a a/y a/x a")), [0, 4, 2, 3, 5, 1]);
+        let neat = folders("- a a/x a b -");
+        assert_eq!(tidy(&neat), [0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn rearranging_within_folders_leaves_the_folders_be() {
+        let list = folders("- a a/x a - a");
+        let backwards = |group: &[usize]| group.iter().rev().copied().collect();
+        assert_eq!(within_folders(&list, backwards), [4, 5, 2, 3, 0, 1]);
+        // One place down: at the folder's last song it stays put.
+        let down = |moving: &BTreeSet<usize>| {
+            within_folders(&list, |group| {
+                let chosen = (0..group.len()).filter(|&at| moving.contains(&group[at])).collect();
+                move_by_one(group.len(), &chosen, true).iter().map(|&at| group[at]).collect()
+            })
+        };
+        assert_eq!(down(&set(&[1])), [0, 3, 2, 1, 4, 5]);
+        assert_eq!(down(&set(&[2, 5])), [0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn drops_land_in_a_folder_as_well_as_a_place() {
+        let list = folders("- a a/x a -");
+        let shown = rows(&list, &shut(&[]));
+        // 0, a/, .1, .x/, ..2, .3, 4
+        let lands = |row, down| {
+            let landing = landing(&shown, list.len(), row, down);
+            (landing.gap, landing.folder, landing.depth, landing.line)
+        };
+        let at = |gap, folder: &str, depth, line| (gap, folder.to_string(), depth, line);
+        assert_eq!(lands(0, 0.2), at(0, "", 0, 0));
+        assert_eq!(lands(2, 0.8), at(2, "a", 1, 3));
+        assert_eq!(lands(4, 0.8), at(3, "a/x", 2, 5));
+        assert_eq!(lands(5, 0.2), at(3, "a", 1, 5), "after the subfolder, in the outer one");
+        // A folder's row: into it at its end, or before it by its top edge.
+        assert_eq!(lands(1, 0.6), at(4, "a", 1, 6));
+        assert_eq!(lands(1, 0.1), at(1, "", 0, 1));
+        assert_eq!(lands(3, 0.9), at(3, "a/x", 2, 5));
+        assert_eq!(lands(9, 0.0), at(5, "", 0, 7));
+    }
+
+    #[test]
+    fn folders_move_and_ungroup_without_merging() {
+        let list = folders("a/x a/x/y x b");
+        assert_eq!(moved_folder(&list, "a/x", "b"), Some("b/x".into()));
+        assert_eq!(moved_folder(&list, "a/x", ""), Some("x (2)".into()));
+        assert_eq!(moved_folder(&list, "a/x", "a"), Some("a/x".into()), "where it already is");
+        assert_eq!(moved_folder(&list, "a/x", "a/x/y"), None);
+        assert_eq!(renamed("a/x/y", "a/x", "b/x"), Some("b/x/y".into()));
+        assert_eq!(renamed("a/xy", "a/x", "b/x"), None);
+
+        let (after, renames) = ungrouped(&folders("a a/x a/x/y x -"), "a");
+        assert_eq!(after, folders("- x~ x~/y x -").iter().map(|f| f.replace("x~", "x (2)")).collect::<Vec<_>>());
+        assert_eq!(renames, [("a/x".to_string(), "x (2)".to_string())]);
+        assert_eq!(ungrouped(&folders("a/a/a"), "a").0, ["a/a"]);
+    }
+
+    #[test]
+    fn added_directories_keep_their_folder_or_get_a_new_name() {
+        let here: Vec<(&Path, &str)> = vec![
+            (Path::new("/one/xm/a.xm"), "xm"),
+            (Path::new("/two/xm/deep/b.xm"), "chip/xm (2)/deep"),
+            (Path::new("/loose.mod"), ""),
+        ];
+        let folder = |root: &str| folder_for(here.iter().copied(), Path::new(root));
+        assert_eq!(folder("/one/xm"), "xm");
+        assert_eq!(folder("/two/xm"), "chip/xm (2)", "followed to where it was moved");
+        assert_eq!(folder("/three/xm"), "xm (2)", "no top-level folder of that name");
+        assert_eq!(folder("/one/mod"), "mod");
+        assert_eq!(folder_under("xm", Path::new("/one/xm"), Path::new("/one/xm/p/q/c.xm")), "xm/p/q");
+    }
+
+    #[test]
+    fn grouping_by_directory_tells_namesakes_apart() {
+        let files = ["/one/xm/a", "/two/xm/b", "/one/xm/c", "/d"];
+        assert_eq!(by_directory(files.iter().map(Path::new)), ["xm", "xm (2)", "xm", ""]);
+    }
+
+    #[test]
+    fn arrows_step_over_what_is_collapsed() {
+        let shown = [0, 4, 5];
+        let mut selection = Selection::default();
+        selection.only(0);
+        selection.step(1, false, &shown, None);
+        assert_eq!(selected(&selection), [4]);
+        // From inside a collapsed folder, to the entry either side of it.
+        selection.only(2);
+        selection.step(1, false, &shown, None);
+        assert_eq!(selected(&selection), [4]);
+        selection.only(2);
+        selection.step(-1, false, &shown, None);
+        assert_eq!(selected(&selection), [0]);
+        selection.only(2);
+        selection.step(isize::MAX, false, &shown, None);
+        assert_eq!(selected(&selection), [5]);
+        selection.step(isize::MIN, true, &shown, None);
+        assert_eq!(selected(&selection), [0, 1, 2, 3, 4, 5]);
     }
 }

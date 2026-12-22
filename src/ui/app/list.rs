@@ -5,8 +5,6 @@
 use std::collections::{BTreeSet, HashSet};
 
 use super::*;
-use crate::playlist as order;
-
 /// How many removals can be undone.
 const UNDOS: usize = 20;
 
@@ -71,6 +69,14 @@ impl Traqueur {
     /// selection and history go with their entries, and what automix has
     /// queued is brought up to date.
     fn apply_order(&mut self, new: order::Order, cx: &mut Context<Self>) -> Removal {
+        let removal = self.rearrange(new, cx);
+        self.playlist_edited(cx);
+        removal
+    }
+
+    /// [`Self::apply_order`] without what follows an edit, for edits of
+    /// several steps.
+    pub(super) fn rearrange(&mut self, new: order::Order, cx: &mut Context<Self>) -> Removal {
         let places = order::new_places(&new, self.playlist.len());
         let mut old: Vec<Option<Entry>> = std::mem::take(&mut self.playlist).into_iter().map(Some).collect();
         self.playlist = new.iter().filter_map(|&index| old[index].take()).collect();
@@ -79,6 +85,8 @@ impl Traqueur {
 
         self.history = self.history.iter().filter_map(|&index| places[index]).collect();
         self.selection.follow(&places);
+        // The cursor may be somewhere else now.
+        self.pointed = None;
         let mut lost = None;
         if let Some(current) = self.current {
             self.current = places[current];
@@ -87,12 +95,34 @@ impl Traqueur {
                 self.unload(cx);
             }
         }
-        self.playlist_edited(cx);
         Removal { entries, current: lost }
     }
 
-    fn playlist_edited(&mut self, cx: &mut Context<Self>) {
+    /// Brings together the entries of any folder that has come apart, and
+    /// makes the rows again: after entries have been added or given other
+    /// folders.
+    pub(super) fn settle(&mut self, cx: &mut Context<Self>) {
+        let new = order::tidy(&self.folders());
+        if new.iter().enumerate().any(|(place, &index)| place != index) {
+            self.rearrange(new, cx);
+        }
+        self.list_changed();
+    }
+
+    /// The folder of each entry.
+    pub(super) fn folders(&self) -> Vec<SharedString> {
+        self.playlist.iter().map(|entry| entry.folder.clone()).collect()
+    }
+
+    /// Call after changing what is where, or what is collapsed.
+    pub(super) fn list_changed(&mut self) {
         self.list_revision += 1;
+        let folders: Vec<&str> = self.playlist.iter().map(|entry| entry.folder.as_ref()).collect();
+        self.rows = order::rows(&folders, &self.collapsed);
+    }
+
+    pub(super) fn playlist_edited(&mut self, cx: &mut Context<Self>) {
+        self.list_changed();
         self.save_session();
         self.refresh_automix(cx);
         cx.notify();
@@ -126,6 +156,7 @@ impl Traqueur {
 
     pub(super) fn clear_playlist(&mut self, cx: &mut Context<Self>) {
         self.remove_entries(&(0..self.playlist.len()).collect(), cx);
+        self.up_next.clear();
         if self.track.is_some() {
             self.unload(cx);
         }
@@ -136,8 +167,9 @@ impl Traqueur {
         let Some(removal) = self.undo.pop() else { return };
         // Some may have been added again since.
         let mut back: Vec<(usize, Entry)> = Vec::new();
+        let have: HashSet<&PathBuf> = self.playlist.iter().map(|entry| &entry.path).collect();
         for (at, entry) in removal.entries {
-            if self.position_of(&entry.path).is_none() {
+            if !have.contains(&entry.path) {
                 back.push((at, entry));
             }
         }
@@ -152,34 +184,66 @@ impl Traqueur {
         if self.current.is_none() {
             self.current = current.map(|at| kept + at);
         }
-        self.apply_order(new, cx);
+        self.rearrange(new, cx);
         // What came back is selected, to show where it went.
         self.selection.clear();
         for &index in places.iter().skip(kept).flatten() {
             self.selection.toggle(index);
         }
+        // The folders may have changed since the removal.
+        self.settle(cx);
+        self.playlist_edited(cx);
         self.info(format!("restored {}", plural(were_at.len(), "module")));
     }
 
-    /// Moves the selection into the gap before `gap`, as dragging does.
-    pub(super) fn move_selected_to(&mut self, gap: usize, cx: &mut Context<Self>) {
-        if !self.selection.is_empty() {
-            self.apply_order(order::move_to(self.playlist.len(), self.selection.indices(), gap), cx);
+    /// Moves the selection to where it was dragged, into the folder there.
+    pub(super) fn move_selected_to(&mut self, to: &Landing, cx: &mut Context<Self>) {
+        let moving = self.selection.indices().clone();
+        if moving.is_empty() {
+            return;
         }
+        for &index in &moving {
+            if let Some(entry) = self.playlist.get_mut(index) {
+                entry.folder = to.folder.clone().into();
+            }
+        }
+        self.rearrange(order::move_to(self.playlist.len(), &moving, to.gap), cx);
+        self.settle(cx);
+        self.playlist_edited(cx);
     }
 
-    pub(super) fn move_selected_by_one(&mut self, down: bool, cx: &mut Context<Self>) {
+    /// Rearranges each folder's songs among themselves, as `arrange` says of
+    /// the selected ones (given by their places in the folder).
+    fn arrange_selected(
+        &mut self,
+        cx: &mut Context<Self>,
+        arrange: impl Fn(usize, &BTreeSet<usize>) -> order::Order,
+    ) {
         if self.selection.is_empty() {
             return;
         }
-        self.apply_order(order::move_by_one(self.playlist.len(), self.selection.indices(), down), cx);
+        let new = order::within_folders(&self.folders(), |group| {
+            let chosen = (0..group.len()).filter(|&at| self.selection.contains(group[at])).collect();
+            arrange(group.len(), &chosen).into_iter().map(|at| group[at]).collect()
+        });
+        self.apply_order(new, cx);
+    }
+
+    /// To the top or the bottom of the folder each selected song is in.
+    pub(super) fn move_selected_to_end(&mut self, end: bool, cx: &mut Context<Self>) {
+        self.arrange_selected(cx, |len, chosen| order::move_to(len, chosen, if end { len } else { 0 }));
+    }
+
+    pub(super) fn move_selected_by_one(&mut self, down: bool, cx: &mut Context<Self>) {
+        self.arrange_selected(cx, |len, chosen| order::move_by_one(len, chosen, down));
         if let Some(cursor) = self.selection.cursor() {
-            self.playlist_scroll.scroll_to_item(cursor, ScrollStrategy::Nearest);
+            self.scroll_to_entry(cursor, ScrollStrategy::Nearest);
         }
     }
 
     /// Brings the selection up behind the current song, so it plays next.
-    /// While shuffling, where order says nothing, it is also noted down.
+    /// Songs from other folders stay in them and are noted down instead, as
+    /// all are while shuffling, where order says nothing.
     pub(super) fn play_selected_next(&mut self, cx: &mut Context<Self>) {
         let mut moving = self.selection.indices().clone();
         if let Some(current) = self.current {
@@ -188,33 +252,50 @@ impl Traqueur {
         if moving.is_empty() {
             return;
         }
-        if self.cfg.config.playback.shuffle {
-            self.up_next = moving.iter().map(|&index| self.playlist[index].path.clone()).collect();
-        }
-        let gap = self.current.map_or(0, |current| current + 1);
+        let folder = |index: usize| self.playlist.get(index).map(|entry| &entry.folder);
+        let home = self.current.and_then(folder);
+        let movable = moving.iter().all(|&index| home.is_none_or(|home| folder(index) == Some(home)));
+        // Songs already noted down would still come first: join them.
+        let noted = !movable || self.cfg.config.playback.shuffle || self.queued().is_some();
+        self.up_next = if noted {
+            moving.iter().map(|&index| self.playlist[index].path.clone()).collect()
+        } else {
+            Vec::new()
+        };
         let count = moving.len();
-        self.apply_order(order::move_to(self.playlist.len(), &moving, gap), cx);
+        if movable {
+            let gap = self.current.map_or(0, |current| current + 1);
+            self.apply_order(order::move_to(self.playlist.len(), &moving, gap), cx);
+        } else {
+            self.refresh_automix(cx);
+        }
         self.info(format!("playing {} next", plural(count, "module")));
     }
 
     pub(super) fn sort_playlist(&mut self, key: SortKey, cx: &mut Context<Self>) {
-        let mut new: order::Order = (0..self.playlist.len()).collect();
-        new.sort_by(|&a, &b| compare(key, &self.playlist[a], &self.playlist[b]));
+        let new = order::within_folders(&self.folders(), |group| {
+            let mut group = group.to_vec();
+            group.sort_by(|&a, &b| compare(key, &self.playlist[a], &self.playlist[b]));
+            group
+        });
         self.apply_order(new, cx);
     }
 
     pub(super) fn reverse_playlist(&mut self, cx: &mut Context<Self>) {
-        let new = (0..self.playlist.len()).rev().collect();
+        let new = order::within_folders(&self.folders(), |group| group.iter().rev().copied().collect());
         self.apply_order(new, cx);
     }
 
     /// Shuffles the list itself, unlike shuffle play, which leaves it be.
     pub(super) fn shuffle_playlist(&mut self, cx: &mut Context<Self>) {
-        let mut new: order::Order = (0..self.playlist.len()).collect();
-        for last in (1..new.len()).rev() {
-            let pick = (self.next_random() % (last as u64 + 1)) as usize;
-            new.swap(last, pick);
-        }
+        let new = order::within_folders(&self.folders(), |group| {
+            let mut group = group.to_vec();
+            for last in (1..group.len()).rev() {
+                let pick = (self.next_random() % (last as u64 + 1)) as usize;
+                group.swap(last, pick);
+            }
+            group
+        });
         self.apply_order(new, cx);
     }
 
@@ -271,8 +352,9 @@ impl Traqueur {
             self.cfg.config.ui.sidebar = true;
             self.config_changed(cx);
         }
+        self.expand_to(current);
         self.selection.only(current);
-        self.playlist_scroll.scroll_to_item(current, ScrollStrategy::Center);
+        self.scroll_to_entry(current, ScrollStrategy::Center);
         window.focus(&self.playlist_focus, cx);
         cx.notify();
     }
@@ -283,9 +365,18 @@ impl Traqueur {
             cx.propagate();
             return;
         }
-        self.selection.step(by, extend, self.playlist.len(), self.current);
+        let shown: Vec<usize> = self
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Entry { index, .. } => Some(*index),
+                Row::Folder { .. } => None,
+            })
+            .collect();
+        self.pointed = None;
+        self.selection.step(by, extend, &shown, self.current);
         if let Some(cursor) = self.selection.cursor() {
-            self.playlist_scroll.scroll_to_item(cursor, ScrollStrategy::Nearest);
+            self.scroll_to_entry(cursor, ScrollStrategy::Nearest);
         }
         cx.notify();
     }

@@ -1,6 +1,8 @@
 //! The playlist pane.
 
-use gpui::{Bounds, ClickEvent, Div, MouseButton, MouseDownEvent, Pixels, Point, uniform_list};
+use std::ops::Range;
+
+use gpui::{AnyElement, Bounds, ClickEvent, Div, MouseButton, MouseDownEvent, Pixels, Point, Stateful, uniform_list};
 
 use super::*;
 use crate::ui::icons::{Icon, icon};
@@ -10,9 +12,15 @@ use crate::ui::tip::{mod_key, tip};
 /// drawn under the pointer meanwhile.
 #[derive(Clone)]
 struct DragEntries {
-    /// The row taken hold of.
-    path: PathBuf,
+    what: Dragged,
     label: SharedString,
+}
+
+/// The row taken hold of.
+#[derive(Clone)]
+enum Dragged {
+    Entry(PathBuf),
+    Folder(String),
 }
 
 impl Render for DragEntries {
@@ -62,6 +70,13 @@ impl Traqueur {
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.open_dialog(true, cx))),
             );
 
+        // While dragging, a blank row after a folder at the end: somewhere to
+        // drop what should follow it.
+        let tail = self.drop_at.is_some()
+            && cx.has_active_drag()
+            && self.playlist.last().is_some_and(|entry| !entry.folder.is_empty());
+        let lines = self.rows.len() + usize::from(tail);
+
         let body = if count == 0 {
             div()
                 .flex()
@@ -77,10 +92,10 @@ impl Traqueur {
         } else {
             uniform_list(
                 "playlist",
-                count,
+                lines,
                 cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
                     let t = Theme::get(cx).clone();
-                    range.map(|index| this.render_entry(index, &t, cx)).collect::<Vec<_>>()
+                    range.map(|row| this.render_row(row, &t, cx)).collect::<Vec<_>>()
                 }),
             )
             .track_scroll(&self.playlist_scroll)
@@ -98,9 +113,9 @@ impl Traqueur {
             .on_drag_move::<DragEntries>(cx.listener(|this, event: &DragMoveEvent<DragEntries>, _, cx| {
                 let at = event.event.position;
                 let inside = event.bounds.contains(&at);
-                let gap = inside.then_some(this.playlist.len());
-                if this.drop_gap != gap {
-                    this.drop_gap = gap;
+                let end = inside.then(|| order::landing(&this.rows, this.playlist.len(), this.rows.len(), 0.));
+                if this.drop_at != end {
+                    this.drop_at = end;
                     cx.notify();
                 }
                 if inside {
@@ -108,13 +123,18 @@ impl Traqueur {
                 }
             }))
             .on_drop(cx.listener(|this, drag: &DragEntries, _, cx| {
-                let Some(gap) = this.drop_gap.take() else { return };
-                // A row dragged from outside the selection goes alone.
-                if let Some(index) = this.position_of(&drag.path) {
-                    if !this.selection.contains(index) {
-                        this.selection.only(index);
+                let Some(to) = this.drop_at.take() else { return };
+                match &drag.what {
+                    // A row dragged from outside the selection goes alone.
+                    Dragged::Entry(path) => {
+                        if let Some(index) = this.position_of(path) {
+                            if !this.selection.contains(index) {
+                                this.selection.only(index);
+                            }
+                            this.move_selected_to(&to, cx);
+                        }
                     }
-                    this.move_selected_to(gap, cx);
+                    Dragged::Folder(folder) => this.move_folder(folder, &to, cx),
                 }
             }))
             .child(body);
@@ -134,6 +154,8 @@ impl Traqueur {
             .on_action(cx.listener(|this, _: &SelectLast, _, cx| this.step_selection(isize::MAX, false, cx)))
             .on_action(cx.listener(|this, _: &ExtendFirst, _, cx| this.step_selection(isize::MIN, true, cx)))
             .on_action(cx.listener(|this, _: &ExtendLast, _, cx| this.step_selection(isize::MAX, true, cx)))
+            .on_action(cx.listener(|this, _: &CollapseFolder, _, cx| this.collapse_at_cursor(cx)))
+            .on_action(cx.listener(|this, _: &ExpandFolder, _, cx| this.expand_at_cursor(cx)))
             .on_action(cx.listener(|this, _: &ClearSelection, window, cx| {
                 // A menu or panel over the window is what escape closes first.
                 if this.selection.is_empty() || this.context_menu.is_some() || this.show_help || this.show_settings {
@@ -182,21 +204,21 @@ impl Traqueur {
             .child(body)
     }
 
-    /// The entry under a point of the window, if there is one.
+    /// The row under a point of the window, if there is one.
     fn row_at(&self, position: Point<Pixels>, cx: &App) -> Option<usize> {
         let list = self.playlist_scroll.0.borrow();
         let bounds = list.base_handle.bounds();
-        if self.playlist.is_empty() || !bounds.contains(&position) {
+        if self.rows.is_empty() || !bounds.contains(&position) {
             return None;
         }
         let down = position.y - bounds.top() - list.base_handle.offset().y;
-        Some((down / Theme::get(cx).row) as usize).filter(|&index| index < self.playlist.len())
+        Some((down / Theme::get(cx).row) as usize).filter(|&row| row < self.rows.len())
     }
 
-    /// Whether a point is in the list's space but past its last entry.
+    /// Whether a point is in the list's space but past its last row.
     fn below_entries(&self, position: Point<Pixels>, cx: &App) -> bool {
         let bounds = self.playlist_scroll.0.borrow().base_handle.bounds();
-        (self.playlist.is_empty() || bounds.contains(&position)) && self.row_at(position, cx).is_none()
+        (self.rows.is_empty() || bounds.contains(&position)) && self.row_at(position, cx).is_none()
     }
 
     /// Creeps the list along while an entry is dragged near its top or
@@ -217,10 +239,195 @@ impl Traqueur {
         cx.notify();
     }
 
-    fn render_entry(&self, index: usize, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_row(&self, row: usize, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        match self.rows.get(row) {
+            Some(Row::Entry { index, depth }) => self.render_entry(row, *index, *depth, t, cx).into_any_element(),
+            Some(Row::Folder { path, name, depth, songs, collapsed }) => {
+                let folder = FolderRow { path, name, depth: *depth, songs: songs.clone(), collapsed: *collapsed };
+                self.render_folder(row, folder, t, cx).into_any_element()
+            }
+            // The blank row at the end, while dragging.
+            None => self.line(row, t, div().id(("row", row)).w_full().h(t.row), cx).into_any_element(),
+        }
+    }
+
+    /// What every row does for dragging: show the line where a drop would
+    /// land, and work that place out as the pointer passes over.
+    fn line(&self, row: usize, t: &Theme, element: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+        let at = self.drop_at.as_ref().filter(|_| cx.has_active_drag());
+        // Indented as what is dropped there will be.
+        let mark = |depth: usize| {
+            let left = t.pad + indent(depth, t);
+            div().absolute().left(left).right_0().h(px(2.)).bg(t.accent)
+        };
+        let above = at.filter(|at| at.line == row).map(|at| mark(at.depth).top_0());
+        let below = at.filter(|at| at.line == row + 1 && at.line == self.rows.len()).map(|at| mark(at.depth).bottom_0());
+        let hover = t.bg_hover;
+        element
+            .relative()
+            .when(at.is_some_and(|at| at.into == Some(row)), |d| d.bg(hover))
+            .children(above)
+            .children(below)
+            .on_drag_move::<DragEntries>(cx.listener(move |this, event: &DragMoveEvent<DragEntries>, _, cx| {
+                let at = event.event.position;
+                if this.drop_at.is_none() || !event.bounds.contains(&at) {
+                    return;
+                }
+                let down = (at.y - event.bounds.top()) / event.bounds.size.height;
+                let landing = order::landing(&this.rows, this.playlist.len(), row, down);
+                // A folder cannot go inside itself.
+                let own = match &event.drag(cx).what {
+                    Dragged::Folder(folder) => order::within(&landing.folder, folder),
+                    Dragged::Entry(_) => false,
+                };
+                let landing = (!own).then_some(landing);
+                if this.drop_at != landing {
+                    this.drop_at = landing;
+                    cx.notify();
+                }
+            }))
+    }
+
+    /// The `×` that shows on the row under the pointer.
+    fn remove_button(
+        &self,
+        row: usize,
+        songs: Range<usize>,
+        group: SharedString,
+        t: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        div()
+            .id(("remove", row))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .w(t.ch * 2.)
+            .h(t.row)
+            .invisible()
+            .group_hover(group, |s| s.visible())
+            .child(icon(Icon::Close, t.fg_faint, t.font_size * 0.75))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.remove_entries(&songs.clone().collect(), cx);
+                }),
+            )
+    }
+
+    /// The column at the start of a row: a number, a mark or a triangle.
+    fn gutter(t: &Theme) -> Div {
+        div().flex().flex_none().w(t.ch * 3.).justify_end().items_center().text_color(t.fg_faint)
+    }
+
+    /// The mark of the current song, playing or not.
+    fn current_mark(&self, t: &Theme) -> impl IntoElement + use<> {
+        let (mark, colour) = if self.is_playing() { (Icon::Play, t.accent) } else { (Icon::Pause, t.fg_dim) };
+        icon(mark, colour, t.font_size * 0.75)
+    }
+
+    fn render_folder(
+        &self,
+        row: usize,
+        folder: FolderRow,
+        t: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let FolderRow { path, name, depth, songs, collapsed } = folder;
+        let count = songs.len();
+        let inside = self.playlist.get(songs.clone()).unwrap_or_default();
+        let total: f64 = inside.iter().filter_map(|entry| entry.probe.as_ref()).map(|probe| probe.duration).sum();
+        let all_selected = self.selection.indices().range(songs.clone()).count() == count;
+        // Closed, it stands for the song playing and the cursor within it.
+        let holds = |index: Option<usize>| collapsed && index.is_some_and(|index| songs.contains(&index));
+        let cursor = self.selection.cursor().filter(|&cursor| self.selection.contains(cursor));
+        let selected = all_selected || holds(cursor);
+        let current = holds(self.current);
+        let hover = t.bg_hover;
+        let group: SharedString = format!("row-{row}").into();
+        let name: SharedString = name.to_string().into();
+        let drag = DragEntries { what: Dragged::Folder(path.to_string()), label: name.clone() };
+        let (path_down, path_menu, path_click) = (path.to_string(), path.to_string(), path.to_string());
+        let path_triangle = path.to_string();
+        let (songs_down, songs_menu) = (songs.clone(), songs.clone());
+
+        let triangle = Self::gutter(t)
+            .id(("triangle", row))
+            .h(t.row)
+            .child(icon(if collapsed { Icon::Collapsed } else { Icon::Expanded }, t.fg_dim, t.font_size * 0.75))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    // With alt, every folder goes the way this one would.
+                    if event.modifiers.alt {
+                        this.set_all_collapsed(!collapsed, cx);
+                    } else {
+                        this.toggle_folder(&path_triangle, cx);
+                    }
+                }),
+            );
+
+        let element = div()
+            .id(("row", row))
+            .group(group.clone())
+            .flex()
+            .items_center()
+            .w_full()
+            .h(t.row)
+            .pl(t.pad + indent(depth, t))
+            .pr(t.pad)
+            .gap(t.ch)
+            .cursor_pointer()
+            .when(selected, |d| d.bg(t.bg_sel))
+            .when(!selected, |d| d.hover(move |s| s.bg(hover)))
+            .child(triangle)
+            .child(div().flex_1().min_w_0().truncate().text_color(if current { t.accent } else { t.fg }).child(name))
+            .when(current, |d| d.child(self.current_mark(t)))
+            .child(div().flex_none().text_color(t.fg_faint).child(format!("{count}  {}", format_time(total))))
+            .child(self.remove_button(row, songs, group, t, cx))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    let held = event.modifiers;
+                    this.selection.range(songs_down.clone(), held.shift || held.secondary(cx));
+                    this.pointed = Some((path_down.clone(), songs_down.start));
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.selection.range(songs_menu.clone(), false);
+                    this.pointed = Some((path_menu.clone(), songs_menu.start));
+                    let items = this.folder_menu(&path_menu);
+                    this.open_menu(items, event.position, window, cx);
+                    cx.notify();
+                }),
+            )
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                let held = event.modifiers();
+                if event.click_count() == 2 && !held.shift && !held.secondary(cx) {
+                    this.toggle_folder(&path_click, cx);
+                }
+            }))
+            .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()));
+        self.line(row, t, element, cx)
+    }
+
+    fn render_entry(
+        &self,
+        row: usize,
+        index: usize,
+        depth: usize,
+        t: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        // The rows are made whenever the list changes, so this is there.
         let entry = &self.playlist[index];
         let current = self.current == Some(index);
-        let playing = current && self.is_playing();
         let selected = self.selection.contains(index);
         let title: SharedString = entry.title().to_string().into();
         let duration = entry.probe.as_ref().map(|probe| format_time(probe.duration)).unwrap_or_default();
@@ -234,53 +441,37 @@ impl Traqueur {
             t.fg_dim
         };
         let hover = t.bg_hover;
-        let group: SharedString = format!("entry-{index}").into();
+        let group: SharedString = format!("row-{row}").into();
         // What dragging this row would take with it.
         let drag = DragEntries {
-            path: entry.path.clone(),
+            what: Dragged::Entry(entry.path.clone()),
             label: if selected && self.selection.len() > 1 {
                 format!("{} modules", self.selection.len()).into()
             } else {
                 title.clone()
             },
         };
-        // A line where a dragged entry would land.
-        let gap = self.drop_gap.filter(|_| cx.has_active_drag());
-        let mark = || div().absolute().left_0().w_full().h(px(2.)).bg(t.accent);
 
-        div()
-            .id(index)
+        let element = div()
+            .id(("row", row))
             .group(group.clone())
-            .relative()
             .flex()
             .items_center()
             .w_full()
             .h(t.row)
-            .px(t.pad)
+            .pl(t.pad + indent(depth, t))
+            .pr(t.pad)
             .gap(t.ch)
             .cursor_pointer()
             .when(selected, |d| d.bg(t.bg_sel))
             .when(!selected, |d| d.hover(move |s| s.bg(hover)))
-            .when(gap == Some(index), |d| d.child(mark().top_0()))
-            .when(gap == Some(index + 1) && index + 1 == self.playlist.len(), |d| d.child(mark().bottom_0()))
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .w(t.ch * 3.)
-                    .justify_end()
-                    .items_center()
-                    .text_color(t.fg_faint)
-                    .map(|d| {
-                        if playing {
-                            d.child(icon(Icon::Play, t.accent, t.font_size * 0.75))
-                        } else if current {
-                            d.child(icon(Icon::Pause, t.fg_dim, t.font_size * 0.75))
-                        } else {
-                            d.child(format!("{}", index + 1))
-                        }
-                    }),
-            )
+            .child(Self::gutter(t).map(|d| {
+                if current {
+                    d.child(self.current_mark(t))
+                } else {
+                    d.child(format!("{}", index + 1))
+                }
+            }))
             .child(
                 div()
                     .flex_1()
@@ -291,26 +482,7 @@ impl Traqueur {
                     .child(title),
             )
             .child(div().flex_none().text_color(t.fg_faint).child(duration))
-            .child(
-                div()
-                    .id(("remove", index))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .w(t.ch * 2.)
-                    .h(t.row)
-                    .invisible()
-                    .group_hover(group, |s| s.visible())
-                    .child(icon(Icon::Close, t.fg_faint, t.font_size * 0.75))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.remove_entries(&[index].into(), cx);
-                        }),
-                    ),
-            )
+            .child(self.remove_button(row, index..index + 1, group, t, cx))
             // Selecting happens as the button goes down, so that a drag takes
             // what is pressed. A press on a row already selected leaves the
             // others be until it turns out to be a click.
@@ -318,6 +490,7 @@ impl Traqueur {
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     let held = event.modifiers;
+                    this.pointed = None;
                     if held.shift {
                         this.selection.extend(index, held.secondary(cx));
                     } else if held.secondary(cx) {
@@ -331,6 +504,7 @@ impl Traqueur {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.pointed = None;
                     this.selection.point_at(index);
                     let items = this.entry_menu();
                     this.open_menu(items, event.position, window, cx);
@@ -349,17 +523,21 @@ impl Traqueur {
                     cx.notify();
                 }
             }))
-            .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
-            .on_drag_move::<DragEntries>(cx.listener(move |this, event: &DragMoveEvent<DragEntries>, _, cx| {
-                let at = event.event.position;
-                if this.drop_gap.is_none() || !event.bounds.contains(&at) {
-                    return;
-                }
-                let gap = index + usize::from(at.y > event.bounds.center().y);
-                if this.drop_gap != Some(gap) {
-                    this.drop_gap = Some(gap);
-                    cx.notify();
-                }
-            }))
+            .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()));
+        self.line(row, t, element, cx)
     }
+}
+
+/// A folder's row, as [`Row::Folder`] has it.
+struct FolderRow<'a> {
+    path: &'a str,
+    name: &'a str,
+    depth: usize,
+    songs: Range<usize>,
+    collapsed: bool,
+}
+
+/// How far in a row at `depth` starts.
+fn indent(depth: usize, t: &Theme) -> Pixels {
+    t.ch * 2. * depth as f32
 }

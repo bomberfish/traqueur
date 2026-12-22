@@ -6,6 +6,7 @@
 mod automix;
 mod chrome;
 mod detail;
+mod folders;
 mod list;
 mod menu;
 mod pattern;
@@ -19,6 +20,7 @@ mod welcome;
 use list::SortKey;
 
 use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -34,7 +36,7 @@ use gpui::{
 use crate::audio::{Command, Engine, Event, Shared, Snapshot};
 use crate::config::{ConfigFile, Repeat, Session};
 use crate::dsp::Spectrum;
-use crate::playlist::Selection;
+use crate::playlist::{self as order, Landing, Row, Selection};
 use crate::theme::{Theme, resolve_palette, theme_names};
 use crate::track::{self, Probe, TrackInfo};
 use crate::ui::glyphs::Mono;
@@ -118,6 +120,11 @@ actions!(
         ShuffleOrder,
         RemoveDuplicates,
         RemoveMissing,
+        CollapseFolder,
+        ExpandFolder,
+        CollapseAll,
+        ExpandAll,
+        GroupByFolder,
     ]
 );
 
@@ -202,6 +209,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("delete", RemoveSelected, list),
         KeyBinding::new("alt-up", MoveUp, list),
         KeyBinding::new("alt-down", MoveDown, list),
+        KeyBinding::new("left", CollapseFolder, list),
+        KeyBinding::new("right", ExpandFolder, list),
     ]);
 }
 
@@ -278,9 +287,18 @@ pub(crate) struct Entry {
     pub name: SharedString,
     pub probe: Option<Probe>,
     pub failed: bool,
+    /// Where in the playlist's tree it is: `chiptunes/xm`, or empty at the
+    /// top. Not a directory on disk.
+    pub folder: SharedString,
 }
 
 impl Entry {
+    /// An entry not yet read.
+    fn new(path: PathBuf, folder: String) -> Entry {
+        let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        Entry { path, name: name.into(), probe: None, failed: false, folder: folder.into() }
+    }
+
     /// The song's own title, or the file's name where it has none.
     pub(crate) fn title(&self) -> &str {
         match &self.probe {
@@ -353,6 +371,14 @@ pub struct Traqueur {
     started: Instant,
 
     playlist: Vec<Entry>,
+    /// The playlist as the pane shows it, folders and all. Kept up to date
+    /// by `list_changed`, not worked out every frame.
+    rows: Vec<Row>,
+    /// The folders shown closed.
+    collapsed: BTreeSet<String>,
+    /// The folder last clicked, and the song the cursor was put on with it:
+    /// what the left and right arrows act on while the cursor is still there.
+    pointed: Option<(String, usize)>,
     /// Modules opened lately, the latest first, for the welcome screen.
     recent: Vec<PathBuf>,
     /// The system's media controls, where there are any.
@@ -368,15 +394,15 @@ pub struct Traqueur {
     selection: Selection,
     /// Has the keys while the playlist was last clicked.
     playlist_focus: FocusHandle,
-    /// Bumped by every change to which entries are where.
+    /// Bumped by every change to which entries are where, and to which
+    /// folders are collapsed.
     list_revision: u64,
-    /// The gap an entry being dragged would be dropped into.
-    drop_gap: Option<usize>,
+    /// Where what is being dragged would be dropped.
+    drop_at: Option<Landing>,
     undo: Vec<list::Removal>,
-    /// Entries asked to play next while shuffling, the first first.
+    /// Entries asked to play next where their place in the list does not say
+    /// so (while shuffling, or from another folder), the first first.
     up_next: Vec<PathBuf>,
-    /// The session's current song, until its entry is in the playlist.
-    restore_current: Option<PathBuf>,
     context_menu: Option<menu::OpenMenu>,
 
     track: Option<Arc<TrackInfo>>,
@@ -531,6 +557,9 @@ impl Traqueur {
             applied_square: None,
             started: now,
             playlist: Vec::new(),
+            rows: Vec::new(),
+            collapsed: BTreeSet::new(),
+            pointed: None,
             recent: crate::config::Session::load().recent.into_iter().filter(|path| path.exists()).collect(),
             media: media_slot,
             media_told: None,
@@ -541,10 +570,9 @@ impl Traqueur {
             selection: Selection::default(),
             playlist_focus: cx.focus_handle(),
             list_revision: 0,
-            drop_gap: None,
+            drop_at: None,
             undo: Vec::new(),
             up_next: Vec::new(),
-            restore_current: None,
             context_menu: None,
             track: None,
             overview: None,
@@ -617,14 +645,7 @@ impl Traqueur {
         if !paths.is_empty() {
             this.add_paths(paths, true, cx);
         } else if this.cfg.config.playback.restore_session {
-            let session = Session::load();
-            // By path: entries gone since leave the others' places changed.
-            this.restore_current = session.current.and_then(|index| session.playlist.get(index).cloned());
-            let existing: Vec<PathBuf> =
-                session.playlist.into_iter().filter(|path| path.is_file()).collect();
-            if !existing.is_empty() {
-                this.add_paths(existing, false, cx);
-            }
+            this.restore_session(Session::load(), cx);
         }
 
         // Settings changed with the keyboard are written out lazily.
@@ -706,6 +727,8 @@ impl Traqueur {
     fn save_session(&self) {
         Session {
             playlist: self.playlist.iter().map(|entry| entry.path.clone()).collect(),
+            folders: self.playlist.iter().map(|entry| entry.folder.to_string()).collect(),
+            collapsed: self.collapsed_in_use(),
             current: self.current,
             recent: self.recent.clone(),
         }
@@ -742,61 +765,110 @@ impl Traqueur {
             self.save_session();
         }
         cx.spawn(async move |this, cx| {
-            let modules = cx
+            // Each thing added by itself: a directory's songs go in a folder
+            // of its name.
+            let found = cx
                 .background_executor()
-                .spawn(async move { track::collect_modules(&paths) })
+                .spawn(async move {
+                    let found = paths.into_iter().map(|path| {
+                        let root = path.is_dir().then(|| path.clone());
+                        (root, track::collect_modules(&[path]))
+                    });
+                    found.collect::<Vec<_>>()
+                })
                 .await;
-            let mut to_probe = Vec::new();
-            this.update(cx, |this, cx| {
-                let first = modules.first().cloned();
-                for path in modules {
-                    if this.playlist.iter().any(|entry| entry.path == path) {
-                        continue;
-                    }
-                    let name = path
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    to_probe.push(path.clone());
-                    this.playlist.push(Entry { path, name: name.into(), probe: None, failed: false });
-                }
-                let added = to_probe.len();
-                if added > 0 {
-                    this.list_revision += 1;
-                }
-                if let Some(index) = this.restore_current.take().and_then(|path| this.position_of(&path)) {
-                    this.current.get_or_insert(index);
-                }
-                let target = first
-                    .and_then(|first| this.playlist.iter().position(|entry| entry.path == first));
-                match target {
-                    None => this.info("no modules found"),
-                    Some(index) => {
-                        if added > 0 {
-                            this.info(format!("added {added} module{}", if added == 1 { "" } else { "s" }));
-                        }
-                        if play {
-                            this.play_index(index, true, cx);
-                        } else if this.current.is_none() {
-                            this.current = Some(index);
-                        }
-                    }
-                }
-                this.save_session();
-                this.refresh_automix(cx);
-                cx.notify();
-            })
-            .ok();
+            this.update(cx, |this, cx| this.add_found(found, play, cx)).ok();
+        })
+        .detach();
+    }
 
-            // Titles and durations arrive as each file is read.
-            for path in to_probe {
+    /// Puts the modules found into the playlist, each directory's in its
+    /// folder.
+    fn add_found(&mut self, found: Vec<(Option<PathBuf>, Vec<PathBuf>)>, play: bool, cx: &mut Context<Self>) {
+        let first = found.iter().find_map(|(_, modules)| modules.first().cloned());
+        let mut have: HashSet<PathBuf> = self.playlist.iter().map(|entry| entry.path.clone()).collect();
+        let mut added = Vec::new();
+        for (root, modules) in found {
+            let top = root.as_ref().map(|root| {
+                let entries = self.playlist.iter().map(|entry| (entry.path.as_path(), entry.folder.as_ref()));
+                order::folder_for(entries, root)
+            });
+            for path in modules {
+                if !have.insert(path.clone()) {
+                    continue;
+                }
+                let folder = match (&top, &root) {
+                    (Some(top), Some(root)) => order::folder_under(top, root, &path),
+                    _ => String::new(),
+                };
+                added.push(path.clone());
+                self.playlist.push(Entry::new(path, folder));
+            }
+        }
+        // More songs for a folder already there go to it.
+        if !added.is_empty() {
+            self.settle(cx);
+        }
+        match first.and_then(|first| self.position_of(&first)) {
+            None => self.info("no modules found"),
+            Some(index) => {
+                if !added.is_empty() {
+                    let count = added.len();
+                    self.info(format!("added {count} module{}", if count == 1 { "" } else { "s" }));
+                }
+                if play {
+                    self.play_index(index, true, cx);
+                } else if self.current.is_none() {
+                    self.current = Some(index);
+                }
+            }
+        }
+        self.save_session();
+        self.refresh_automix(cx);
+        cx.notify();
+        self.probe_entries(added, cx);
+    }
+
+    /// Brings back the playlist as it was left, folders and all.
+    fn restore_session(&mut self, session: Session, cx: &mut Context<Self>) {
+        // By path: entries gone since leave the others' places changed.
+        let current = session.current.and_then(|index| session.playlist.get(index).cloned());
+        let mut have = HashSet::new();
+        for (path, folder) in session.songs(|path| path.is_file()) {
+            if have.insert(path.clone()) {
+                self.playlist.push(Entry::new(path, folder));
+            }
+        }
+        if self.playlist.is_empty() {
+            return;
+        }
+        self.collapsed = session.collapsed.into_iter().collect();
+        self.settle(cx);
+        self.current = current.and_then(|path| self.position_of(&path)).or(Some(0));
+        let count = self.playlist.len();
+        self.info(format!("added {count} module{}", if count == 1 { "" } else { "s" }));
+        self.save_session();
+        self.probe_entries(self.playlist.iter().map(|entry| entry.path.clone()).collect(), cx);
+    }
+
+    /// Reads titles and durations, which arrive as each file is read.
+    fn probe_entries(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            // Where each entry is, made afresh when the list changes rather
+            // than searched for anew for every file.
+            let mut places: (Option<u64>, HashMap<PathBuf, usize>) = Default::default();
+            for path in paths {
                 let probe_path = path.clone();
                 let probe = cx
                     .background_executor()
                     .spawn(async move { track::probe(&probe_path) })
                     .await;
                 let alive = this.update(cx, |this, cx| {
-                    if let Some(entry) = this.playlist.iter_mut().find(|entry| entry.path == path) {
+                    if places.0 != Some(this.list_revision) {
+                        let found = this.playlist.iter().enumerate();
+                        places = (Some(this.list_revision), found.map(|(at, entry)| (entry.path.clone(), at)).collect());
+                    }
+                    if let Some(entry) = places.1.get(&path).and_then(|&at| this.playlist.get_mut(at)) {
                         entry.failed = probe.is_none();
                         entry.probe = probe;
                         cx.notify();
@@ -848,11 +920,9 @@ impl Traqueur {
             }
             return Some((current + count - 1) % count);
         }
-        if self.cfg.config.playback.shuffle {
-            // Entries asked for by name come before chance.
-            if let Some(index) = self.up_next.iter().find_map(|path| self.position_of(path)) {
-                return Some(index);
-            }
+        // Entries asked for by name come before chance, and before order.
+        if let Some(index) = self.queued() {
+            return Some(index);
         }
         if self.cfg.config.playback.shuffle && count > 1 {
             let mut pick = (self.next_random() % (count as u64 - 1)) as usize;
@@ -870,6 +940,11 @@ impl Traqueur {
         }
     }
 
+    /// The first of the entries asked to play next.
+    fn queued(&self) -> Option<usize> {
+        self.up_next.iter().find_map(|path| self.position_of(path))
+    }
+
     /// Loads and plays a playlist entry. `flush` cuts off what is playing;
     /// without it the previous song's tail plays out first.
     pub(crate) fn play_index(&mut self, index: usize, flush: bool, cx: &mut Context<Self>) {
@@ -885,7 +960,7 @@ impl Traqueur {
         self.generation += 1;
         let generation = self.generation;
         self.loading = true;
-        self.playlist_scroll.scroll_to_item(index, ScrollStrategy::Center);
+        self.scroll_to_entry(index, ScrollStrategy::Center);
         self.save_session();
 
         cx.spawn(async move |this, cx| {
@@ -1300,7 +1375,7 @@ impl Traqueur {
             self.look.hash(hasher);
             self.list_revision.hash(hasher);
             self.selection.hash(hasher);
-            self.drop_gap.hash(hasher);
+            self.drop_at.hash(hasher);
             self.current.hash(hasher);
             self.is_playing().hash(hasher);
             for entry in &self.playlist {
@@ -1389,12 +1464,31 @@ impl Traqueur {
                         "scopes" => (self.scope_menu(Some(0)), (420., 140.)),
                         "pattern" => (self.pattern_menu(), (480., 460.)),
                         "master" => (self.master_menu(), (1100., 700.)),
+                        // The first folder's, as if right-clicked.
+                        "folder" => match self.rows.iter().find_map(|row| match row {
+                            Row::Folder { path, songs, .. } => Some((path.clone(), songs.clone())),
+                            _ => None,
+                        }) {
+                            Some((path, songs)) => {
+                                self.selection.range(songs, false);
+                                (self.folder_menu(&path), (60., 110.))
+                            }
+                            None => continue,
+                        },
                         _ => continue,
                     };
                     let at = gpui::point(px(at.0), px(at.1));
                     self.open_menu(items, at, window, cx);
                 }
                 ("playnext", _) => self.play_selected_next(cx),
+                ("add", path) => self.add_paths(vec![PathBuf::from(path)], false, cx),
+                // `collapse:chiptunes/xm` or `collapse:all`, and `expand` alike.
+                ("collapse", "all") => self.set_all_collapsed(true, cx),
+                ("expand", "all") => self.set_all_collapsed(false, cx),
+                ("collapse", folder) => self.set_collapsed(folder, true, cx),
+                ("expand", folder) => self.set_collapsed(folder, false, cx),
+                ("group", _) => self.group_by_folder(cx),
+                ("ungroup", folder) => self.ungroup(folder, cx),
                 ("sort", by) => {
                     if let Some(key) = SortKey::ALL.into_iter().find(|key| key.label().to_lowercase().ends_with(by)) {
                         self.sort_playlist(key, cx);
@@ -2001,6 +2095,9 @@ impl Render for Traqueur {
             .on_action(cx.listener(|this, _: &ShuffleOrder, _, cx| this.shuffle_playlist(cx)))
             .on_action(cx.listener(|this, _: &RemoveDuplicates, _, cx| this.remove_duplicates(cx)))
             .on_action(cx.listener(|this, _: &RemoveMissing, _, cx| this.remove_missing(cx)))
+            .on_action(cx.listener(|this, _: &CollapseAll, _, cx| this.set_all_collapsed(true, cx)))
+            .on_action(cx.listener(|this, _: &ExpandAll, _, cx| this.set_all_collapsed(false, cx)))
+            .on_action(cx.listener(|this, _: &GroupByFolder, _, cx| this.group_by_folder(cx)))
             .on_action(cx.listener(|this, _: &MuteChannel1, _, cx| this.mute_key(0, cx)))
             .on_action(cx.listener(|this, _: &MuteChannel2, _, cx| this.mute_key(1, cx)))
             .on_action(cx.listener(|this, _: &MuteChannel3, _, cx| this.mute_key(2, cx)))

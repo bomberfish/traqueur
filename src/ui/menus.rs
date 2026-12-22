@@ -75,6 +75,10 @@ pub fn set(cx: &mut App, video: bool) {
             MenuItem::action("Sort by Length", SortByLength),
             MenuItem::action("Reverse Order", ReverseOrder),
             MenuItem::action("Shuffle Order", ShuffleOrder),
+            MenuItem::separator(),
+            MenuItem::action("Collapse All", CollapseAll),
+            MenuItem::action("Expand All", ExpandAll),
+            MenuItem::action("Group by Folder", GroupByFolder),
         ]),
         Menu::new("Playback").items([
             MenuItem::action("Play / Pause", PlayPause),

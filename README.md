@@ -111,6 +111,18 @@ playing song current and the selection on its entries. The menus also sort
 duplicate files (compared by content) and missing ones, and move entries to
 either end.
 
+A folder added to the playlist stays a folder there, with its subfolders:
+a tree you can open and close (click a triangle, or double-click the name;
+`alt`-click does all of them). Playing runs through it in order, closed
+folders included. Clicking a folder's name selects its songs, its `×` removes
+them, and dragging it moves it whole. Drag songs onto a folder to put them in
+it; these folders are the playlist's own, and nothing moves on disk. Sorting,
+reversing, shuffling and moving up, down or to either end all stay within
+each folder, and "play next" on a song from another folder queues it without
+taking it out of its own. The menus also collapse or expand everything, take
+a level out of the tree, and group the whole list by the directory each file
+is in.
+
 These keys work after a click in the playlist; elsewhere the arrows,
 `backspace` and `esc` do what the table below says.
 
@@ -123,6 +135,7 @@ These keys work after a click in the playlist; elsewhere the arrows,
 | `cmd-enter` | play next |
 | `backspace` `delete` | remove the selection |
 | `alt-↑` `alt-↓` | move the selection up or down |
+| `←` `→` | close or open the folder (where there is nothing to do, seek) |
 
 | Key | |
 | --- | --- |
@@ -245,8 +258,10 @@ events, for screenshots: a comma-separated list of `settings`, `help`,
 `tab:samples`, `tab:instruments`, `tab:message`, `seek:<seconds>`,
 `pause`, `mute:<channel>`, `solo:<channel>`, `theme:<name>`, `unload`,
 `select:<n>+<n>...`, `playnext`, `sort:<title|filename|format|length>`,
-`remove`, `undo` and
-`menu:<entry|playlist|song|scopes|pattern|master>`, applied `TRAQUEUR_DEBUG_AT` thirtieths of a second after launch
+`remove`, `undo`,
+`add:<path>`, `collapse:<folder|all>`, `expand:<folder|all>`,
+`ungroup:<folder>`, `group` and
+`menu:<entry|folder|playlist|song|scopes|pattern|master>`, applied `TRAQUEUR_DEBUG_AT` thirtieths of a second after launch
 (default 90). Point `XDG_CONFIG_HOME` at a scratch directory to leave
 your own settings alone.
 
