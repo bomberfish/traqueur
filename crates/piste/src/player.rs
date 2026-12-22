@@ -3999,6 +3999,32 @@ mod tests {
     }
 
     #[test]
+    fn impulse_tracker_number_after_a_compatible_glide_leaves_the_note_alone() {
+        use crate::module::Instrument;
+        // Instrument 1's note, a glide naming 2, then 1 alone: with
+        // "compatible Gxx" it is still 1's note that sounds, and goes on.
+        let mut cells = vec![
+            note(61),
+            Cell { instrument: 2, effect: 7, param: 1, ..Cell::default() },
+            Cell { instrument: 1, ..Cell::default() },
+        ];
+        cells.resize(4, Cell::default());
+        let mut module = module(Format::It, cells);
+        module.use_instruments = true;
+        module.compatible_gxx = true;
+        let mut instrument = Instrument::default();
+        for (key, entry) in instrument.keymap.iter_mut().enumerate() {
+            *entry = (key as u8 + 1, 1);
+        }
+        module.instruments = vec![instrument.clone(), instrument];
+        let mut player = Player::new(Song::new(module), 48_000);
+        run(&mut player, 12);
+        player.voices[0].fade = 1234;
+        run(&mut player, 2);
+        assert_eq!(player.voices[0].fade, 1234);
+    }
+
+    #[test]
     fn digibooster_glides_on_the_first_tick_and_slides_at_speed_one() {
         // G20 to C-6: one step on the row's first tick with the setting.
         let glide = |first_tick_glide: bool| {

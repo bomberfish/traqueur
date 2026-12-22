@@ -158,6 +158,8 @@ impl Player {
         // Whether a note was sounding as the row began: making way for a
         // new note does not change the answer.
         let playing = self.sounding(channel);
+        // Where nothing sounds, a glide's note is a note like any other.
+        let glide = glide && (playing || !exactly(module) || !self.quirks.has(Quirk::GlideNeedsNote));
         self.channels[channel].glide_changes = !playing;
 
         if number != 0 {
@@ -207,7 +209,9 @@ impl Player {
             let state = &self.channels[channel];
             let mut differs = if instruments { state.instrument != number } else { state.sample_number != number };
             if exactly(module) && !glide {
-                differs |= state.sounding_note != state.asked_note
+                // (What a "compatible Gxx" named does not count as sounding.)
+                differs = (differs && !instruments)
+                    || state.sounding_note != state.asked_note
                     || (instruments && state.sounding_instrument != number);
             }
             // ("Compatible Gxx" starts the instrument over whichever it is.)
