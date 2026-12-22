@@ -86,25 +86,24 @@ impl Traqueur {
 
         let mut facts: Vec<(&'static str, String)> =
             vec![("title", track.display_title().to_string()), ("format", track.format_long.clone())];
-        if !track.tracker.is_empty() {
-            facts.push(("tracker", track.tracker.clone()));
+        // Whose habits the file is played by, and whom the file itself names
+        // when that is someone else.
+        let tracker = match &track.song.module.signature {
+            Some(signature) if track.tracker.is_empty() => format!("signed as {signature}"),
+            Some(signature) => format!("{} (signed as {signature})", track.tracker),
+            None => track.tracker.clone(),
+        };
+        if !tracker.is_empty() {
+            facts.push(("tracker", tracker));
         }
-        // The tracker habits being imitated for this file, whose they are,
-        // and whom the file itself names when that is someone else.
+        // Which of those habits are being imitated.
         let quirks = track.song.module.quirks;
-        let signature = track.song.module.signature.as_ref();
-        if !quirks.is_empty() || signature.is_some() {
-            let mut shown = track.tracker.clone();
-            if let Some(signature) = signature {
-                shown.push_str(&format!(" (signed as {signature})"));
-            }
-            if !self.cfg.config.audio.quirks {
-                shown = "off".to_string();
-            } else if !quirks.is_empty() {
-                let names: Vec<&str> = quirks.iter().map(|quirk| quirk.name()).collect();
-                let names = names.join(", ");
-                shown = if shown.is_empty() { names } else { format!("{shown}: {names}") };
-            }
+        if !quirks.is_empty() {
+            let shown = if self.cfg.config.audio.quirks {
+                quirks.iter().map(|quirk| quirk.name()).collect::<Vec<_>>().join(", ")
+            } else {
+                "off".to_string()
+            };
             facts.push(("quirks", shown));
         }
         facts.extend([
