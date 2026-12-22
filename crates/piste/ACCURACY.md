@@ -183,11 +183,18 @@ windows over about the first half minute.
 | Impulse Tracker 2.14, Sound Blaster 16 at 45,454 Hz | 11 | 0.962 to 1.000 |
 | Scream Tracker 3.21, Gravis Ultrasound | 7 | 0.851 to 0.996 |
 
-ft2play and it2play were checked the same way on a few of the songs, and
-score the same as piste. One more Impulse Tracker song made no sound in the
-emulator. Scream Tracker on a Sound Blaster is not settled: five songs score
-0.35 to 0.58, and it is not known yet whether the emulation, the comparison
-or piste is at fault.
+| Scream Tracker 3.21, Sound Blaster Pro | 5 | 0.643 to 0.913 |
+
+ft2play, it2play and st3play were checked the same way on a few of the songs,
+and score the same as piste, or within 0.01 of it. One more Impulse Tracker
+song made no sound in the emulator, and why has not been looked into.
+
+On a Sound Blaster, Scream Tracker's own timing is looser than st3play has
+it, or piste: notes start up to about a millisecond to either side, and some
+songs have gained or lost some 20 milliseconds after half a minute. How it
+comes about is not known yet. A shift too small to hear takes a lot off a
+waveform's correlation, which is most of why these songs score lower; the
+Ultrasound's lowest has not been looked into.
 
 The Amiga's trackers before ProTracker are followed from their own programs:
 NoiseTracker 1.2 and 2.0, SoundTracker 2.1, III and VI, and Ultimate
