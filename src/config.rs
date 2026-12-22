@@ -44,6 +44,17 @@ impl Repeat {
     }
 }
 
+/// Who draws the right-click menus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ContextMenus {
+    /// The system's own, where it has them (macOS and Windows).
+    #[default]
+    Platform,
+    /// Drawn in the window, in the theme's colours.
+    Gpui,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
@@ -89,6 +100,8 @@ pub struct UiConfig {
     /// Draw the default theme's colours in the display's wider gamut
     /// (Display P3) where there is one, rather than within sRGB.
     pub wide_gamut: bool,
+    /// Right-click menus: `platform` or `gpui`.
+    pub context_menus: ContextMenus,
 }
 
 impl Default for UiConfig {
@@ -115,6 +128,7 @@ impl Default for UiConfig {
             columns: "auto".into(),
             fps_meter: false,
             wide_gamut: true,
+            context_menus: ContextMenus::default(),
         }
     }
 }

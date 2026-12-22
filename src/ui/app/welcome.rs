@@ -160,6 +160,10 @@ impl Traqueur {
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| this.add_paths(vec![target.clone()], true, cx)),
                     )
+                    .on_mouse_down(MouseButton::Right, {
+                        let path = path.clone();
+                        Self::menu_on_right_click(cx, move |this| this.recent_menu(&path))
+                    })
                     .into_any_element(),
             );
         }

@@ -188,6 +188,34 @@ fn read(path: &Path) -> std::io::Result<Arc<[u8]>> {
     std::fs::read(path).map(Into::into)
 }
 
+/// Whether there is no longer a file to load at `path`.
+pub fn is_missing(path: &Path) -> bool {
+    !is_held(path) && matches!(path.try_exists(), Ok(false))
+}
+
+/// The paths whose contents are the same as an earlier one's: the copies a
+/// playlist can do without. Files that cannot be read are never among them.
+pub fn duplicates(paths: &[PathBuf]) -> Vec<PathBuf> {
+    // Only files of one length need reading.
+    let mut lengths: HashMap<u64, Vec<&PathBuf>> = HashMap::new();
+    for path in paths {
+        let held = HELD.lock().get(path).map(|bytes| bytes.len() as u64);
+        if let Some(length) = held.or_else(|| std::fs::metadata(path).ok().map(|file| file.len())) {
+            lengths.entry(length).or_default().push(path);
+        }
+    }
+    let mut copies = Vec::new();
+    for alike in lengths.into_values().filter(|alike| alike.len() > 1) {
+        let mut seen = std::collections::HashSet::new();
+        for path in alike {
+            if read(path).is_ok_and(|bytes| !seen.insert(bytes)) {
+                copies.push(path.clone());
+            }
+        }
+    }
+    copies
+}
+
 /// Loads a module from disk.
 pub fn load(path: &Path, generation: u64) -> Result<Loaded, String> {
     let data = read(path).map_err(|error| format!("could not read file: {error}"))?;
@@ -332,4 +360,24 @@ pub fn collect_modules(paths: &[PathBuf]) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod duplicate_tests {
+    use super::*;
+
+    #[test]
+    fn copies_and_missing_files_are_found_by_content() {
+        let folder = std::env::temp_dir().join(format!("traqueur-duplicates-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = |name: &str, contents: &str| {
+            let path = folder.join(name);
+            std::fs::write(&path, contents).unwrap();
+            path
+        };
+        let paths = [file("a", "song"), file("b", "tune"), file("c", "song"), folder.join("gone")];
+        assert_eq!(duplicates(&paths), [paths[2].clone()]);
+        assert!(is_missing(&paths[3]) && !is_missing(&paths[0]));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 }

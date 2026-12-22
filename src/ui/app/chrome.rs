@@ -134,6 +134,7 @@ impl Traqueur {
                     .min_w_0()
                     .gap(t.ch)
                     .items_center()
+                    .on_mouse_down(MouseButton::Right, Self::menu_on_right_click(cx, Self::song_menu))
                     .child(
                         div()
                             .flex_shrink(1.)
@@ -533,6 +534,17 @@ impl Traqueur {
             ("1 .. 0".into(), "mute channel 1 .. 10"),
             ("u".into(), "unmute all"),
         ];
+        let playlist_keys: Vec<(String, &str)> = vec![
+            (format!("{m}-click"), "select or deselect one"),
+            ("shift-click".into(), "select a range"),
+            ("up  down".into(), "move; with shift, extend"),
+            (format!("{m}-a  esc"), "select all, none"),
+            ("enter".into(), "play"),
+            (format!("{m}-enter"), "play next"),
+            ("backspace  delete".into(), "remove"),
+            (format!("{m}-z"), "undo remove"),
+            ("alt-up  alt-down".into(), "reorder (or drag)"),
+        ];
         let window_keys: Vec<(String, &str)> = vec![
             (format!("{m}-o"), "add modules"),
             (format!("{m}-shift-o"), "add a folder"),
@@ -554,7 +566,8 @@ impl Traqueur {
             ("drop files".into(), "open modules or folders"),
             ("click a channel".into(), "mute it"),
             ("alt-click a channel".into(), "solo it"),
-            ("double-click a row".into(), "play from there"),
+            ("right-click".into(), "a menu for what is there"),
+            ("double-click the pattern".into(), "play from there"),
             ("click an order".into(), "jump to that pattern"),
             ("click a sample".into(), "audition it"),
             ("drag a divider".into(), "resize a pane"),
@@ -615,7 +628,14 @@ impl Traqueur {
                     .border_1()
                     .border_color(t.border)
                     .rounded(t.radius)
-                    .child(column("playback", playback, t))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(t.pad * 3.)
+                            .child(column("playback", playback, t))
+                            .child(column("in the playlist", playlist_keys, t)),
+                    )
                     .child(
                         div()
                             .flex()

@@ -6,6 +6,8 @@
 mod automix;
 mod chrome;
 mod detail;
+mod list;
+mod menu;
 mod pattern;
 mod playlist;
 mod scopes;
@@ -13,6 +15,8 @@ mod settings;
 #[cfg(not(target_family = "wasm"))]
 mod video;
 mod welcome;
+
+use list::SortKey;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -30,6 +34,7 @@ use gpui::{
 use crate::audio::{Command, Engine, Event, Shared, Snapshot};
 use crate::config::{ConfigFile, Repeat, Session};
 use crate::dsp::Spectrum;
+use crate::playlist::Selection;
 use crate::theme::{Theme, resolve_palette, theme_names};
 use crate::track::{self, Probe, TrackInfo};
 use crate::ui::glyphs::Mono;
@@ -87,10 +92,38 @@ actions!(
         MuteChannel8,
         MuteChannel9,
         MuteChannel10,
+        SelectPrev,
+        SelectNext,
+        ExtendPrev,
+        ExtendNext,
+        SelectFirst,
+        SelectLast,
+        ExtendFirst,
+        ExtendLast,
+        SelectAll,
+        ClearSelection,
+        PlaySelected,
+        PlayNext,
+        RemoveSelected,
+        RemoveFromPlaylist,
+        KeepSelected,
+        UndoRemove,
+        MoveUp,
+        MoveDown,
+        SortByTitle,
+        SortByFilename,
+        SortByFormat,
+        SortByLength,
+        ReverseOrder,
+        ShuffleOrder,
+        RemoveDuplicates,
+        RemoveMissing,
     ]
 );
 
 pub const ROOT_CONTEXT: &str = "Traqueur";
+/// The playlist pane's, for the keys that work there and nowhere else.
+pub const PLAYLIST_CONTEXT: &str = "Playlist";
 
 pub(crate) const TITLEBAR_HEIGHT: f32 = 26.;
 pub(crate) const TRAFFIC_LIGHTS_WIDTH: f32 = 70.;
@@ -147,6 +180,28 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("8", MuteChannel8, root),
         KeyBinding::new("9", MuteChannel9, root),
         KeyBinding::new("0", MuteChannel10, root),
+        KeyBinding::new(mod_key!("-z"), UndoRemove, root),
+    ]);
+    // Deeper than the root, so these win while the playlist has the keys.
+    // Each hands the key on when there is nothing for it to do.
+    let list = Some(PLAYLIST_CONTEXT);
+    cx.bind_keys([
+        KeyBinding::new("up", SelectPrev, list),
+        KeyBinding::new("down", SelectNext, list),
+        KeyBinding::new("shift-up", ExtendPrev, list),
+        KeyBinding::new("shift-down", ExtendNext, list),
+        KeyBinding::new("home", SelectFirst, list),
+        KeyBinding::new("end", SelectLast, list),
+        KeyBinding::new("shift-home", ExtendFirst, list),
+        KeyBinding::new("shift-end", ExtendLast, list),
+        KeyBinding::new(mod_key!("-a"), SelectAll, list),
+        KeyBinding::new("escape", ClearSelection, list),
+        KeyBinding::new("enter", PlaySelected, list),
+        KeyBinding::new(mod_key!("-enter"), PlayNext, list),
+        KeyBinding::new("backspace", RemoveSelected, list),
+        KeyBinding::new("delete", RemoveSelected, list),
+        KeyBinding::new("alt-up", MoveUp, list),
+        KeyBinding::new("alt-down", MoveDown, list),
     ]);
 }
 
@@ -225,6 +280,16 @@ pub(crate) struct Entry {
     pub failed: bool,
 }
 
+impl Entry {
+    /// The song's own title, or the file's name where it has none.
+    pub(crate) fn title(&self) -> &str {
+        match &self.probe {
+            Some(probe) if !probe.title.trim().is_empty() => probe.title.trim(),
+            _ => &self.name,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NoticeLevel {
     Info,
@@ -299,6 +364,20 @@ pub struct Traqueur {
     history: Vec<usize>,
     playlist_scroll: UniformListScrollHandle,
     random: u64,
+    /// The entries selected, apart from the one playing.
+    selection: Selection,
+    /// Has the keys while the playlist was last clicked.
+    playlist_focus: FocusHandle,
+    /// Bumped by every change to which entries are where.
+    list_revision: u64,
+    /// The gap an entry being dragged would be dropped into.
+    drop_gap: Option<usize>,
+    undo: Vec<list::Removal>,
+    /// Entries asked to play next while shuffling, the first first.
+    up_next: Vec<PathBuf>,
+    /// The session's current song, until its entry is in the playlist.
+    restore_current: Option<PathBuf>,
+    context_menu: Option<menu::OpenMenu>,
 
     track: Option<Arc<TrackInfo>>,
     overview: Option<Arc<Vec<[f32; 2]>>>,
@@ -459,6 +538,14 @@ impl Traqueur {
             history: Vec::new(),
             playlist_scroll: UniformListScrollHandle::new(),
             random: seed,
+            selection: Selection::default(),
+            playlist_focus: cx.focus_handle(),
+            list_revision: 0,
+            drop_gap: None,
+            undo: Vec::new(),
+            up_next: Vec::new(),
+            restore_current: None,
+            context_menu: None,
             track: None,
             overview: None,
             generation: 0,
@@ -531,11 +618,12 @@ impl Traqueur {
             this.add_paths(paths, true, cx);
         } else if this.cfg.config.playback.restore_session {
             let session = Session::load();
+            // By path: entries gone since leave the others' places changed.
+            this.restore_current = session.current.and_then(|index| session.playlist.get(index).cloned());
             let existing: Vec<PathBuf> =
                 session.playlist.into_iter().filter(|path| path.is_file()).collect();
             if !existing.is_empty() {
                 this.add_paths(existing, false, cx);
-                this.current = session.current.filter(|index| *index < this.playlist.len());
             }
         }
 
@@ -673,6 +761,12 @@ impl Traqueur {
                     this.playlist.push(Entry { path, name: name.into(), probe: None, failed: false });
                 }
                 let added = to_probe.len();
+                if added > 0 {
+                    this.list_revision += 1;
+                }
+                if let Some(index) = this.restore_current.take().and_then(|path| this.position_of(&path)) {
+                    this.current.get_or_insert(index);
+                }
                 let target = first
                     .and_then(|first| this.playlist.iter().position(|entry| entry.path == first));
                 match target {
@@ -716,25 +810,6 @@ impl Traqueur {
         .detach();
     }
 
-    pub(crate) fn remove_index(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index >= self.playlist.len() {
-            return;
-        }
-        self.playlist.remove(index);
-        self.history.clear();
-        match self.current {
-            Some(current) if current == index => {
-                self.current = None;
-                self.unload(cx);
-            }
-            Some(current) if current > index => self.current = Some(current - 1),
-            _ => {}
-        }
-        self.save_session();
-        self.refresh_automix(cx);
-        cx.notify();
-    }
-
     fn unload(&mut self, cx: &mut Context<Self>) {
         self.reset_automix();
         self.generation += 1;
@@ -746,7 +821,7 @@ impl Traqueur {
         self.wake(cx);
     }
 
-    fn next_random(&mut self) -> u64 {
+    pub(crate) fn next_random(&mut self) -> u64 {
         // xorshift64
         self.random ^= self.random << 13;
         self.random ^= self.random >> 7;
@@ -773,6 +848,12 @@ impl Traqueur {
             }
             return Some((current + count - 1) % count);
         }
+        if self.cfg.config.playback.shuffle {
+            // Entries asked for by name come before chance.
+            if let Some(index) = self.up_next.iter().find_map(|path| self.position_of(path)) {
+                return Some(index);
+            }
+        }
         if self.cfg.config.playback.shuffle && count > 1 {
             let mut pick = (self.next_random() % (count as u64 - 1)) as usize;
             if pick >= current {
@@ -795,6 +876,7 @@ impl Traqueur {
         let Some(entry) = self.playlist.get(index) else { return };
         let path = entry.path.clone();
         self.reset_automix();
+        self.up_next.retain(|next| *next != path);
         self.current = Some(index);
         self.history.push(index);
         if self.history.len() > 512 {
@@ -807,11 +889,12 @@ impl Traqueur {
         self.save_session();
 
         cx.spawn(async move |this, cx| {
+            let loading = path.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { track::load(&path, generation) })
+                .spawn(async move { track::load(&loading, generation) })
                 .await;
-            this.update(cx, |this, cx| this.loaded(generation, index, result, flush, cx)).ok();
+            this.update(cx, |this, cx| this.loaded(generation, path, result, flush, cx)).ok();
         })
         .detach();
         self.wake(cx);
@@ -820,7 +903,7 @@ impl Traqueur {
     fn loaded(
         &mut self,
         generation: u64,
-        index: usize,
+        path: PathBuf,
         result: Result<track::Loaded, String>,
         flush: bool,
         cx: &mut Context<Self>,
@@ -830,16 +913,18 @@ impl Traqueur {
             return;
         }
         self.loading = false;
+        // The entry may have moved since.
+        let index = self.position_of(&path);
         match result {
             Ok(track::Loaded { track, info }) => {
                 self.failures = 0;
                 self.engine.send(Command::Load { track, flush, play: true });
-                self.adopt(generation, Some(index), info, cx);
+                self.adopt(generation, index, info, cx);
                 self.refresh_automix(cx);
             }
             Err(error) => {
-                let name = self.playlist.get(index).map(|entry| entry.name.clone()).unwrap_or_default();
-                if let Some(entry) = self.playlist.get_mut(index) {
+                let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                if let Some(entry) = index.and_then(|index| self.playlist.get_mut(index)) {
                     entry.failed = true;
                 }
                 self.error(format!("{name}: {error}"));
@@ -1213,7 +1298,9 @@ impl Traqueur {
 
         let sidebar = digest(&|hasher| {
             self.look.hash(hasher);
-            self.playlist.len().hash(hasher);
+            self.list_revision.hash(hasher);
+            self.selection.hash(hasher);
+            self.drop_gap.hash(hasher);
             self.current.hash(hasher);
             self.is_playing().hash(hasher);
             for entry in &self.playlist {
@@ -1255,7 +1342,7 @@ impl Traqueur {
     /// Debug builds read `TRAQUEUR_DEBUG` and put the UI into a state a few
     /// seconds after launch, for screenshots without synthetic input.
     #[cfg(debug_assertions)]
-    fn debug_hook(&mut self, cx: &mut Context<Self>) {
+    fn debug_hook(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Ok(value) = std::env::var("TRAQUEUR_DEBUG") else { return };
         for part in value.split(',') {
             match part.split_once(':').unwrap_or((part, "")) {
@@ -1285,6 +1372,36 @@ impl Traqueur {
                     // As the settings panel does: applied, and written out.
                     self.config_changed(cx);
                 }
+                // `select:0+2+3`, as if command-clicked.
+                ("select", indices) => {
+                    self.selection.clear();
+                    for index in indices.split('+').filter_map(|index| index.parse().ok()) {
+                        if index < self.playlist.len() {
+                            self.selection.toggle(index);
+                        }
+                    }
+                }
+                ("menu", which) => {
+                    let (items, at) = match which {
+                        "entry" => (self.entry_menu(), (60., 110.)),
+                        "playlist" => (self.playlist_menu(), (60., 300.)),
+                        "song" => (self.song_menu(), (330., 16.)),
+                        "scopes" => (self.scope_menu(Some(0)), (420., 140.)),
+                        "pattern" => (self.pattern_menu(), (480., 460.)),
+                        "master" => (self.master_menu(), (1100., 700.)),
+                        _ => continue,
+                    };
+                    let at = gpui::point(px(at.0), px(at.1));
+                    self.open_menu(items, at, window, cx);
+                }
+                ("playnext", _) => self.play_selected_next(cx),
+                ("sort", by) => {
+                    if let Some(key) = SortKey::ALL.into_iter().find(|key| key.label().to_lowercase().ends_with(by)) {
+                        self.sort_playlist(key, cx);
+                    }
+                }
+                ("remove", _) => self.remove_selected(cx),
+                ("undo", _) => self.undo_remove(cx),
                 ("unload", _) => {
                     self.current = None;
                     self.unload(cx);
@@ -1381,11 +1498,7 @@ impl Traqueur {
     }
 
     fn on_clear_playlist(&mut self, _: &ClearPlaylist, _: &mut Window, cx: &mut Context<Self>) {
-        self.playlist.clear();
-        self.history.clear();
-        self.current = None;
-        self.unload(cx);
-        self.save_session();
+        self.clear_playlist(cx);
     }
 
     fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
@@ -1416,6 +1529,9 @@ impl Traqueur {
     }
 
     fn on_dismiss(&mut self, _: &Dismiss, _: &mut Window, cx: &mut Context<Self>) {
+        if self.close_menu(cx) {
+            return;
+        }
         self.show_help = false;
         self.show_settings = false;
         cx.notify();
@@ -1726,7 +1842,7 @@ impl Render for Traqueur {
         #[cfg(debug_assertions)]
         if self.debug_at.is_some_and(|at| Instant::now() >= at) {
             self.debug_at = None;
-            self.debug_hook(cx);
+            self.debug_hook(window, cx);
         }
 
         let playhead = self.sync();
@@ -1745,6 +1861,10 @@ impl Render for Traqueur {
         window.set_window_title(&title);
 
         let ui = self.cfg.config.ui.clone();
+        // A hidden playlist has nowhere to send its keys.
+        if !ui.sidebar && self.playlist_focus.is_focused(window) {
+            window.focus(&self.focus, cx);
+        }
         let mut main = div().flex().flex_1().min_h_0().w_full();
         self.refresh_panes(cx);
         if ui.sidebar {
@@ -1789,7 +1909,12 @@ impl Render for Traqueur {
             if ui.master {
                 column = column
                     .child(div().flex_none().h(px(1.)).bg(t.border))
-                    .child(self.render_master(playhead, &t));
+                    .child(
+                        div()
+                            .flex_none()
+                            .on_mouse_down(MouseButton::Right, Self::menu_on_right_click(cx, Self::master_menu))
+                            .child(self.render_master(playhead, &t)),
+                    );
             }
             main = main.child(self.resize_handle(Pane::Detail, &t)).child(column);
         }
@@ -1856,6 +1981,26 @@ impl Render for Traqueur {
             .on_action(cx.listener(Self::on_zoom))
             .on_action(cx.listener(Self::on_toggle_fullscreen))
             .on_action(cx.listener(Self::on_quit))
+            // The playlist's edits are reachable from the menu bar, so they
+            // are answered here rather than in the pane.
+            .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
+                this.selection.all(this.playlist.len());
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &RemoveFromPlaylist, _, cx| this.remove_selected(cx)))
+            .on_action(cx.listener(|this, _: &KeepSelected, _, cx| this.keep_selected(cx)))
+            .on_action(cx.listener(|this, _: &UndoRemove, _, cx| this.undo_remove(cx)))
+            .on_action(cx.listener(|this, _: &PlayNext, _, cx| this.play_selected_next(cx)))
+            .on_action(cx.listener(|this, _: &MoveUp, _, cx| this.move_selected_by_one(false, cx)))
+            .on_action(cx.listener(|this, _: &MoveDown, _, cx| this.move_selected_by_one(true, cx)))
+            .on_action(cx.listener(|this, _: &SortByTitle, _, cx| this.sort_playlist(SortKey::Title, cx)))
+            .on_action(cx.listener(|this, _: &SortByFilename, _, cx| this.sort_playlist(SortKey::Filename, cx)))
+            .on_action(cx.listener(|this, _: &SortByFormat, _, cx| this.sort_playlist(SortKey::Format, cx)))
+            .on_action(cx.listener(|this, _: &SortByLength, _, cx| this.sort_playlist(SortKey::Length, cx)))
+            .on_action(cx.listener(|this, _: &ReverseOrder, _, cx| this.reverse_playlist(cx)))
+            .on_action(cx.listener(|this, _: &ShuffleOrder, _, cx| this.shuffle_playlist(cx)))
+            .on_action(cx.listener(|this, _: &RemoveDuplicates, _, cx| this.remove_duplicates(cx)))
+            .on_action(cx.listener(|this, _: &RemoveMissing, _, cx| this.remove_missing(cx)))
             .on_action(cx.listener(|this, _: &MuteChannel1, _, cx| this.mute_key(0, cx)))
             .on_action(cx.listener(|this, _: &MuteChannel2, _, cx| this.mute_key(1, cx)))
             .on_action(cx.listener(|this, _: &MuteChannel3, _, cx| this.mute_key(2, cx)))
@@ -1937,6 +2082,9 @@ impl Render for Traqueur {
         }
         if self.show_help {
             root = root.child(self.render_help(&t, cx));
+        }
+        if let Some(menu) = self.render_context_menu(&t, cx) {
+            root = root.child(menu);
         }
         root
     }

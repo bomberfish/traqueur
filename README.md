@@ -91,9 +91,38 @@ interpolation). The LED filter follows the music's `E0x` commands.
 ## Using it
 
 Drop files or folders on the window, or open them with the keys below.
-Click a channel's oscilloscope or header to mute it, right-click to solo.
+Click a channel's oscilloscope or header to mute it, alt-click to solo.
 Drag on the overview strip to seek and on the volume bar to set the
 level. Click a sample or instrument in the details pane to hear it.
+
+Right-click for a menu about what is there: playlist entries and the space
+around them, the song's title, the oscilloscopes, the pattern view, the
+details pane, the meters and the recent list. These are the system's own
+menus on macOS and Windows and drawn by traqueur elsewhere
+(`ui.context_menus = "gpui"` draws them everywhere).
+
+### The playlist
+
+Click an entry to select it and double-click to play it. `cmd`-click adds
+or removes one, `shift`-click selects a range and `cmd-shift`-click adds a
+range. Drag the selection to move it. Removing, moving and sorting keep the
+playing song current and the selection on its entries. The menus also sort
+(by title, filename, format or length, reversed or shuffled), remove
+duplicate files (compared by content) and missing ones, and move entries to
+either end.
+
+These keys work after a click in the playlist; elsewhere the arrows,
+`backspace` and `esc` do what the table below says.
+
+| Key | |
+| --- | --- |
+| `↑` `↓`, `home` `end` | move the selection; with `shift`, extend it |
+| `cmd-a` | select all |
+| `esc` | select nothing and leave the playlist |
+| `enter` | play |
+| `cmd-enter` | play next |
+| `backspace` `delete` | remove the selection |
+| `alt-↑` `alt-↓` | move the selection up or down |
 
 | Key | |
 | --- | --- |
@@ -110,6 +139,8 @@ level. Click a sample or instrument in the details pane to hear it.
 | `v` | channel oscilloscopes |
 | `cmd-b` `cmd-i` | playlist pane, details pane |
 | `cmd-o` `cmd-shift-o` | open files, open a folder |
+| `cmd-z` | undo removing from the playlist |
+| `cmd-backspace` | clear the playlist |
 | `cmd-e` | export the song as WAV, FLAC, MP3, AAC, Vorbis or Opus (again to stop) |
 | `cmd-shift-e` | export the oscilloscopes as a video with the song (again to stop) |
 | `cmd-t` `cmd-shift-t` | next / previous theme |
@@ -140,6 +171,7 @@ meter_colours = false    # spectrum and level meters green, yellow, red
 hex_rows = false
 fps_meter = false
 wide_gamut = true         # the default theme in Display P3 where the display has it
+context_menus = "platform"  # or "gpui": who draws the right-click menus
 
 [audio]
 volume = 1.0
@@ -212,7 +244,9 @@ In debug builds, `TRAQUEUR_DEBUG` drives the interface without input
 events, for screenshots: a comma-separated list of `settings`, `help`,
 `tab:samples`, `tab:instruments`, `tab:message`, `seek:<seconds>`,
 `pause`, `mute:<channel>`, `solo:<channel>`, `theme:<name>`, `unload`,
-applied `TRAQUEUR_DEBUG_AT` thirtieths of a second after launch
+`select:<n>+<n>...`, `playnext`, `sort:<title|filename|format|length>`,
+`remove`, `undo` and
+`menu:<entry|playlist|song|scopes|pattern|master>`, applied `TRAQUEUR_DEBUG_AT` thirtieths of a second after launch
 (default 90). Point `XDG_CONFIG_HOME` at a scratch directory to leave
 your own settings alone.
 
