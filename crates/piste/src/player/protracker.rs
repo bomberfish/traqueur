@@ -247,6 +247,17 @@ fn plain(index: usize) -> i16 {
     PROTRACKER_FINETUNED[0].get(index).map_or(0, |&period| period as i16)
 }
 
+/// The same as Ultimate Soundtracker and the SoundTrackers have it. An
+/// arpeggio past the last note finds the table's closing zero, then the names
+/// of the notes, which the programs keep next.
+fn plain_or_name(index: usize) -> i16 {
+    const NAMES: &[u8; 28] = b"c-1 c#1 d-1 d#1 e-1 f-1 f#1 ";
+    match index.checked_sub(37).and_then(|past| NAMES.as_chunks::<2>().0.get(past)) {
+        Some(&letters) => i16::from_be_bytes(letters),
+        None => plain(index),
+    }
+}
+
 /// The sine all its waves are read from.
 const SINE: [u8; 32] = [
     0, 24, 49, 74, 97, 120, 141, 161, 180, 197, 212, 224, 235, 244, 250, 253, 255, 253, 250, 244, 235, 224, 212, 197, 180,
@@ -401,7 +412,7 @@ impl Player {
                     3 => 0,
                     _ => return,
                 };
-                let period = plain(find(0, r.period) + up as usize);
+                let period = plain_or_name(find(0, r.period) + up as usize);
                 self.protracker_write(channel, period);
             }
             1 | 2 => {
@@ -1002,6 +1013,16 @@ mod tests {
         let periods: Vec<i32> =
             older_ticks("SoundTracker 2.0 / 2.1 / 2.2", 15, &[cell(61, 1, 0, 0x47), cell(0, 0, 0, 0)], 9).iter().map(|tick| tick.0).collect();
         assert_eq!(periods, [428, 339, 285, 428, 339, 285, 285, 285, 285]);
+    }
+
+    #[test]
+    fn soundtracker_s_arpeggio_past_the_last_note_reads_the_notes_names() {
+        assert_eq!((plain_or_name(35), plain_or_name(36)), (113, 0));
+        assert_eq!((plain_or_name(37), plain_or_name(38)), (0x632D, 0x3120));
+        // The furthest there is: fifteen above the last note.
+        assert_eq!((plain_or_name(49), plain_or_name(50)), (0x6623, 0x3120));
+        let ticks = older_ticks("Master Soundtracker 1.0", 15, &[cell(84, 1, 0, 0x2F)], 3);
+        assert_eq!((ticks[1].0, ticks[2].0), (0x632D, 0x3120));
     }
 
     #[test]

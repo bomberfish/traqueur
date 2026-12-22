@@ -966,7 +966,11 @@ fn load_soundtracker(data: &[u8]) -> Result<Module> {
         pattern
     };
     let (mut illegal_bytes, mut total_breaks) = (0u32, 0u32);
-    let mut auto_slides_used = false;
+    // Volume slides, and what only as slides of their own accord make sense.
+    let (mut slides, mut auto_slides) = (0u32, 0u32);
+    // Arpeggios by the later versions' number, and anything by Ultimate
+    // Soundtracker's.
+    let (mut zeros, mut ones) = (0u32, 0u32);
     for index in 0..pattern_count {
         let pattern = pattern_at(index);
         // Unused patterns may be garbage without harm.
@@ -976,7 +980,7 @@ fn load_soundtracker(data: &[u8]) -> Result<Module> {
                 return Err(LoadError::NotThisFormat);
             }
         }
-        let (mut breaks, mut auto_slides, mut empty_run) = (0u32, 0u32, 0u32);
+        let (mut breaks, mut empty_run) = (0u32, 0u32);
         for (index, raw) in pattern.as_chunks::<4>().0.iter().enumerate() {
             let (effect, param) = (raw[2] & 0x0F, raw[3]);
             // A long stretch of nothing after a Dxx: it was a pattern
@@ -989,6 +993,8 @@ fn load_soundtracker(data: &[u8]) -> Result<Module> {
             } else {
                 empty_run = 0;
             }
+            zeros += (effect == 0 && param > 2) as u32;
+            ones += (effect == 1) as u32;
             match effect {
                 1 | 2 => {
                     if param > 0x1F && version == Soundtracker::Ust1_80 {
@@ -1012,11 +1018,9 @@ fn load_soundtracker(data: &[u8]) -> Result<Module> {
                         if param != 0 || index >= 4 {
                             breaks += 1;
                         }
+                        slides += 1;
                     } else if effect == 0x0E {
-                        auto_slides += 1;
-                        if param > 1 || auto_slides > 1 {
-                            auto_slides_used = true;
-                        }
+                        auto_slides += (param > 1) as u32;
                     }
                 }
                 0x0F => version = version.max(Soundtracker::StIII),
@@ -1034,7 +1038,11 @@ fn load_soundtracker(data: &[u8]) -> Result<Module> {
         version = Soundtracker::Mst1_00;
     }
 
-    let mut warnings = Vec::new();
+    // Ultimate Soundtracker has no effect 0. (One or two can be slips.)
+    if version <= Soundtracker::Ust1_80 && zeros > ones.max(2) {
+        version = Soundtracker::St2_00Exterminator;
+    }
+
     let mut patterns = Vec::with_capacity(pattern_count);
     for index in 0..pattern_count {
         let raw_pattern = pattern_at(index);
@@ -1043,7 +1051,6 @@ fn load_soundtracker(data: &[u8]) -> Result<Module> {
             let mut cell = decode_cell(*raw);
             let (mut effect, mut param) = (cell.effect, cell.param);
             if effect != 0 || param != 0 {
-                let mut auto_slide = false;
                 match effect {
                     // A volume slide until SoundTracker 2.0 made it the
                     // pattern break, which takes no row.
@@ -1051,7 +1058,10 @@ fn load_soundtracker(data: &[u8]) -> Result<Module> {
                     0x0D => param = 0,
                     // The Amiga ignores the volume's top bit.
                     0x0C => param &= 0x7F,
-                    0x0E if (param > 1 || version < Soundtracker::StIX) && auto_slides_used => auto_slide = true,
+                    // The third to the sixth slid on for as long as the rows
+                    // after had a parameter, others switched the filter. The
+                    // filter is by far the likelier, unless slides are used.
+                    0x0E if version == Soundtracker::StIII && slides > 0 && auto_slides > 0 => effect = 0x0A,
                     // Only the low nibble counts.
                     0x0F => param &= 0x0F,
                     // The third to the sixth had its arpeggio and slides
@@ -1061,19 +1071,10 @@ fn load_soundtracker(data: &[u8]) -> Result<Module> {
                     3..=0x0A => (effect, param) = (0, 0),
                     _ => {}
                 }
-                if auto_slide {
-                    // A volume slide that carries on over the following
-                    // rows, which ProTracker has no effect for.
-                    (effect, param) = (0, 0);
-                    if warnings.is_empty() {
-                        warnings.push("Soundtracker automatic volume slides are not supported".to_string());
-                    }
-                } else if version <= Soundtracker::Ust1_80 {
-                    // Ultimate Soundtracker: 1 is the arpeggio (though some
-                    // of its songs have ProTracker's 0 as well), 2 slides
+                if version <= Soundtracker::Ust1_80 {
+                    // Ultimate Soundtracker: 1 is the arpeggio, 2 slides
                     // up by the low nibble or down by the high one.
                     (effect, param) = match effect {
-                        0 if param >= 3 => (0, param),
                         1 => (0, param),
                         2 if param & 0x0F != 0 => (1, param & 0x0F),
                         2 if param >> 4 != 0 => (2, param >> 4),
@@ -1129,7 +1130,6 @@ fn load_soundtracker(data: &[u8]) -> Result<Module> {
     module.mix_volume = (256 / module.channels.max(1)).clamp(32, 128) as u8;
     module.amiga_limits = true;
     module.amiga = true;
-    module.warnings = warnings;
     Ok(module)
 }
 
@@ -1589,6 +1589,43 @@ mod tests {
         }
         file[951] = 1;
         assert_eq!(load(&file).unwrap().tracker, "NoiseTracker");
+    }
+
+    /// A 15-sample file with these effects down its first channel.
+    fn soundtracker_with(effects: &[(u8, u8)]) -> Module {
+        let mut file = soundtracker();
+        for (row, &(effect, param)) in effects.iter().enumerate() {
+            let at = 600 + row * 16;
+            file[at + 2] = file[at + 2] & 0xF0 | effect;
+            file[at + 3] = param;
+        }
+        load(&file).unwrap()
+    }
+
+    #[test]
+    fn ultimate_soundtracker_has_no_effect_0() {
+        // Arpeggios by that number are a later tracker's.
+        let later = soundtracker_with(&[(0, 0x37), (0, 0x37), (0, 0x47)]);
+        assert_eq!(later.tracker, "SoundTracker 2.0 / D.O.C. SoundTracker II");
+        assert_eq!(later.cell(0, 0, 0).unwrap().param, 0x37);
+        // One among Ultimate Soundtracker's own is a slip, and does nothing.
+        let slip = soundtracker_with(&[(1, 0x37), (0, 0x37), (0, 0)]);
+        assert_eq!(slip.tracker, "Ultimate Soundtracker 1.0-1.21");
+        let effect = |row| slip.cell(0, row, 0).map(|cell| (cell.effect, cell.param)).unwrap_or_default();
+        assert_eq!((effect(0), effect(1)), ((0, 0x37), (0, 0)));
+    }
+
+    #[test]
+    fn effect_e_slides_only_where_slides_are_used() {
+        let effect = |module: &Module, row| module.cell(0, row, 0).map(|cell| (cell.effect, cell.param)).unwrap();
+        // By itself it is the filter, and beside volume slides one of them.
+        let filter = soundtracker_with(&[(0xE, 9), (0xF, 5)]);
+        assert_eq!(effect(&filter, 0), (0xE, 9));
+        // (Enough of them not to be pattern breaks.)
+        let mut effects = [(0xD, 2); 64];
+        (effects[0], effects[1]) = ((0xE, 9), (0xF, 5));
+        let slides = soundtracker_with(&effects);
+        assert_eq!((effect(&slides, 0), effect(&slides, 2)), ((0xA, 9), (0xA, 2)));
     }
 
     #[test]

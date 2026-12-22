@@ -337,20 +337,47 @@ hardly change with it.)
 
 The Amiga's trackers before ProTracker are followed from their own programs:
 NoiseTracker 1.2 and 2.0, SoundTracker 2.1, III and VI, and Ultimate
-Soundtracker 1.21. The playing routines of NoiseTracker 2.0 and SoundTracker
-2.1 are run in a 68000 emulator, and the pitch and volume they give the sound
-chip compared with piste's on each tick. Of 50 songs, 48 agree on every tick
-of their first minute (39 did before piste had these trackers' rules). The
-other two use effects that mean something else in the version that made them.
+Soundtracker 1.21. Playing routines taken from them are run in a 68000
+emulator, and the pitch, the volume and the sample they give the sound chip
+compared with piste's on each tick. For 15-sample songs from Modland, over
+the first minute:
+
+| Taken to be made with | Compared with | Songs | Same on every tick |
+|---|---|---|---|
+| Ultimate Soundtracker | Ultimate Soundtracker 27 | 64 | 60 |
+| SoundTracker II | SoundTracker VI | 64 | 56 |
+| SoundTracker III to VI | SoundTracker VI | 107 | 78 |
+| Master Soundtracker | SoundTracker IX | 135 | 124 |
+| SoundTracker 2.0 to 2.2 | SoundTracker 2.2 | 30 | 28 |
+
+(Which tracker made a file is piste's guess: nothing in it says.)
+
+What is left was looked at song by song, and none of it is known to be a fault
+in piste:
+
+- in most, effect E. SoundTracker III to VI start a volume slide with it, and
+  the others switch the filter. The songs use it as a filter switch (E09 and
+  E08 in turns, or once at the start), so piste plays it as one unless the
+  song has volume slides as well;
+- samples that loop from their very start but not to their very end. The
+  programs of SoundTracker 2.1 and VI go round the whole sample, as piste
+  does, and the routines' author changed that. (Master Soundtracker's own
+  program was not to be had unpacked, and is taken to do the same);
+- loops that run two bytes past the end of the sample, which piste ends with
+  the sample. It cannot be heard;
+- one jump to the song's start, which the routine gets wrong and SoundTracker
+  2.1 does not;
+- arpeggios past the highest note, which read whatever each program kept after
+  its table. For most of them that is a zero and then the notes' names, and
+  piste reads those. SoundTracker III and VI as D.O.C. released them had other
+  things there.
+
 What the comparison does not cover:
 
-- songs of Ultimate Soundtracker, which are played from a reading of its code
-  alone;
-- which part of a sample loops, likewise;
 - NoiseTracker 1.x, whose vibrato is twice as deep. Its files cannot be told
   from 2.0's, whose rules they get;
-- the automatic volume slides and channel modulation of SoundTracker III to
-  VI, which piste does not play.
+- one channel modulating the next, in SoundTracker III to VI (effects 3 to B),
+  which piste does not play.
 
 ### MultiTracker
 
