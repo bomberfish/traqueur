@@ -1787,11 +1787,14 @@ impl Player {
             // the PC's many-channel MODs.)
             "mod" if module.format == Format::Mod
                 && module.pitch == Pitch::Family
-                && (module.channels == 4 || self.quirks.has(Quirk::TempoOnSecondTick))
-                && self.tempo_fraction == 0 =>
+                && (module.channels == 4 || self.quirks.has(Quirk::TempoOnSecondTick)) =>
             {
                 if self.quirks.has(Quirk::VblankTiming) {
                     CIA_CLOCK / VBLANK
+                } else if self.tempo_fraction != 0 {
+                    // Soundtracker's own tempo, which set the timer to a
+                    // number the fraction was worked out from.
+                    cia((CIA_CLOCK * 2.5 / tempo).round() as u32)
                 } else {
                     cia(1_773_447 / self.tempo.max(1))
                 }
@@ -4168,6 +4171,8 @@ mod tests {
         };
         let near = |a: f64, b: f64| (a - b).abs() <= 1.0;
         assert!(near(counts("digi", 146.0, None), 12_147.0));
+        // Soundtracker's tempo 184 sets the timer to (240 - 184) * 122.
+        assert!(near(counts("mod", 709_379.0 * 2.5 / 6_832.0, None), 6_833.0));
         // SoundFX's file says 5257.
         assert!(near(counts("sfx", 14_565.0 * 122.0 / 5_257.0, None), 5_258.0));
         // The screen's frame.
