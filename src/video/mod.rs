@@ -135,6 +135,8 @@ struct Reel {
     written: u64,
     ended: bool,
     fps: u32,
+    /// How long after the video the song begins, in frames of sound.
+    late: u64,
 }
 
 impl Reel {
@@ -163,6 +165,7 @@ impl Reel {
             written: 0,
             ended: false,
             fps: options.fps,
+            late: 0,
         }
     }
 
@@ -175,7 +178,7 @@ impl Reel {
     fn scene(&mut self, index: u64) -> Scene {
         // A frame is drawn from the window centred on it, so render that far.
         let lookahead = crate::oscilloscope::channel_window(RATE).max(crate::oscilloscope::master_window(RATE)) as u64;
-        let playhead = index * RATE as u64 / self.fps as u64;
+        let playhead = (index * RATE as u64 / self.fps as u64).saturating_sub(self.late);
         while !self.ended && self.written < playhead + lookahead {
             let rendered = self.player.render(&mut self.left, &mut self.right, Some(&mut self.taps));
             if rendered > 0 {

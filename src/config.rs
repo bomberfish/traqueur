@@ -239,9 +239,13 @@ impl VideoCodec {
     }
 
     /// The codecs to choose from here. ProRes is for Macs: their programs
-    /// are what it is for.
+    /// are what it is for. VP8 does not go in the MP4 a browser makes.
     pub fn offered() -> impl Iterator<Item = VideoCodec> {
-        VideoCodec::ALL.into_iter().filter(|codec| *codec != VideoCodec::Prores || cfg!(target_os = "macos"))
+        VideoCodec::ALL.into_iter().filter(|codec| match codec {
+            VideoCodec::Prores => cfg!(target_os = "macos"),
+            VideoCodec::Vp8 => !cfg!(target_family = "wasm"),
+            _ => true,
+        })
     }
 
     /// The least and most that a constant rate factor can be.
