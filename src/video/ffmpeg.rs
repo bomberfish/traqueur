@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
 use super::bit_rate;
-use crate::config::{VideoCodec, VideoConfig, VideoQuality};
+use crate::config::{VideoCodec, VideoConfig, VideoFormat, VideoQuality};
 
 const EXECUTABLE: &str = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
 
@@ -124,9 +124,12 @@ fn codec_id(codec: VideoCodec) -> &'static str {
 /// platform's hardware encoders (VideoToolbox on macOS; NVENC, Quick Sync
 /// or VA-API elsewhere), then the software ones that may ship in an LGPL
 /// build (OpenH264) before those that may not (x264, x265), then any other
-/// encoder for the codec.
-pub fn candidates(codec: VideoCodec, listed: &[Listed]) -> Vec<String> {
+/// encoder for the codec. A `fast` export on macOS has x264 first: at its
+/// quicker settings it outruns Apple's encoder, which does some 230 frames
+/// of 1080p a second.
+pub fn candidates(codec: VideoCodec, fast: bool, listed: &[Listed]) -> Vec<String> {
     let preferred: &[&str] = match (codec, cfg!(target_os = "macos")) {
+        (VideoCodec::H264, true) if fast => &["libx264", "h264_videotoolbox", "libopenh264"],
         (VideoCodec::H264, true) => &["h264_videotoolbox", "libopenh264", "libx264"],
         (VideoCodec::H264, false) => &["h264_nvenc", "h264_qsv", "h264_vaapi", "libopenh264", "libx264"],
         (VideoCodec::Hevc, true) => &["hevc_videotoolbox", "libx265"],
@@ -144,6 +147,15 @@ pub fn candidates(codec: VideoCodec, listed: &[Listed]) -> Vec<String> {
         }
     }
     chosen
+}
+
+/// Whether asking for a `fast` export would change anything.
+pub fn fast_helps(options: &VideoConfig, listed: &[Listed]) -> bool {
+    let first = |fast: bool| {
+        let encoder = candidates(options.codec, fast, listed).into_iter().next()?;
+        Some(encoder_args(&encoder, &VideoConfig { fast, ..options.clone() }))
+    };
+    first(true) != first(false)
 }
 
 /// Arguments placed before the inputs, for `encoder`.
@@ -192,20 +204,28 @@ pub fn encoder_args(encoder: &str, options: &VideoConfig) -> Vec<String> {
                 (_, VideoQuality::Standard) => "25",
                 (_, VideoQuality::High) => "21",
             };
-            args.extend(strings(&["-preset", "medium", "-crf", crf]));
+            // On thin lines over a flat background "superfast" is as good as
+            // the slower ones; it only spends more bits.
+            let preset = if options.fast { "superfast" } else { "medium" };
+            args.extend(strings(&["-preset", preset, "-crf", crf]));
         }
         name if name.ends_with("_nvenc") => {
-            args.extend(strings(&["-preset", "p5", "-rc", "vbr"]));
+            args.extend(strings(&["-preset", if options.fast { "p1" } else { "p5" }, "-rc", "vbr"]));
             args.extend(["-b:v".into(), format!("{rate}k"), "-maxrate".into(), format!("{}k", rate * 2)]);
         }
-        _ => args.extend(["-b:v".into(), format!("{rate}k")]),
+        name => {
+            args.extend(["-b:v".into(), format!("{rate}k")]);
+            if options.fast && name.ends_with("_qsv") {
+                args.extend(strings(&["-preset", "veryfast"]));
+            }
+        }
     }
     if options.codec != VideoCodec::Prores {
         // A keyframe every two seconds, for seeking.
         args.extend(["-g".into(), (options.fps * 2).to_string()]);
     }
-    if options.codec == VideoCodec::Hevc {
-        // The tag Apple's players want for HEVC in MP4.
+    if options.codec == VideoCodec::Hevc && options.container() != VideoFormat::Mkv {
+        // The tag Apple's players want for HEVC in MP4 and MOV.
         args.extend(strings(&["-tag:v", "hvc1"]));
     }
     args.extend(strings(&[
@@ -262,14 +282,28 @@ mod tests {
     #[test]
     fn hardware_first_then_openh264_then_x264_then_the_rest() {
         let listed = parse_encoders(LISTING);
-        let h264 = candidates(VideoCodec::H264, &listed);
+        let h264 = candidates(VideoCodec::H264, false, &listed);
         if cfg!(target_os = "macos") {
             assert_eq!(h264, ["h264_videotoolbox", "libopenh264", "libx264", "h264_nvenc", "h264_v4l2m2m"]);
-            assert_eq!(candidates(VideoCodec::Prores, &listed), ["prores_ks", "prores"]);
+            assert_eq!(candidates(VideoCodec::Prores, false, &listed), ["prores_ks", "prores"]);
+            assert_eq!(candidates(VideoCodec::H264, true, &listed)[0], "libx264");
         } else {
             assert_eq!(h264, ["h264_nvenc", "libopenh264", "libx264", "h264_v4l2m2m"]);
         }
-        assert!(candidates(VideoCodec::Hevc, &[]).is_empty());
+        assert!(candidates(VideoCodec::Hevc, false, &[]).is_empty());
+    }
+
+    #[test]
+    fn fast_is_offered_where_it_does_something() {
+        let listed = parse_encoders(LISTING);
+        let options = VideoConfig::default();
+        assert!(fast_helps(&options, &listed));
+        // Nothing is faster than the only encoder there is.
+        let prores = VideoConfig { codec: VideoCodec::Prores, ..options.clone() };
+        assert!(!fast_helps(&prores, &listed));
+        assert!(!fast_helps(&options, &[]));
+        let x264 = encoder_args("libx264", &VideoConfig { fast: true, ..options });
+        assert!(x264.windows(2).any(|pair| pair == ["-preset", "superfast"]));
     }
 
     #[test]

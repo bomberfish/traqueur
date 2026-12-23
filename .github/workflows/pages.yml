@@ -43,7 +43,7 @@ jobs:
           echo "$BINARYEN_SHA256  $name" | sha256sum -c
           tar -xzf "$name"
           cd "$GITHUB_WORKSPACE"
-          "$RUNNER_TEMP/binaryen-$BINARYEN/bin/wasm-opt" -O2 web/pkg/traqueur_bg.wasm -o web/pkg/traqueur_bg.wasm
+          "$RUNNER_TEMP/binaryen-$BINARYEN/bin/wasm-opt" -O2 --enable-simd web/pkg/traqueur_bg.wasm -o web/pkg/traqueur_bg.wasm
       - run: |
           mkdir _site
           cp -R web/index.html web/manifest.webmanifest web/sw.js web/icons web/pkg _site/

@@ -44,7 +44,11 @@ Exporting the oscilloscopes as a video needs an `ffmpeg` executable at
 run time, not to build: the one set under settings, else one next to
 traqueur, else the first on the `PATH`. Without one the export is not
 offered. The best encoder it has is used: VideoToolbox on macOS, NVENC,
-Quick Sync or VA-API elsewhere, else OpenH264 or x264.
+Quick Sync or VA-API elsewhere, else OpenH264 or x264. The panel that
+comes up has the format, codec, size, frame rate and quality, and where
+the encoder can be hurried, a "fast" setting: on an M4 Pro it makes H.264
+at 1080p about twice as fast, with x264 in place of Apple's encoder, which
+does about 230 frames a second whatever it is given.
 
 ### In a browser
 
@@ -201,7 +205,7 @@ These keys work after a click in the playlist; elsewhere the arrows,
 | `cmd-z` | undo removing from the playlist |
 | `cmd-backspace` | clear the playlist |
 | `cmd-e` | export the song, or some of its channels together or apart, as WAV, FLAC, MP3, AAC, Vorbis or Opus (again to go ahead, and again to stop) |
-| `cmd-shift-e` | export the oscilloscopes as a video with the song (again to stop) |
+| `cmd-shift-e` | export the oscilloscopes as a video with the song (again to go ahead, or to stop) |
 | `cmd-t` `cmd-shift-t` | next / previous theme |
 | `cmd-=` `cmd--` | text size |
 | `cmd-,` | settings |
@@ -262,8 +266,10 @@ ffmpeg = ""              # the ffmpeg to use; empty looks next to traqueur, then
 width = 1920
 height = 1080
 fps = 60
-codec = "h264"           # h264 or hevc in .mp4, prores in .mov
+format = "mp4"           # mp4, mov, mkv (prores goes in .mov where this says mp4)
+codec = "h264"           # h264, hevc, prores
 quality = "standard"     # low, standard, high
+fast = false             # encode sooner, for larger files and more work for the processor
 
 [colors]                 # override single colours of the current theme
 accent = "#ff8800"
@@ -343,7 +349,8 @@ sRGB).
 
 `cargo run --release --example probe -- song.mod` measures how fast
 `piste` renders a file; `cargo run --release --example video -- song.mod
-out.mp4 [h264|hevc|prores] [WxH] [fps]` exports a video without the app,
+out.mp4 [h264|hevc|prores] [WxH] [fps]` exports a video without the app
+(`FAST=1` for the quick settings),
 and `--example export -- song.mod folder [format] [split]` the sound.
 
 ## Licence

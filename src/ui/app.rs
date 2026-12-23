@@ -491,6 +491,8 @@ pub struct Traqueur {
     video_export: Option<Arc<crate::export::Progress>>,
     /// The panel for exporting audio, if it is open.
     export_panel: Option<export::ExportPanel>,
+    /// Whether the panel with a video export's options is open.
+    video_panel: bool,
     /// The formats and video codecs the browser can encode.
     #[cfg(target_family = "wasm")]
     encoders: (Vec<crate::export::Kind>, Vec<crate::config::VideoCodec>),
@@ -691,6 +693,7 @@ impl Traqueur {
             exporting: None,
             video_export: None,
             export_panel: None,
+            video_panel: false,
             #[cfg(target_family = "wasm")]
             encoders: Default::default(),
             #[cfg(not(target_family = "wasm"))]
@@ -1814,15 +1817,13 @@ impl Traqueur {
     fn on_toggle_settings(&mut self, _: &ToggleSettings, _: &mut Window, cx: &mut Context<Self>) {
         self.show_settings = !self.show_settings;
         self.show_help = false;
-        self.export_panel = None;
-        cx.notify();
+        self.close_export_panels(cx);
     }
 
     fn on_toggle_help(&mut self, _: &ToggleHelp, _: &mut Window, cx: &mut Context<Self>) {
         self.show_help = !self.show_help;
         self.show_settings = false;
-        self.export_panel = None;
-        cx.notify();
+        self.close_export_panels(cx);
     }
 
     fn on_dismiss(&mut self, _: &Dismiss, _: &mut Window, cx: &mut Context<Self>) {
@@ -1831,8 +1832,7 @@ impl Traqueur {
         }
         self.show_help = false;
         self.show_settings = false;
-        self.export_panel = None;
-        cx.notify();
+        self.close_export_panels(cx);
     }
 
     pub(crate) fn step_theme(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -2321,6 +2321,9 @@ impl Render for Traqueur {
             root = root.child(self.render_help(&t, cx));
         }
         if let Some(panel) = self.render_export_panel(&t, cx) {
+            root = root.child(panel);
+        }
+        if let Some(panel) = self.render_video_panel(&t, cx) {
             root = root.child(panel);
         }
         root = root.children(self.render_window_edges(window, cx));

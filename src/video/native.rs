@@ -15,7 +15,7 @@ use ffmpeg_sidecar::event::{FfmpegEvent, LogLevel};
 use piste::export::{Depth, Encoding, Metadata, Wav};
 
 use super::{AUDIO_SHARE, Job, RATE, Reel, Scene, ffmpeg, frame, new_player};
-use crate::config::VideoCodec;
+use crate::config::{VideoCodec, VideoFormat};
 
 /// What an export made.
 #[derive(Debug)]
@@ -73,7 +73,7 @@ pub fn export(job: &Job, path: &Path, progress: &AtomicU32, cancel: &AtomicBool)
     if listed.is_empty() {
         return Err(format!("could not run {}", job.ffmpeg.display()));
     }
-    let encoders = ffmpeg::candidates(options.codec, &listed);
+    let encoders = ffmpeg::candidates(options.codec, options.fast, &listed);
     if encoders.is_empty() {
         return Err(format!("this ffmpeg has no {} encoder", options.codec.label()));
     }
@@ -147,8 +147,15 @@ fn encode(
             command.args(["-metadata", &format!("{key}={}", value.trim())]);
         }
     }
-    let container = if options.codec == VideoCodec::Prores { "mov" } else { "mp4" };
-    command.args(["-movflags", "+faststart", "-f", container]).arg(path);
+    let muxer = match options.container() {
+        VideoFormat::Mp4 => "mp4",
+        VideoFormat::Mov => "mov",
+        VideoFormat::Mkv => "matroska",
+    };
+    if options.container() != VideoFormat::Mkv {
+        command.args(["-movflags", "+faststart"]);
+    }
+    command.args(["-f", muxer]).arg(path);
 
     let mut child = command.spawn().map_err(|error| Failure::Fatal(format!("could not run ffmpeg: {error}")))?;
     let mut stdin = child.take_stdin().ok_or_else(|| Failure::Fatal("ffmpeg gave no input pipe".into()))?;
@@ -196,6 +203,9 @@ fn encode(
     let (scenes, scene_queue) = sync_channel::<(u64, Scene)>(queue);
     let scene_queue = Arc::new(Mutex::new(scene_queue));
     let (painted, painted_queue) = sync_channel::<(u64, Vec<u8>)>(queue);
+    // Frames written, to paint into again.
+    let spare = Mutex::new(Vec::<Vec<u8>>::new());
+    let spare = &spare;
     let piped = std::thread::scope(|scope| {
         for mut painter in painters {
             let (scene_queue, painted) = (scene_queue.clone(), painted.clone());
@@ -203,7 +213,7 @@ fn encode(
                 loop {
                     let next = scene_queue.lock().map(|queue| queue.recv());
                     let Ok(Ok((index, scene))) = next else { break };
-                    let mut bytes = Vec::new();
+                    let mut bytes = spare.lock().ok().and_then(|mut spare| spare.pop()).unwrap_or_default();
                     frame::to_yuv(painter.paint(&scene), chroma, &mut bytes);
                     if painted.send((index, bytes)).is_err() {
                         break;
@@ -222,6 +232,9 @@ fn encode(
                 waiting.insert(index, bytes);
                 while let Some(bytes) = waiting.remove(&next) {
                     stdin.write_all(&bytes).map_err(|error| (next, error))?;
+                    if let Ok(mut spare) = spare.lock() {
+                        spare.push(bytes);
+                    }
                     next += 1;
                     progress.store(AUDIO_SHARE + (next * (1000 - AUDIO_SHARE) as u64 / frames) as u32, Ordering::Relaxed);
                 }

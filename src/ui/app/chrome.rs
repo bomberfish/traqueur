@@ -3,7 +3,7 @@
 
 use gpui::{
     Bounds, CursorStyle, Decorations, Div, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point,
-    ResizeEdge, ScrollEvent, WindowControlArea, canvas, fill, point, size,
+    ResizeEdge, ScrollEvent, WindowControlArea, canvas, fill, point, relative, size,
 };
 
 use super::*;
@@ -549,15 +549,16 @@ impl Traqueur {
     // ---- status bar ------------------------------------------------------------
 
     pub(super) fn render_status_bar(&self, t: &Theme) -> Div {
-        let mut exports: Vec<String> = Vec::new();
-        if let Some((format, progress)) = &self.exporting {
-            let done = progress.done.load(std::sync::atomic::Ordering::Relaxed) as f32 / 10.0;
-            exports.push(format!("exporting {format} {done:.0}%"));
-        }
-        if let Some(export) = &self.video_export {
-            let done = export.done.load(std::sync::atomic::Ordering::Relaxed) as f32 / 10.0;
-            exports.push(format!("exporting video {done:.0}%"));
-        }
+        let audio = self.exporting.as_ref().map(|(format, progress)| (*format, progress));
+        let video = self.video_export.as_ref().map(|progress| ("video", progress));
+        let exports: Vec<Div> = [audio, video]
+            .into_iter()
+            .flatten()
+            .map(|(what, progress)| {
+                let done = progress.done.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0;
+                progress_fill(format!("exporting {what} {:.0}%", done * 100.0).into(), done, t)
+            })
+            .collect();
         // An export can take minutes: what happens meanwhile is shown for a
         // moment before its progress comes back.
         let notice = self.notice.as_ref().filter(|notice| exports.is_empty() || notice.fresh());
@@ -565,13 +566,15 @@ impl Traqueur {
             Some(notice) => {
                 (notice.text.clone(), if notice.level == NoticeLevel::Error { t.red } else { t.fg_dim })
             }
-            None if !exports.is_empty() => (exports.join(", ").into(), t.yellow),
+            None if !exports.is_empty() => (SharedString::default(), t.yellow),
             None => (self.device.clone(), t.fg_faint),
         };
         // The whole of it, where the bar has no room.
         let full = notice.map(|notice| {
             tip(if notice.level == NoticeLevel::Error { "error" } else { "notice" }, None, Some(&notice.text))
         });
+
+        let exports = if notice.is_none() { exports } else { Vec::new() };
 
         let mut right = div().flex().flex_none().items_center().gap(t.ch * 1.5);
         if let Some(track) = &self.track {
@@ -630,9 +633,14 @@ impl Traqueur {
                     .id("status")
                     .flex_1()
                     .min_w_0()
-                    .truncate()
                     .text_color(color)
-                    .child(text)
+                    .map(|d| {
+                        if exports.is_empty() {
+                            d.truncate().child(text)
+                        } else {
+                            d.h_full().flex().gap(t.ch).overflow_hidden().children(exports)
+                        }
+                    })
                     .when_some(full, |d, full| d.tooltip(full)),
             )
             .child(right)
@@ -786,4 +794,25 @@ impl Traqueur {
                     ),
             )
     }
+}
+
+/// A message that fills up from the left as `done` goes from 0 to 1, its
+/// text inverted where the fill is.
+fn progress_fill(text: SharedString, done: f32, t: &Theme) -> Div {
+    let line = |colour: Hsla| {
+        div().h_full().flex().flex_none().items_center().px(t.ch).whitespace_nowrap().text_color(colour).child(text.clone())
+    };
+    div().relative().flex_none().h_full().bg(t.bg_hover).child(line(t.yellow)).child(
+        // The same line again, seen only as far as the fill goes.
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .h_full()
+            .w(relative(done.clamp(0.0, 1.0)))
+            .overflow_hidden()
+            .flex()
+            .bg(t.yellow)
+            .child(line(t.bg_alt)),
+    )
 }

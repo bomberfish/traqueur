@@ -200,12 +200,12 @@ impl Default for PlaybackConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum VideoCodec {
-    /// H.264 in MP4: plays everywhere.
+    /// H.264: plays everywhere.
     #[default]
     H264,
-    /// HEVC (H.265) in MP4: smaller files.
+    /// HEVC (H.265): smaller files.
     Hevc,
-    /// Apple ProRes 422 in MOV, for editing.
+    /// Apple ProRes 422, for editing.
     Prores,
 }
 
@@ -219,13 +219,42 @@ impl VideoCodec {
             VideoCodec::Prores => "prores",
         }
     }
+}
 
-    /// The file name extension of the container it goes in.
+/// The kind of file an exported video goes in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoFormat {
+    #[default]
+    Mp4,
+    Mov,
+    /// Matroska.
+    Mkv,
+}
+
+impl VideoFormat {
+    pub const ALL: [VideoFormat; 3] = [VideoFormat::Mp4, VideoFormat::Mov, VideoFormat::Mkv];
+
+    pub fn label(self) -> &'static str {
+        self.extension()
+    }
+
     pub fn extension(self) -> &'static str {
         match self {
-            VideoCodec::H264 | VideoCodec::Hevc => "mp4",
-            VideoCodec::Prores => "mov",
+            VideoFormat::Mp4 => "mp4",
+            VideoFormat::Mov => "mov",
+            VideoFormat::Mkv => "mkv",
         }
+    }
+
+    /// The format a file name asks for.
+    pub fn of_extension(extension: &str) -> Option<VideoFormat> {
+        VideoFormat::ALL.into_iter().find(|format| format.extension().eq_ignore_ascii_case(extension))
+    }
+
+    /// Whether files of this kind take `codec`.
+    pub fn takes(self, codec: VideoCodec) -> bool {
+        codec != VideoCodec::Prores || self != VideoFormat::Mp4
     }
 }
 
@@ -312,8 +341,18 @@ pub struct VideoConfig {
     pub height: u32,
     /// Frames per second.
     pub fps: u32,
+    pub format: VideoFormat,
     pub codec: VideoCodec,
     pub quality: VideoQuality,
+    /// Encode as fast as may be, for larger files.
+    pub fast: bool,
+}
+
+impl VideoConfig {
+    /// The kind of file to make: the one chosen, if it takes the codec.
+    pub fn container(&self) -> VideoFormat {
+        if self.format.takes(self.codec) { self.format } else { VideoFormat::Mov }
+    }
 }
 
 impl Default for VideoConfig {
@@ -323,8 +362,10 @@ impl Default for VideoConfig {
             width: 1920,
             height: 1080,
             fps: 60,
+            format: VideoFormat::default(),
             codec: VideoCodec::default(),
             quality: VideoQuality::default(),
+            fast: false,
         }
     }
 }

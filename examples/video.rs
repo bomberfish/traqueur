@@ -2,11 +2,12 @@
 //! the app, with the default look and the `[video]` options of the config.
 //!
 //! `cargo run --release --example video -- <module> <out.mp4> [h264|hevc|prores] [WxH] [fps]`
+//! (`FAST=1` for the quick settings)
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
-use traqueur::config::{Config, VideoCodec};
+use traqueur::config::{Config, VideoCodec, VideoFormat};
 use traqueur::video::{self, Job};
 
 fn main() {
@@ -29,6 +30,10 @@ fn main() {
     }
     if let Some(fps) = args.next() {
         config.video.fps = fps.parse().expect("fps");
+    }
+    config.video.fast = std::env::var_os("FAST").is_some();
+    if let Some(format) = std::path::Path::new(&out).extension().and_then(|extension| VideoFormat::of_extension(&extension.to_string_lossy())) {
+        config.video.format = format;
     }
     config.ui.channel_colours = std::env::var_os("COLOURS").is_some();
     if let Ok(theme) = std::env::var("THEME") {

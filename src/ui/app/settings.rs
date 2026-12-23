@@ -168,11 +168,10 @@ impl Traqueur {
         let video = {
             #[cfg(not(target_family = "wasm"))]
             use super::video::Ffmpeg;
-            use crate::config::{VideoCodec, VideoQuality};
-            let video = &config.video;
 
             #[cfg(not(target_family = "wasm"))]
             let ffmpeg = {
+                let video = &config.video;
                 let automatic = video.ffmpeg.is_empty();
                 let (found, found_color): (String, _) = match &self.ffmpeg {
                     Ffmpeg::Looking => ("looking...".into(), t.fg_faint),
@@ -207,66 +206,9 @@ impl Traqueur {
             #[cfg(target_family = "wasm")]
             let ffmpeg: Vec<Div> = Vec::new();
 
-            let mut sizes = chips();
-            for (width, height, label) in [(1280, 720, "720p"), (1920, 1080, "1080p"), (3840, 2160, "2160p")] {
-                let active = video.width == width && video.height == height;
-                sizes = sizes.child(self.chip(label, active, t).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        (this.cfg.config.video.width, this.cfg.config.video.height) = (width, height);
-                        this.config_changed(cx);
-                    }),
-                ));
-            }
-            for fps in [30, 60] {
-                sizes = sizes.child(self.chip(format!("{fps} fps"), video.fps == fps, t).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.cfg.config.video.fps = fps;
-                        this.config_changed(cx);
-                    }),
-                ));
-            }
-
-            let mut codecs = chips();
-            for codec in VideoCodec::ALL {
-                let can = self.can_encode_video(codec);
-                codecs = codecs.child(
-                    self.chip(codec.label(), video.codec == codec, t)
-                        .id(codec.label())
-                        .when(!can, |chip| chip.opacity(0.4))
-                        .tooltip(tip(
-                            "codec",
-                            None,
-                            Some(match codec {
-                                _ if !can => "this browser cannot encode it",
-                                VideoCodec::H264 => "h.264 in mp4: plays everywhere",
-                                VideoCodec::Hevc => "hevc (h.265) in mp4: smaller files, for newer players",
-                                VideoCodec::Prores => "prores 422 in mov: large files, for editing",
-                            }),
-                        ))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.cfg.config.video.codec = codec;
-                                this.config_changed(cx);
-                            }),
-                        ),
-                );
-            }
-            for quality in VideoQuality::ALL {
-                codecs = codecs.child(self.chip(quality.label(), video.quality == quality, t).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.cfg.config.video.quality = quality;
-                        this.config_changed(cx);
-                    }),
-                ));
-            }
-
             let mut lines = vec![section("video", t)];
             lines.extend(ffmpeg);
-            lines.extend([line("size", t).child(sizes), line("codec", t).child(codecs)]);
+            lines.extend(self.video_options(t, cx).into_iter().map(|(label, choices)| line(label, t).child(choices)));
             lines
         };
         let panel = div()

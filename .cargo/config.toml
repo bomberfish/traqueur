@@ -1,4 +1,5 @@
 # WebCodecs, which the browser build exports with, is still behind web-sys's
-# flag for unstable APIs.
+# flag for unstable APIs. Every browser with WebGPU has vector instructions,
+# which make a video export there about a quarter faster.
 [target.wasm32-unknown-unknown]
-rustflags = ["--cfg=web_sys_unstable_apis"]
+rustflags = ["--cfg=web_sys_unstable_apis", "-Ctarget-feature=+simd128"]

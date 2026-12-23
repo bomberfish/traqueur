@@ -16,7 +16,7 @@ pub(crate) struct ExportPanel {
     choice: Choice,
 }
 
-fn chips() -> Div {
+pub(super) fn chips() -> Div {
     div().flex().flex_wrap().flex_1().gap(px(2.))
 }
 
@@ -39,6 +39,7 @@ impl Traqueur {
             self.start_export(cx);
         } else if self.track.is_some() {
             self.export_panel = Some(ExportPanel::default());
+            self.video_panel = false;
             self.show_settings = false;
             self.show_help = false;
         }
@@ -200,14 +201,7 @@ impl Traqueur {
         let choice = self.export_choice();
         let count = choice.count();
         let silent = !track.used.contains(&true);
-        let line = |label: &'static str| {
-            div()
-                .flex()
-                .items_start()
-                .min_h(t.row)
-                .gap(t.ch)
-                .child(div().w(t.ch * 10.).flex_none().whitespace_nowrap().text_color(t.fg_dim).child(label))
-        };
+        let line = |label: &'static str| self.panel_line(label, t);
 
         let mut channels = chips();
         for (channel, chosen) in choice.channels.iter().copied().enumerate() {
@@ -261,88 +255,121 @@ impl Traqueur {
             (_, false) if choice.parts(&track.used).iter().all(|part| part.label.is_empty()) => "the whole song".into(),
             _ => format!("{count} of {} channels", track.used.iter().filter(|used| **used).count().max(count)),
         };
-        let buttons = div()
+        let buttons = self.panel_buttons(summary, ready, mod_key!("-e"), Self::start_export, t, cx);
+        let lines = vec![
+            line("format").child(self.export_formats(t, cx)),
+            line("quality").child(self.export_quality(t, cx)),
+            line("files").child(files),
+            line("channels").child(presets),
+            line("").child(channels),
+            buttons,
+        ];
+        Some(self.options_panel("export audio", lines, t, cx))
+    }
+
+    /// Closes the panels where an export's options are chosen.
+    pub(super) fn close_export_panels(&mut self, cx: &mut Context<Self>) {
+        self.export_panel = None;
+        self.video_panel = false;
+        cx.notify();
+    }
+
+    /// A panel of an export's options over the window, which a click beside
+    /// it closes.
+    pub(super) fn options_panel(
+        &self,
+        title: &'static str,
+        lines: Vec<Div>,
+        t: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let mut scrim = t.bg;
+        scrim.a = 0.7;
+        div()
+            .id("export-scrim")
+            .absolute()
+            .top(super::chrome::bar_height(t))
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(t.pad)
+            .bg(scrim)
+            .occlude()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close_export_panels(cx)))
+            .child(
+                div()
+                    .id("export-panel")
+                    .w(t.ch * 64.)
+                    .max_w_full()
+                    .max_h_full()
+                    .overflow_y_scroll()
+                    .bg(t.bg_alt)
+                    .border_1()
+                    .border_color(t.border)
+                    .rounded(t.radius)
+                    .occlude()
+                    // A click in the panel is not one beside it.
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(t.pad)
+                            .p(t.pad * 2.)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(t.ch)
+                                    .text_color(t.fg_faint)
+                                    .child(title)
+                                    .child(div().flex_1().h(px(1.)).bg(t.border)),
+                            )
+                            .children(lines),
+                    ),
+            )
+    }
+
+    /// The end of such a panel: what will be made, and the buttons.
+    pub(super) fn panel_buttons(
+        &self,
+        summary: String,
+        ready: bool,
+        keys: &'static str,
+        start: fn(&mut Self, &mut Context<Self>),
+        t: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        div()
             .flex()
             .items_center()
             .gap(t.ch)
             .pt(t.pad)
             .child(div().flex_1().min_w_0().truncate().text_color(t.fg_faint).child(summary))
-            .child(self.chip("cancel", false, t).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.export_panel = None;
-                    cx.notify();
-                }),
-            ))
+            .child(
+                self.chip("cancel", false, t)
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close_export_panels(cx))),
+            )
             .child(
                 self.chip("export", ready, t)
                     .id("export now")
                     .when(!ready, |chip| chip.opacity(0.4))
-                    .tooltip(tip("export", Some(mod_key!("-e")), None))
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.start_export(cx))),
-            );
+                    .tooltip(tip("export", Some(keys), None))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| start(this, cx))),
+            )
+    }
 
-        let mut scrim = t.bg;
-        scrim.a = 0.7;
-        Some(
-            div()
-                .id("export-scrim")
-                .absolute()
-                .top(super::chrome::bar_height(t))
-                .left_0()
-                .right_0()
-                .bottom_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .p(t.pad)
-                .bg(scrim)
-                .occlude()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.export_panel = None;
-                        cx.notify();
-                    }),
-                )
-                .child(
-                    div()
-                        .id("export-panel")
-                        .w(t.ch * 64.)
-                        .max_w_full()
-                        .max_h_full()
-                        .overflow_y_scroll()
-                        .bg(t.bg_alt)
-                        .border_1()
-                        .border_color(t.border)
-                        .rounded(t.radius)
-                        .occlude()
-                        // A click in the panel is not one beside it.
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(t.pad)
-                                .p(t.pad * 2.)
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(t.ch)
-                                        .text_color(t.fg_faint)
-                                        .child("export audio")
-                                        .child(div().flex_1().h(px(1.)).bg(t.border)),
-                                )
-                                .child(line("format").child(self.export_formats(t, cx)))
-                                .child(line("quality").child(self.export_quality(t, cx)))
-                                .child(line("files").child(files))
-                                .child(line("channels").child(presets))
-                                .child(line("").child(channels))
-                                .child(buttons),
-                        ),
-                ),
-        )
+    /// A line of such a panel, to put its choices in.
+    pub(super) fn panel_line(&self, label: &'static str, t: &Theme) -> Div {
+        div()
+            .flex()
+            .items_start()
+            .min_h(t.row)
+            .gap(t.ch)
+            .child(div().w(t.ch * 10.).flex_none().whitespace_nowrap().text_color(t.fg_dim).child(label))
     }
 
     /// Notes that an export of `what` has begun, unless one is under way.

@@ -340,53 +340,60 @@ impl Chroma {
     }
 }
 
+/// BT.709's matrix in limited range, for components in 0..=255, in
+/// fractions of 65536: whole numbers, which the compiler makes into vector
+/// instructions.
+const LUMA: [i32; 3] = [11_966, 40_254, 4_064];
+const BLUE: [i32; 3] = [-6_596, -22_188, 28_784];
+const RED: [i32; 3] = [28_784, -26_145, -2_639];
+
+/// One component of the pixels in `sum`, that many of them added up as a
+/// power of two.
+fn component([r, g, b]: [i32; 3], matrix: [i32; 3], zero: i32, power: u32) -> u8 {
+    let shift = 16 + power;
+    ((matrix[0] * r + matrix[1] * g + matrix[2] * b + (zero << shift) + (1 << (shift - 1))) >> shift) as u8
+}
+
 /// Converts an opaque frame to 8-bit planar Y'CbCr with BT.709's matrix in
 /// limited range, as video wants, into `out`. Doing this here, on the
-/// painters' threads, keeps the pipe to ffmpeg narrow: 4:2:0 is a quarter
-/// the size of RGBA.
+/// painters' threads, keeps the pipe to ffmpeg narrow: 4:2:0 is three
+/// eighths the size of RGBA.
 pub fn to_yuv(pixmap: &Pixmap, chroma: Chroma, out: &mut Vec<u8>) {
     let (width, height) = (pixmap.width() as usize, pixmap.height() as usize);
-    let data = pixmap.data();
-    let (kr, kb) = (0.2126f32, 0.0722f32);
-    let kg = 1.0 - kr - kb;
-    let luma = |r: f32, g: f32, b: f32| kr * r + kg * g + kb * b;
-    // Components in 0..=255; the results are in limited range.
-    let y_of = |r: f32, g: f32, b: f32| (16.0 + luma(r, g, b) * (219.0 / 255.0)).round() as u8;
-    let cb_of = |r: f32, g: f32, b: f32| {
-        (128.0 + (b - luma(r, g, b)) / (2.0 * (1.0 - kb)) * (224.0 / 255.0)).round().clamp(0.0, 255.0) as u8
+    let pixels = pixmap.data().as_chunks::<4>().0;
+    let one = |[r, g, b, _]: [u8; 4]| [r as i32, g as i32, b as i32];
+    let (across, down) = match chroma {
+        Chroma::Full => (width, height),
+        Chroma::Quarter => (width / 2, height / 2),
     };
-    let cr_of = |r: f32, g: f32, b: f32| {
-        (128.0 + (r - luma(r, g, b)) / (2.0 * (1.0 - kr)) * (224.0 / 255.0)).round().clamp(0.0, 255.0) as u8
-    };
-    let rgb = |x: usize, y: usize| {
-        let index = (y * width + x) * 4;
-        (data[index] as f32, data[index + 1] as f32, data[index + 2] as f32)
-    };
-    out.clear();
-    out.extend(data.as_chunks::<4>().0.iter().map(|[r, g, b, _]| y_of(*r as f32, *g as f32, *b as f32)));
+    out.resize(width * height + across * down * 2, 0);
+    let (luma, rest) = out.split_at_mut(width * height);
+    let (blue, red) = rest.split_at_mut(across * down);
+    for (out, pixel) in luma.iter_mut().zip(pixels) {
+        *out = component(one(*pixel), LUMA, 16, 0);
+    }
     match chroma {
         Chroma::Full => {
-            out.extend(data.as_chunks::<4>().0.iter().map(|[r, g, b, _]| cb_of(*r as f32, *g as f32, *b as f32)));
-            out.extend(data.as_chunks::<4>().0.iter().map(|[r, g, b, _]| cr_of(*r as f32, *g as f32, *b as f32)));
+            for ((blue, red), pixel) in blue.iter_mut().zip(red).zip(pixels) {
+                *blue = component(one(*pixel), BLUE, 128, 0);
+                *red = component(one(*pixel), RED, 128, 0);
+            }
         }
         Chroma::Quarter => {
             // The average of each 2 x 2 block, at its centre (as MPEG-1
             // sites chroma; close enough to MPEG-2's left siting for lines
             // this fine).
-            let (half_width, half_height) = (width / 2, height / 2);
-            let mut averages = Vec::with_capacity(half_width * half_height);
-            for y in 0..half_height {
-                for x in 0..half_width {
-                    let mut sum = (0.0, 0.0, 0.0);
-                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                        let (r, g, b) = rgb(x * 2 + dx, y * 2 + dy);
-                        sum = (sum.0 + r, sum.1 + g, sum.2 + b);
-                    }
-                    averages.push((sum.0 * 0.25, sum.1 * 0.25, sum.2 * 0.25));
+            let lines = blue.chunks_exact_mut(across).zip(red.chunks_exact_mut(across));
+            for ((blue, red), rows) in lines.zip(pixels.chunks_exact(width * 2)) {
+                let (upper, lower) = rows.split_at(width);
+                let blocks = upper.as_chunks::<2>().0.iter().zip(lower.as_chunks::<2>().0);
+                for ((blue, red), ([a, b], [c, d])) in blue.iter_mut().zip(red).zip(blocks) {
+                    let (a, b, c, d) = (one(*a), one(*b), one(*c), one(*d));
+                    let sum = [a[0] + b[0] + c[0] + d[0], a[1] + b[1] + c[1] + d[1], a[2] + b[2] + c[2] + d[2]];
+                    *blue = component(sum, BLUE, 128, 2);
+                    *red = component(sum, RED, 128, 2);
                 }
             }
-            out.extend(averages.iter().map(|(r, g, b)| cb_of(*r, *g, *b)));
-            out.extend(averages.iter().map(|(r, g, b)| cr_of(*r, *g, *b)));
         }
     }
 }
@@ -512,6 +519,29 @@ mod tests {
         to_yuv(&red, Chroma::Full, &mut out);
         // BT.709 red: Y' 63, Cb 102, Cr 240.
         assert_eq!((out[0], out[4], out[8]), (63, 102, 240));
+    }
+
+    #[test]
+    fn whole_numbers_convert_as_well_as_fractions() {
+        let (kr, kb) = (0.2126f64, 0.0722f64);
+        for r in (0..=255).step_by(15) {
+            for g in (0..=255).step_by(15) {
+                for b in (0..=255).step_by(15) {
+                    let [fr, fg, fb] = [r, g, b].map(|part| part as f64);
+                    let y = kr * fr + (1.0 - kr - kb) * fg + kb * fb;
+                    let wanted = [
+                        16.0 + y * 219.0 / 255.0,
+                        128.0 + (fb - y) / (2.0 * (1.0 - kb)) * 224.0 / 255.0,
+                        128.0 + (fr - y) / (2.0 * (1.0 - kr)) * 224.0 / 255.0,
+                    ];
+                    let found = [(LUMA, 16), (BLUE, 128), (RED, 128)]
+                        .map(|(matrix, zero)| component([r, g, b], matrix, zero, 0) as f64);
+                    for (found, wanted) in found.iter().zip(wanted) {
+                        assert!((found - wanted).abs() < 0.51, "{r} {g} {b}: {found} for {wanted}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
