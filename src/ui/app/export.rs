@@ -8,9 +8,19 @@ use crate::config::{Config, ExportConfig, ExportFormat};
 use crate::export::{Choice, Progress};
 use crate::ui::tip::tip;
 
+/// What of a song to export.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum What {
+    #[default]
+    Audio,
+    Samples,
+    Midi,
+}
+
 /// The export panel, while it is open.
 #[derive(Default)]
 pub(crate) struct ExportPanel {
+    what: What,
     /// The song (its generation) this was chosen for.
     song: u64,
     choice: Choice,
@@ -40,7 +50,7 @@ impl Traqueur {
         if let Some((_, progress)) = &self.exporting {
             progress.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         } else if self.export_panel.is_some() {
-            self.start_export(cx);
+            self.export_chosen(cx);
         } else if self.track.is_some() {
             self.export_panel = Some(ExportPanel::default());
             self.video_panel = false;
@@ -65,10 +75,26 @@ impl Traqueur {
         let Some(song) = self.track.as_ref().map(|track| track.generation) else { return };
         let mut choice = self.export_choice();
         change(&mut choice);
-        if self.export_panel.is_some() {
-            self.export_panel = Some(ExportPanel { song, choice });
+        if let Some(panel) = &mut self.export_panel {
+            (panel.song, panel.choice) = (song, choice);
         }
         cx.notify();
+    }
+
+    /// Goes ahead with what the panel has chosen.
+    fn export_chosen(&mut self, cx: &mut Context<Self>) {
+        match self.export_panel.as_ref().map(|panel| panel.what) {
+            Some(What::Audio) => self.start_export(cx),
+            Some(What::Samples) => {
+                self.close_export_panels(cx);
+                self.export_samples(cx);
+            }
+            Some(What::Midi) => {
+                self.close_export_panels(cx);
+                self.export_midi(cx);
+            }
+            None => {}
+        }
     }
 
     /// Whether there is an encoder for this format: all are built in, save
@@ -200,8 +226,37 @@ impl Traqueur {
     }
 
     pub(super) fn render_export_panel(&self, t: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        self.export_panel.as_ref()?;
+        let what = self.export_panel.as_ref()?.what;
         let track = self.track.as_ref()?;
+        let kind = |label: &'static str, hint: &'static str, kind: What, cx: &mut Context<Self>| {
+            self.chip(label, what == kind, t).id(label).tooltip(tip(label, None, Some(hint))).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    if let Some(panel) = &mut this.export_panel {
+                        panel.what = kind;
+                    }
+                    cx.notify();
+                }),
+            )
+        };
+        let kinds = self.panel_line("what", t).child(
+            chips()
+                .child(kind("audio", "the song as it sounds, whole or some of its channels", What::Audio, cx))
+                .child(kind("samples", "every sample the module has, each as a .wav file", What::Samples, cx))
+                .child(kind("midi", "the notes, for a sequencer", What::Midi, cx)),
+        );
+        if what != What::Audio {
+            let (about, summary) = if what == What::Samples {
+                let place = if cfg!(target_family = "wasm") { "in a .zip archive" } else { "in a new folder" };
+                (format!("every sample as a .wav file with its loop and tuning, {place}"), "all samples")
+            } else {
+                let about = "a .mid file as the song plays: a track for each channel, slides as pitch bends, and a program change for each instrument's number";
+                (about.to_string(), "the whole song")
+            };
+            let about = self.panel_line("", t).child(div().flex_1().min_w_0().text_color(t.fg_faint).child(about));
+            let buttons = self.panel_buttons(summary.into(), true, mod_key!("-e"), Self::export_chosen, t, cx);
+            return Some(self.options_panel("export", vec![kinds, about, buttons], t, cx));
+        }
         let choice = self.export_choice();
         let count = choice.count();
         let silent = !track.used.contains(&true);
@@ -259,8 +314,9 @@ impl Traqueur {
             (_, false) if choice.parts(&track.used).iter().all(|part| part.label.is_empty()) => "the whole song".into(),
             _ => format!("{count} of {} channels", track.used.iter().filter(|used| **used).count().max(count)),
         };
-        let buttons = self.panel_buttons(summary, ready, mod_key!("-e"), Self::start_export, t, cx);
+        let buttons = self.panel_buttons(summary, ready, mod_key!("-e"), Self::export_chosen, t, cx);
         let lines = vec![
+            kinds,
             line("format").child(self.export_formats(t, cx)),
             line("quality").child(self.export_quality(t, cx)),
             line("files").child(files),
@@ -268,7 +324,7 @@ impl Traqueur {
             line("").child(channels),
             buttons,
         ];
-        Some(self.options_panel("export audio", lines, t, cx))
+        Some(self.options_panel("export", lines, t, cx))
     }
 
     /// Closes the panels where an export's options are chosen.
@@ -493,14 +549,6 @@ impl Traqueur {
         .detach();
     }
 
-    pub(super) fn on_export_samples(&mut self, _: &ExportSamples, _: &mut Window, cx: &mut Context<Self>) {
-        self.export_samples(cx);
-    }
-
-    pub(super) fn on_export_midi(&mut self, _: &ExportMidi, _: &mut Window, cx: &mut Context<Self>) {
-        self.export_midi(cx);
-    }
-
     /// Says what became of an export that takes no time to speak of.
     fn saved(&mut self, result: Result<String, String>, cx: &mut Context<Self>) {
         match result {
@@ -584,28 +632,6 @@ impl Traqueur {
         let name = format!("{}.mid", stem_of(&track));
         let made = blob(&piste::midi::export(&track.song)).and_then(|file| download(&name, &[file]));
         self.saved(made.map(|()| name), cx);
-    }
-
-    /// The buttons for what a song is made of, beside those for its sound.
-    pub(super) fn parts_chips(&self, t: &Theme, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
-        let samples = if cfg!(target_family = "wasm") {
-            "every sample as a .wav file with its loop and tuning, in a .zip archive"
-        } else {
-            "every sample as a .wav file with its loop and tuning, in a new folder"
-        };
-        let midi = "the notes as a .mid file for a sequencer: a track for each channel, slides as pitch bends";
-        vec![
-            self.chip("export samples", false, t)
-                .id("export samples")
-                .tooltip(tip("export samples", None, Some(samples)))
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.export_samples(cx)))
-                .into_any_element(),
-            self.chip("export midi", false, t)
-                .id("export midi")
-                .tooltip(tip("export midi", None, Some(midi)))
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.export_midi(cx)))
-                .into_any_element(),
-        ]
     }
 
     /// Finds out what the browser can encode.

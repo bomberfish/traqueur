@@ -79,8 +79,6 @@ actions!(
         UnmuteAll,
         ExportAudio,
         ExportVideo,
-        ExportSamples,
-        ExportMidi,
         RevealFile,
         OpenConfig,
         Dismiss,
@@ -2205,8 +2203,6 @@ impl Render for Traqueur {
             .on_action(cx.listener(Self::on_unmute_all))
             .on_action(cx.listener(Self::on_export_audio))
             .on_action(cx.listener(Self::on_export_video))
-            .on_action(cx.listener(Self::on_export_samples))
-            .on_action(cx.listener(Self::on_export_midi))
             .on_action(cx.listener(Self::on_reveal_file))
             .on_action(cx.listener(Self::on_open_config))
             .on_action(cx.listener(Self::on_minimize))

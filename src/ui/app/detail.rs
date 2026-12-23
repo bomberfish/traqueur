@@ -251,14 +251,13 @@ impl Traqueur {
                     self.chip(if exporting { "stop export" } else { "export" }, exporting, t)
                         .id("export")
                         .tooltip(tip(
-                            "export audio",
+                            "export audio, samples or midi",
                             Some(mod_key!("-e")),
-                            Some("render the song to a file with the current settings, whole or only some of its channels, or each channel to a file of its own; again to stop"),
+                            Some("render the song to a file with the current settings, whole or only some of its channels, or each channel to a file of its own; or save its samples, or its notes as midi. again to stop"),
                         ))
                         .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.export_audio(cx)))
                 })
-                .children(self.video_chip(t, cx))
-                .children(self.parts_chips(t, cx)),
+                .children(self.video_chip(t, cx)),
         );
 
         if !track.warnings.is_empty() {

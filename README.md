@@ -123,11 +123,10 @@ shipped, though piste has learnt a good deal from their source: see
 
 ### Taking a song apart
 
-"Export samples" and "export MIDI" are in the info pane, the File menu and
-the song title's menu. The first writes every sample to a WAV file, with its
-loops and a rate that puts it at pitch on middle C, untouched otherwise. The
-second writes the notes as a MIDI file for a sequencer, as they are played:
-a track for each channel, with a program change for each instrument's number
+The export panel (`cmd-e`) also has "samples" and "midi". Samples are saved
+as WAV files, with their loops and a rate that puts them at pitch on middle C,
+untouched otherwise. MIDI has the notes for a sequencer, as they are played: a
+track for each channel, with a program change for each instrument's number
 (MIDI cannot say what it sounds like, so choose the sounds yourself), slides,
 vibratos and arpeggios as pitch bends over two octaves either way, and volume
 as expression.
@@ -232,7 +231,7 @@ These keys work after a click in the playlist; elsewhere the arrows,
 | `cmd-o` `cmd-shift-o` | open files, open a folder |
 | `cmd-z` | undo removing from the playlist |
 | `cmd-backspace` | clear the playlist |
-| `cmd-e` | export the song, or some of its channels together or apart, as WAV, FLAC, MP3, AAC, Vorbis or Opus (again to go ahead, and again to stop) |
+| `cmd-e` | export the song, or some of its channels together or apart, as WAV, FLAC, MP3, AAC, Vorbis or Opus, its samples, or its notes as MIDI (again to go ahead, and again to stop) |
 | `cmd-shift-e` | export the oscilloscopes as a video with the song (again to go ahead, or to stop) |
 | `cmd-t` `cmd-shift-t` | next / previous theme |
 | `cmd-=` `cmd--` | text size |

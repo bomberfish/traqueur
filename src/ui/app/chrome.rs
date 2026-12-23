@@ -696,7 +696,7 @@ impl Traqueur {
             (format!("{m}-o"), "add modules"),
             (format!("{m}-shift-o"), "add a folder"),
             (format!("{m}-backspace"), "clear the playlist"),
-            (format!("{m}-e"), "export audio"),
+            (format!("{m}-e"), "export audio, samples or midi"),
             (format!("{m}-shift-e"), "export the scopes as a video"),
             #[cfg(not(target_family = "wasm"))]
             (format!("{m}-shift-r"), "reveal the module on disk"),

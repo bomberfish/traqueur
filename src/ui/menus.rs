@@ -28,10 +28,8 @@ fn set(cx: &mut App) {
         MenuItem::action("Add Modules...", OpenFiles),
         MenuItem::action("Add Folder...", OpenFolder),
         MenuItem::separator(),
-        MenuItem::action("Export Audio...", ExportAudio),
+        MenuItem::action("Export Audio, Samples or MIDI...", ExportAudio),
         MenuItem::action("Export Video...", ExportVideo),
-        MenuItem::action("Export Samples...", ExportSamples),
-        MenuItem::action("Export MIDI...", ExportMidi),
         MenuItem::action("Reveal Module", RevealFile),
     ];
 
