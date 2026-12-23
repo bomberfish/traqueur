@@ -365,7 +365,6 @@ impl Default for ExportConfig {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl ExportConfig {
     /// The encoding for a file name: its extension picks the format, the
     /// settings above its quality. A name with no known extension gets the
@@ -378,13 +377,13 @@ impl ExportConfig {
                 let mut name = path.as_os_str().to_owned();
                 name.push(".");
                 name.push(self.format.extension());
-                let kind = self.kind(self.format);
+                let kind = Self::kind(self.format);
                 (name.into(), self.encoding(kind))
             }
         }
     }
 
-    fn kind(&self, format: ExportFormat) -> crate::export::Kind {
+    pub fn kind(format: ExportFormat) -> crate::export::Kind {
         use crate::export::Kind;
         match format {
             ExportFormat::Wav => Kind::Wav,

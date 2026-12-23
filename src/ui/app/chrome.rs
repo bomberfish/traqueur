@@ -504,9 +504,9 @@ impl Traqueur {
             let done = progress.done.load(std::sync::atomic::Ordering::Relaxed) as f32 / 10.0;
             exports.push(format!("exporting {format} {done:.0}%"));
         }
-        #[cfg(not(target_family = "wasm"))]
         if let Some(export) = &self.video_export {
-            exports.push(format!("exporting video {:.0}%", export.percent()));
+            let done = export.done.load(std::sync::atomic::Ordering::Relaxed) as f32 / 10.0;
+            exports.push(format!("exporting video {done:.0}%"));
         }
         // An export can take minutes: what happens meanwhile is shown for a
         // moment before its progress comes back.
@@ -624,9 +624,7 @@ impl Traqueur {
             (format!("{m}-o"), "add modules"),
             (format!("{m}-shift-o"), "add a folder"),
             (format!("{m}-backspace"), "clear the playlist"),
-            #[cfg(not(target_family = "wasm"))]
             (format!("{m}-e"), "export audio"),
-            #[cfg(not(target_family = "wasm"))]
             (format!("{m}-shift-e"), "export the scopes as a video"),
             #[cfg(not(target_family = "wasm"))]
             (format!("{m}-shift-r"), "reveal the module on disk"),

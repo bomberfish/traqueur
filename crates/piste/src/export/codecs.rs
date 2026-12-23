@@ -1,12 +1,20 @@
 //! One encoder for each kind of file, all taking the rendered sound a
 //! block at a time.
 
-use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
+#[cfg(feature = "export")]
 use std::num::{NonZeroU8, NonZeroU32};
-use std::path::Path;
 
-use super::{Aac, Depth, Dither, Encoding, Error, Flac, Metadata, Mp3, Opus, RATE, Vorbis, Wav, tags};
+#[cfg(feature = "export")]
+use super::{Aac, Mp3, Opus, Vorbis, packets::OPUS_FRAME, packets::OggOpus, tags};
+use super::{Depth, Dither, Encoding, Error, Flac, Metadata, RATE, Wav};
+
+/// Where an encoder writes: a file or memory.
+pub(super) trait Output: Write + Seek + Send {}
+
+impl<T: Write + Seek + Send> Output for T {}
+
+type Out = BufWriter<Box<dyn Output>>;
 
 /// What the tags written afterwards need to know about the encoding.
 #[derive(Default)]
@@ -21,38 +29,46 @@ pub(super) trait Encoder {
     fn finish(self: Box<Self>) -> Result<Finished, Error>;
 }
 
-pub(super) fn open(path: &Path, encoding: &Encoding, metadata: &Metadata) -> Result<Box<dyn Encoder>, Error> {
-    let file = || -> Result<BufWriter<File>, Error> { Ok(BufWriter::with_capacity(1 << 16, File::create(path)?)) };
+pub(super) fn open(out: Box<dyn Output>, encoding: &Encoding, metadata: &Metadata) -> Result<Box<dyn Encoder>, Error> {
+    let out = BufWriter::with_capacity(1 << 16, out);
+    #[cfg(not(feature = "export"))]
+    let _ = metadata;
     Ok(match *encoding {
-        Encoding::Wav(settings) => Box::new(WavEncoder::new(path, settings)?),
-        Encoding::Flac(settings) => Box::new(FlacEncoder::new(file()?, settings)?),
-        Encoding::Mp3(settings) => Box::new(Mp3Encoder::new(file()?, settings)?),
-        Encoding::Aac(settings) => Box::new(AacEncoder::new(file()?, settings)?),
-        Encoding::Vorbis(settings) => Box::new(VorbisEncoder::new(file()?, settings, metadata)?),
-        Encoding::Opus(settings) => Box::new(OpusEncoder::new(file()?, settings, metadata)?),
+        Encoding::Wav(settings) => Box::new(WavEncoder::new(out, settings)?),
+        Encoding::Flac(settings) => Box::new(FlacEncoder::new(out, settings)?),
+        #[cfg(feature = "export")]
+        Encoding::Mp3(settings) => Box::new(Mp3Encoder::new(out, settings)?),
+        #[cfg(feature = "export")]
+        Encoding::Aac(settings) => Box::new(AacEncoder::new(out, settings)?),
+        #[cfg(feature = "export")]
+        Encoding::Vorbis(settings) => Box::new(VorbisEncoder::new(out, settings, metadata)?),
+        #[cfg(feature = "export")]
+        Encoding::Opus(settings) => Box::new(OpusEncoder::new(out, settings, metadata)?),
+        #[cfg(not(feature = "export"))]
+        _ => return Err(encoder_error(format!("no {} encoder in this build", encoding.kind().label()))),
     })
 }
 
-fn encoder_error(error: impl std::fmt::Display) -> Error {
+pub(super) fn encoder_error(error: impl std::fmt::Display) -> Error {
     Error::Encoder(error.to_string())
 }
 
 /// A stream serial for an Ogg file: fixed for a given title, so the same
 /// song always makes the same file.
-fn ogg_serial(metadata: &Metadata) -> u32 {
+pub(super) fn ogg_serial(metadata: &Metadata) -> u32 {
     metadata.title.bytes().fold(0x811c_9dc5u32, |hash, byte| (hash ^ byte as u32).wrapping_mul(0x0100_0193))
 }
 
 // ---- WAV ------------------------------------------------------------------------
 
 struct WavEncoder {
-    writer: hound::WavWriter<BufWriter<File>>,
+    writer: hound::WavWriter<Out>,
     depth: Depth,
     dither: Dither,
 }
 
 impl WavEncoder {
-    fn new(path: &Path, settings: Wav) -> Result<WavEncoder, Error> {
+    fn new(out: Out, settings: Wav) -> Result<WavEncoder, Error> {
         let spec = hound::WavSpec {
             channels: 2,
             sample_rate: RATE,
@@ -62,7 +78,7 @@ impl WavEncoder {
             },
             sample_format: hound::SampleFormat::Int,
         };
-        let writer = hound::WavWriter::create(path, spec).map_err(wav_error)?;
+        let writer = hound::WavWriter::new(out, spec).map_err(wav_error)?;
         Ok(WavEncoder { writer, depth: settings.depth, dither: Dither::new() })
     }
 }
@@ -104,7 +120,7 @@ fn to_24_bits(sample: f32) -> i32 {
 /// Frames are encoded as the sound comes and written straight out; the
 /// stream header, which holds the totals, is written again at the end.
 struct FlacEncoder {
-    out: BufWriter<File>,
+    out: Out,
     config: flacenc::error::Verified<flacenc::config::Encoder>,
     info: flacenc::component::StreamInfo,
     buffer: (flacenc::source::FrameBuf, flacenc::source::Context),
@@ -117,7 +133,7 @@ struct FlacEncoder {
 }
 
 impl FlacEncoder {
-    fn new(mut out: BufWriter<File>, settings: Flac) -> Result<FlacEncoder, Error> {
+    fn new(mut out: Out, settings: Flac) -> Result<FlacEncoder, Error> {
         use flacenc::error::Verify;
         let bits = match settings.depth {
             Depth::Sixteen => 16,
@@ -221,14 +237,16 @@ fn flac_header(info: &flacenc::component::StreamInfo) -> Result<Vec<u8>, Error> 
 
 // ---- MP3 --------------------------------------------------------------------------
 
+#[cfg(feature = "export")]
 struct Mp3Encoder {
-    out: BufWriter<File>,
+    out: Out,
     lame: mp3lame_encoder::Encoder,
     buffer: Vec<u8>,
 }
 
+#[cfg(feature = "export")]
 impl Mp3Encoder {
-    fn new(out: BufWriter<File>, settings: Mp3) -> Result<Mp3Encoder, Error> {
+    fn new(out: Out, settings: Mp3) -> Result<Mp3Encoder, Error> {
         use mp3lame_encoder::{Bitrate, Builder, Quality, VbrMode};
         let quality = |level: u8| match level {
             0 => Quality::Best,
@@ -282,6 +300,7 @@ impl Mp3Encoder {
     }
 }
 
+#[cfg(feature = "export")]
 impl Encoder for Mp3Encoder {
     fn write(&mut self, left: &[f32], right: &[f32]) -> Result<(), Error> {
         let left: Vec<f32> = left.iter().map(|sample| sample.clamp(-1.0, 1.0)).collect();
@@ -312,9 +331,10 @@ impl Encoder for Mp3Encoder {
 
 // ---- AAC ----------------------------------------------------------------------------
 
+#[cfg(feature = "export")]
 struct AacEncoder {
     fdk: fdk_aac::enc::Encoder,
-    muxer: muxide::api::Muxer<BufWriter<File>>,
+    muxer: muxide::api::Muxer<Out>,
     frame_length: u32,
     delay: u32,
     /// Interleaved samples not yet taken by the encoder.
@@ -325,8 +345,9 @@ struct AacEncoder {
     dither: Dither,
 }
 
+#[cfg(feature = "export")]
 impl AacEncoder {
-    fn new(out: BufWriter<File>, settings: Aac) -> Result<AacEncoder, Error> {
+    fn new(out: Out, settings: Aac) -> Result<AacEncoder, Error> {
         use fdk_aac::enc::{AudioObjectType, BitRate, ChannelMode, EncoderParams, Transport};
         let bit_rate = match settings {
             Aac::Vbr(level) => match level.clamp(1, 5) {
@@ -387,6 +408,7 @@ impl AacEncoder {
     }
 }
 
+#[cfg(feature = "export")]
 impl Encoder for AacEncoder {
     fn write(&mut self, left: &[f32], right: &[f32]) -> Result<(), Error> {
         for (&left, &right) in left.iter().zip(right) {
@@ -417,12 +439,14 @@ impl Encoder for AacEncoder {
 
 // ---- Vorbis ---------------------------------------------------------------------------
 
+#[cfg(feature = "export")]
 struct VorbisEncoder {
-    encoder: vorbis_rs::VorbisEncoder<BufWriter<File>>,
+    encoder: vorbis_rs::VorbisEncoder<Out>,
 }
 
+#[cfg(feature = "export")]
 impl VorbisEncoder {
-    fn new(out: BufWriter<File>, settings: Vorbis, metadata: &Metadata) -> Result<VorbisEncoder, Error> {
+    fn new(out: Out, settings: Vorbis, metadata: &Metadata) -> Result<VorbisEncoder, Error> {
         let rate = NonZeroU32::new(RATE).unwrap_or(NonZeroU32::MIN);
         let channels = NonZeroU8::new(2).unwrap_or(NonZeroU8::MIN);
         let mut builder =
@@ -436,6 +460,7 @@ impl VorbisEncoder {
     }
 }
 
+#[cfg(feature = "export")]
 impl Encoder for VorbisEncoder {
     fn write(&mut self, left: &[f32], right: &[f32]) -> Result<(), Error> {
         if left.is_empty() {
@@ -453,74 +478,34 @@ impl Encoder for VorbisEncoder {
 
 // ---- Opus -------------------------------------------------------------------------------
 
-/// Samples per channel in each Opus packet: 20 ms.
-const OPUS_FRAME: usize = 960;
-/// Packets on each Ogg page: about a second.
-const OPUS_PAGE: u32 = 50;
-
-/// Ogg Opus as RFC 7845 lays it out: the identification header (with the
-/// encoder's look-ahead as pre-skip) and the comment header on pages of
-/// their own, then pages of packets whose granule positions count samples
-/// decoded, the last one cut back to where the sound ends.
+#[cfg(feature = "export")]
 struct OpusEncoder {
     opus: opus::Encoder,
-    writer: ogg::PacketWriter<'static, BufWriter<File>>,
-    serial: u32,
+    file: OggOpus<Out>,
     pre_skip: u64,
     /// Interleaved samples waiting for a whole packet.
     pending: Vec<f32>,
     frames_in: u64,
     /// Samples per channel in the packets made so far.
     granule: u64,
-    /// The last packet made, held back until it is known whether it ends
-    /// the stream.
-    held: Option<(Vec<u8>, u64)>,
-    packets_on_page: u32,
     packet: Vec<u8>,
 }
 
+#[cfg(feature = "export")]
 impl OpusEncoder {
-    fn new(out: BufWriter<File>, settings: Opus, metadata: &Metadata) -> Result<OpusEncoder, Error> {
+    fn new(out: Out, settings: Opus, metadata: &Metadata) -> Result<OpusEncoder, Error> {
         let mut opus =
             opus::Encoder::new(RATE, opus::Channels::Stereo, opus::Application::Audio).map_err(encoder_error)?;
         opus.set_bitrate(opus::Bitrate::Bits(settings.bitrate.clamp(6, 510) as i32 * 1000)).map_err(encoder_error)?;
         let pre_skip = opus.get_lookahead().map_err(encoder_error)?.max(0) as u64;
-        let serial = ogg_serial(metadata);
-        let mut writer = ogg::PacketWriter::new(out);
-
-        let mut head = b"OpusHead".to_vec();
-        head.push(1); // version
-        head.push(2); // channels
-        head.extend_from_slice(&(pre_skip as u16).to_le_bytes());
-        head.extend_from_slice(&RATE.to_le_bytes()); // the input's rate
-        head.extend_from_slice(&0i16.to_le_bytes()); // output gain
-        head.push(0); // channel mapping family: mono or stereo
-        writer.write_packet(head, serial, ogg::PacketWriteEndInfo::EndPage, 0)?;
-
-        let mut comments = b"OpusTags".to_vec();
         let vendor = format!("piste with libopus {}", opus::version());
-        let push = |bytes: &mut Vec<u8>, text: &str| {
-            bytes.extend_from_slice(&(text.len() as u32).to_le_bytes());
-            bytes.extend_from_slice(text.as_bytes());
-        };
-        push(&mut comments, &vendor);
-        let list = tags::vorbis_comments(metadata);
-        comments.extend_from_slice(&(list.len() as u32).to_le_bytes());
-        for (key, value) in &list {
-            push(&mut comments, &format!("{key}={value}"));
-        }
-        writer.write_packet(comments, serial, ogg::PacketWriteEndInfo::EndPage, 0)?;
-
         Ok(OpusEncoder {
             opus,
-            writer,
-            serial,
+            file: OggOpus::start(out, pre_skip as u16, &vendor, metadata)?,
             pre_skip,
             pending: Vec::with_capacity(OPUS_FRAME * 4),
             frames_in: 0,
             granule: 0,
-            held: None,
-            packets_on_page: 0,
             packet: vec![0; 4000],
         })
     }
@@ -530,21 +515,11 @@ impl OpusEncoder {
         let size = self.opus.encode_float(&self.pending[..OPUS_FRAME * 2], &mut self.packet).map_err(encoder_error)?;
         self.pending.drain(..OPUS_FRAME * 2);
         self.granule += OPUS_FRAME as u64;
-        if let Some((packet, granule)) = self.held.take() {
-            self.packets_on_page += 1;
-            let end = if self.packets_on_page >= OPUS_PAGE {
-                self.packets_on_page = 0;
-                ogg::PacketWriteEndInfo::EndPage
-            } else {
-                ogg::PacketWriteEndInfo::NormalPacket
-            };
-            self.writer.write_packet(packet, self.serial, end, granule)?;
-        }
-        self.held = Some((self.packet[..size].to_vec(), self.granule));
-        Ok(())
+        self.file.packet(self.packet[..size].to_vec())
     }
 }
 
+#[cfg(feature = "export")]
 impl Encoder for OpusEncoder {
     fn write(&mut self, left: &[f32], right: &[f32]) -> Result<(), Error> {
         for (&left, &right) in left.iter().zip(right) {
@@ -570,10 +545,7 @@ impl Encoder for OpusEncoder {
                 self.encode()?;
             }
         }
-        if let Some((packet, _)) = self.held.take() {
-            self.writer.write_packet(packet, self.serial, ogg::PacketWriteEndInfo::EndStream, end)?;
-        }
-        self.writer.inner_mut().flush()?;
+        self.file.end(self.frames_in)?;
         Ok(Finished::default())
     }
 }

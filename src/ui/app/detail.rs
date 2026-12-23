@@ -5,7 +5,6 @@ use gpui::{Div, MouseButton};
 
 use super::menu::{MenuCmd, MenuItem};
 use super::*;
-#[cfg(not(target_family = "wasm"))]
 use crate::ui::tip::{mod_key, tip};
 
 fn size_text(bytes: u64) -> String {
@@ -213,8 +212,7 @@ impl Traqueur {
             );
         }
 
-        // A browser has no file to reveal, no path worth copying, and no
-        // export.
+        // A browser has no file to reveal, and no path worth copying.
         #[cfg(not(target_family = "wasm"))]
         {
             let path = track.path.clone();
@@ -238,21 +236,29 @@ impl Traqueur {
                         cx.listener(move |this, _, _, cx| {
                             this.copy(path.to_string_lossy().into_owned(), "path", cx)
                         }),
-                    ))
-                    .child({
-                        let exporting = self.exporting.is_some();
-                        self.chip(if exporting { "stop export" } else { "export" }, exporting, t)
-                            .id("export")
-                            .tooltip(tip(
-                                "export audio",
-                                Some(mod_key!("-e")),
-                                Some("render the whole song to a file with the current settings: wav, flac, mp3, m4a (aac), ogg (vorbis) or opus, chosen by the name's extension, with the default and qualities under settings"),
-                            ))
-                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.export_audio(cx)))
-                    })
-                    .children(self.video_chip(t, cx)),
+                    )),
             );
         }
+
+        info = info.child(section("export", t)).child(
+            div()
+                .flex()
+                .flex_wrap()
+                .flex_none()
+                .gap(px(2.))
+                .child({
+                    let exporting = self.exporting.is_some();
+                    self.chip(if exporting { "stop export" } else { "export" }, exporting, t)
+                        .id("export")
+                        .tooltip(tip(
+                            "export audio",
+                            Some(mod_key!("-e")),
+                            Some("render the song to a file with the current settings, whole or only some of its channels, or each channel to a file of its own; again to stop"),
+                        ))
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.export_audio(cx)))
+                })
+                .children(self.video_chip(t, cx)),
+        );
 
         if !track.warnings.is_empty() {
             info = info

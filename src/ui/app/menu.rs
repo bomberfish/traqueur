@@ -46,9 +46,7 @@ pub(super) enum MenuCmd {
     UnmuteAll,
     Audition(usize),
     PlayFrom { order: i32, row: i32 },
-    #[cfg(not(target_family = "wasm"))]
     ExportAudio,
-    #[cfg(not(target_family = "wasm"))]
     ExportVideo,
     /// Open an entry of the recent list, or take it (or all) off it.
     OpenRecent(PathBuf),
@@ -210,9 +208,7 @@ impl Traqueur {
                     self.toggle_play(cx);
                 }
             }
-            #[cfg(not(target_family = "wasm"))]
             MenuCmd::ExportAudio => self.export_audio(cx),
-            #[cfg(not(target_family = "wasm"))]
             MenuCmd::ExportVideo => self.export_video(cx),
             MenuCmd::OpenRecent(path) => self.add_paths(vec![path], true, cx),
             MenuCmd::ForgetRecent(path) => {
@@ -338,13 +334,10 @@ impl Traqueur {
         if self.current.is_some() {
             items.push(MenuItem::new("Show in Playlist", MenuCmd::ShowInPlaylist));
         }
-        #[cfg(not(target_family = "wasm"))]
-        {
-            items.push(MenuItem::separator());
-            items.push(MenuItem::new("Export Audio...", MenuCmd::ExportAudio).key(mod_key!("-e")));
-            if self.ffmpeg.found() {
-                items.push(MenuItem::new("Export Video...", MenuCmd::ExportVideo).key(mod_key!("-shift-e")));
-            }
+        items.push(MenuItem::separator());
+        items.push(MenuItem::new("Export Audio...", MenuCmd::ExportAudio).key(mod_key!("-e")));
+        if self.can_export_video() {
+            items.push(MenuItem::new("Export Video...", MenuCmd::ExportVideo).key(mod_key!("-shift-e")));
         }
         items
     }

@@ -3,11 +3,10 @@
 //! sound is in place: RIFF INFO and ID3v2 for WAV, Vorbis comments for
 //! FLAC, ID3v2 for MP3, and an iTunes `ilst` for M4A.
 
-use std::path::Path;
-
 use lofty::config::WriteOptions;
 use lofty::id3::v2::Id3v2Tag;
 use lofty::iff::wav::RiffInfoList;
+use lofty::io::FileLike;
 use lofty::mp4::{Atom, AtomData, AtomIdent, Ilst};
 use lofty::ogg::tag::VorbisComments;
 use lofty::tag::{ItemKey, Tag, TagExt, TagType};
@@ -93,25 +92,33 @@ fn id3v2(metadata: &Metadata) -> Id3v2Tag {
     tag
 }
 
+/// Writes one tag. lofty looks at the file from where it is to see what
+/// kind it is, which has to be the start.
+fn save<F: FileLike>(tag: &impl TagExt, file: &mut F) -> Result<(), Error> {
+    file.rewind()?;
+    tag.save_to(file, WriteOptions::default()).map_err(|error| Error::Tags(error.to_string()))
+}
+
 /// Writes the tags into a finished file.
-pub(super) fn write(path: &Path, kind: Kind, metadata: &Metadata, finished: &Finished) -> Result<(), Error> {
-    let failed = |error: lofty::error::FileEncodingError| Error::Tags(error.to_string());
-    let options = WriteOptions::default();
+pub(super) fn write<F>(file: &mut F, kind: Kind, metadata: &Metadata, finished: &Finished) -> Result<(), Error>
+where
+    F: FileLike,
+{
     match kind {
         Kind::Wav => {
             // RIFF INFO is what Windows and most editors read, but it has
             // only a few fixed fields; the ID3v2 chunk carries everything.
-            RiffInfoList::from(generic(TagType::RiffInfo, metadata)).save_to_path(path, options).map_err(failed)?;
-            id3v2(metadata).save_to_path(path, options).map_err(failed)?;
+            save(&RiffInfoList::from(generic(TagType::RiffInfo, metadata)), file)?;
+            save(&id3v2(metadata), file)?;
         }
-        Kind::Mp3 => id3v2(metadata).save_to_path(path, options).map_err(failed)?,
+        Kind::Mp3 => save(&id3v2(metadata), file)?,
         Kind::Flac => {
             let mut tag = VorbisComments::default();
             tag.set_vendor(String::from("piste"));
             for (key, value) in vorbis_comments(metadata) {
                 tag.push(key, value);
             }
-            tag.save_to_path(path, options).map_err(failed)?;
+            save(&tag, file)?;
         }
         Kind::Aac => {
             let mut tag = Ilst::from(generic(TagType::Mp4Ilst, metadata));
@@ -129,7 +136,7 @@ pub(super) fn write(path: &Path, kind: Kind, metadata: &Metadata, finished: &Fin
                 value.push_str(&" 00000000".repeat(8));
                 freeform("iTunSMPB", value);
             }
-            tag.save_to_path(path, options).map_err(failed)?;
+            save(&tag, file)?;
         }
         // Written by the encoder with the stream's headers.
         Kind::Vorbis | Kind::Opus => {}

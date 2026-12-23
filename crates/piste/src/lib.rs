@@ -10,7 +10,7 @@
 #[doc = include_str!("../README.md")]
 pub struct Readme;
 
-#[cfg(feature = "export")]
+#[cfg(feature = "export-pure")]
 pub mod export;
 pub mod load;
 pub mod mixer;

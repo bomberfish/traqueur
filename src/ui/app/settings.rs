@@ -3,7 +3,7 @@
 use gpui::MouseButton;
 
 use super::*;
-use crate::config::{AUTOMIX_BARS, Config, ContextMenus, ExportFormat};
+use crate::config::{AUTOMIX_BARS, Config, ContextMenus};
 use crate::audio::{Amiga, Interpolation};
 use crate::ui::tip::tip;
 
@@ -164,37 +164,48 @@ impl Traqueur {
             );
         }
 
-        // Video export, where there can be an ffmpeg to do it.
-        #[cfg(not(target_family = "wasm"))]
+        // Video export, and the ffmpeg that does it outside a browser.
         let video = {
+            #[cfg(not(target_family = "wasm"))]
             use super::video::Ffmpeg;
             use crate::config::{VideoCodec, VideoQuality};
             let video = &config.video;
 
-            let automatic = video.ffmpeg.is_empty();
-            let (found, found_color): (String, _) = match &self.ffmpeg {
-                Ffmpeg::Looking => ("looking...".into(), t.fg_faint),
-                Ffmpeg::Found(path, version) => (
-                    format!("{} at {}", version.as_deref().unwrap_or("ffmpeg"), path.display()),
-                    t.fg_dim,
-                ),
-                Ffmpeg::Missing if automatic => ("not found: install FFmpeg, or choose its executable".into(), t.red),
-                Ffmpeg::Missing => (format!("not usable: {}", video.ffmpeg), t.red),
+            #[cfg(not(target_family = "wasm"))]
+            let ffmpeg = {
+                let automatic = video.ffmpeg.is_empty();
+                let (found, found_color): (String, _) = match &self.ffmpeg {
+                    Ffmpeg::Looking => ("looking...".into(), t.fg_faint),
+                    Ffmpeg::Found(path, version) => (
+                        format!("{} at {}", version.as_deref().unwrap_or("ffmpeg"), path.display()),
+                        t.fg_dim,
+                    ),
+                    Ffmpeg::Missing if automatic => ("not found: install FFmpeg, or choose its executable".into(), t.red),
+                    Ffmpeg::Missing => (format!("not usable: {}", video.ffmpeg), t.red),
+                };
+                let ffmpeg = chips()
+                    .child(
+                        self.chip("automatic", automatic, t)
+                            .id("ffmpeg automatic")
+                            .tooltip(tip("ffmpeg", None, Some("use the ffmpeg next to traqueur, else the first on the PATH")))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.set_ffmpeg(String::new(), cx)),
+                            ),
+                    )
+                    .child(
+                        self.chip("choose...", !automatic, t)
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.choose_ffmpeg(cx))),
+                    );
+                vec![
+                    line("ffmpeg", t).child(ffmpeg),
+                    line("", t).child(
+                        div().flex_1().min_w_0().truncate().whitespace_nowrap().text_color(found_color).child(found),
+                    ),
+                ]
             };
-            let ffmpeg = chips()
-                .child(
-                    self.chip("automatic", automatic, t)
-                        .id("ffmpeg automatic")
-                        .tooltip(tip("ffmpeg", None, Some("use the ffmpeg next to traqueur, else the first on the PATH")))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| this.set_ffmpeg(String::new(), cx)),
-                        ),
-                )
-                .child(
-                    self.chip("choose...", !automatic, t)
-                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.choose_ffmpeg(cx))),
-                );
+            #[cfg(target_family = "wasm")]
+            let ffmpeg: Vec<Div> = Vec::new();
 
             let mut sizes = chips();
             for (width, height, label) in [(1280, 720, "720p"), (1920, 1080, "1080p"), (3840, 2160, "2160p")] {
@@ -219,13 +230,16 @@ impl Traqueur {
 
             let mut codecs = chips();
             for codec in VideoCodec::ALL {
+                let can = self.can_encode_video(codec);
                 codecs = codecs.child(
                     self.chip(codec.label(), video.codec == codec, t)
                         .id(codec.label())
+                        .when(!can, |chip| chip.opacity(0.4))
                         .tooltip(tip(
                             "codec",
                             None,
                             Some(match codec {
+                                _ if !can => "this browser cannot encode it",
                                 VideoCodec::H264 => "h.264 in mp4: plays everywhere",
                                 VideoCodec::Hevc => "hevc (h.265) in mp4: smaller files, for newer players",
                                 VideoCodec::Prores => "prores 422 in mov: large files, for editing",
@@ -250,99 +264,11 @@ impl Traqueur {
                 ));
             }
 
-            vec![
-                section("video", t),
-                line("ffmpeg", t).child(ffmpeg),
-                line("", t).child(
-                    div().flex_1().min_w_0().truncate().whitespace_nowrap().text_color(found_color).child(found),
-                ),
-                line("size", t).child(sizes),
-                line("codec", t).child(codecs),
-            ]
+            let mut lines = vec![section("video", t)];
+            lines.extend(ffmpeg);
+            lines.extend([line("size", t).child(sizes), line("codec", t).child(codecs)]);
+            lines
         };
-        #[cfg(target_family = "wasm")]
-        let video: Vec<Div> = Vec::new();
-        let mut formats = chips();
-        for format in ExportFormat::ALL {
-            formats = formats.child(
-                self.chip(format.label(), config.export.format == format, t)
-                    .id(format.label())
-                    .tooltip(tip(
-                        "export format",
-                        None,
-                        Some("the format the export dialog suggests; a name ending .wav .flac .mp3 .m4a .ogg or .opus picks that format instead"),
-                    ))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.cfg.config.export.format = format;
-                            this.config_changed(cx);
-                        }),
-                    ),
-            );
-        }
-
-        // The quality choices for the format chosen above: a few chips,
-        // each setting the config to one value.
-        let export = &config.export;
-        let choice = |label: &'static str, active: bool, t: &Theme, cx: &mut Context<Self>, apply: fn(&mut Config)| {
-            self.chip(label, active, t).id(label).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    apply(&mut this.cfg.config);
-                    this.config_changed(cx);
-                }),
-            )
-        };
-        let mut quality = chips();
-        match export.format {
-            ExportFormat::Wav | ExportFormat::Flac => {
-                quality = quality
-                    .child(choice("16-bit", export.bits < 24, t, cx, |config| config.export.bits = 16))
-                    .child(choice("24-bit", export.bits >= 24, t, cx, |config| config.export.bits = 24));
-                if export.format == ExportFormat::Flac {
-                    let level = export.flac_level.min(8).to_string();
-                    quality = quality.child(stepper("level", level, t, cx, |config, delta| {
-                        config.export.flac_level = (config.export.flac_level as i32 + delta as i32).clamp(0, 8) as u8;
-                    }));
-                }
-            }
-            ExportFormat::Mp3 => {
-                let mp3 = export.mp3.trim().to_ascii_lowercase();
-                quality = quality
-                    .child(choice("v0", mp3 == "v0", t, cx, |config| config.export.mp3 = "v0".into()))
-                    .child(choice("v2", mp3 == "v2", t, cx, |config| config.export.mp3 = "v2".into()))
-                    .child(choice("v4", mp3 == "v4", t, cx, |config| config.export.mp3 = "v4".into()))
-                    .child(choice("192k", mp3 == "192", t, cx, |config| config.export.mp3 = "192".into()))
-                    .child(choice("256k", mp3 == "256", t, cx, |config| config.export.mp3 = "256".into()))
-                    .child(choice("320k", mp3 == "320", t, cx, |config| config.export.mp3 = "320".into()));
-            }
-            ExportFormat::Aac => {
-                let kbps = export.aac_kbps;
-                quality = quality
-                    .child(choice("128k", kbps == 128, t, cx, |config| config.export.aac_kbps = 128))
-                    .child(choice("192k", kbps == 192, t, cx, |config| config.export.aac_kbps = 192))
-                    .child(choice("256k", kbps == 256, t, cx, |config| config.export.aac_kbps = 256))
-                    .child(choice("320k", kbps == 320, t, cx, |config| config.export.aac_kbps = 320));
-            }
-            ExportFormat::Vorbis => {
-                let q = export.vorbis_quality;
-                quality = quality
-                    .child(choice("q4", q == 4.0, t, cx, |config| config.export.vorbis_quality = 4.0))
-                    .child(choice("q6", q == 6.0, t, cx, |config| config.export.vorbis_quality = 6.0))
-                    .child(choice("q8", q == 8.0, t, cx, |config| config.export.vorbis_quality = 8.0))
-                    .child(choice("q10", q == 10.0, t, cx, |config| config.export.vorbis_quality = 10.0));
-            }
-            ExportFormat::Opus => {
-                let kbps = export.opus_kbps;
-                quality = quality
-                    .child(choice("96k", kbps == 96, t, cx, |config| config.export.opus_kbps = 96))
-                    .child(choice("128k", kbps == 128, t, cx, |config| config.export.opus_kbps = 128))
-                    .child(choice("160k", kbps == 160, t, cx, |config| config.export.opus_kbps = 160))
-                    .child(choice("256k", kbps == 256, t, cx, |config| config.export.opus_kbps = 256));
-            }
-        }
-
         let panel = div()
             .flex()
             .flex_col()
@@ -509,16 +435,11 @@ impl Traqueur {
                         },
                     )),
             );
-        // The browser build cannot export.
-        let panel = if cfg!(target_family = "wasm") {
-            panel
-        } else {
-            panel
-                .child(section("export", t))
-                .child(line("format", t).child(formats))
-                .child(line("quality", t).child(quality))
-        };
-        let panel = panel.children(video);
+        let panel = panel
+            .child(section("export", t))
+            .child(line("format", t).child(self.export_formats(t, cx)))
+            .child(line("quality", t).child(self.export_quality(t, cx)))
+            .children(video);
         // A browser page's files do not outlive it, and it has no
         // config.toml to open.
         let panel = if cfg!(target_family = "wasm") {
