@@ -50,7 +50,7 @@ The same API goes as deep as an app wants; traqueur has no other.
 bytes ─► load::unpack ─► load::<format> ─► Module ─► Song::new ─► Song ─► Player ─► f32 frames
          (PP20, XPK,     (one loader per   (one data   (checks       (shared,    (sequencer,
           MMCMP, UMX,     file format)      model)      invariants,   immutable)  effects,
-          gzip, Ice)                                    prepares                  voices, mixer)
+          gzip, Ice, AC1D)                              prepares                  voices, mixer)
                                                         samples)
 ```
 

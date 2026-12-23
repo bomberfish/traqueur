@@ -19,7 +19,7 @@ use crate::module::{
 /// Finetune-0 periods for C-2 to B-8 in the unified note numbering: the
 /// ProTracker table (third to fifth row) extended by two octaves below
 /// and above.
-const PERIODS: [u16; 84] = [
+pub(super) const PERIODS: [u16; 84] = [
     3424, 3232, 3048, 2880, 2712, 2560, 2416, 2280, 2152, 2032, 1920, 1812, //
     1712, 1616, 1524, 1440, 1356, 1280, 1208, 1140, 1076, 1016, 960, 907, //
     856, 808, 762, 720, 678, 640, 604, 570, 538, 508, 480, 453, //
@@ -30,9 +30,9 @@ const PERIODS: [u16; 84] = [
 ];
 
 /// The note of the first entry of [`PERIODS`].
-const FIRST_NOTE: usize = 25;
+pub(super) const FIRST_NOTE: usize = 25;
 /// Notes a real Amiga can play: periods 856 to 113.
-const AMIGA_NOTES: core::ops::RangeInclusive<u8> = 49..=84;
+pub(super) const AMIGA_NOTES: core::ops::RangeInclusive<u8> = 49..=84;
 
 /// `round(8363 * 2^(finetune / 96))`, indexed by the finetune nibble
 /// (0..=7, then -8..=-1).

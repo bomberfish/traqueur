@@ -183,7 +183,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## libxmp
 
-<https://github.com/libxmp/libxmp>: the Pack-Ice unpacker (`src/load/unpack/ice.rs`) closely follows its depacker, by Alice Rowan.
+<https://github.com/libxmp/libxmp>: the Pack-Ice unpacker (`src/load/unpack/ice.rs`) closely follows its depacker, by Alice Rowan. The AC1D unpacker (`src/load/unpack/ac1d.rs`) was written from the format as its ProWizard sources, by Asle and Claudio Matsuoka, read it.
 
 ```text
 Copyright (C) 2024-2025 Alice Rowan <petrifiedrowan@gmail.com>
