@@ -2315,6 +2315,7 @@ impl Render for Traqueur {
         if let Some(panel) = self.render_export_panel(&t, cx) {
             root = root.child(panel);
         }
+        root = root.children(self.render_window_edges(window));
         if let Some(menu) = self.render_context_menu(&t, cx) {
             root = root.child(menu);
         }

@@ -2,8 +2,8 @@
 //! the waveform seek bar, the status bar and the key reference.
 
 use gpui::{
-    Bounds, Div, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollEvent,
-    WindowControlArea, canvas, fill, point, size,
+    Bounds, CursorStyle, Decorations, Div, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point,
+    ResizeEdge, ScrollEvent, WindowControlArea, canvas, fill, point, size,
 };
 
 use super::*;
@@ -72,13 +72,19 @@ impl Traqueur {
             // Doubles as the window title bar. Buttons in it occlude it, so
             // pressing them never drags or zooms the window.
             .window_control_area(WindowControlArea::Drag)
-            .when(cfg!(target_os = "macos"), |d| {
+            // Windows drags by the area above; macOS and Linux have to be asked.
+            .when(cfg!(any(target_os = "macos", target_os = "linux")), |d| {
                 d.on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, event: &MouseDownEvent, window, _| {
                         if event.click_count == 2 {
                             this.bar_drag = false;
-                            window.titlebar_double_click();
+                            // GPUI's does nothing outside macOS.
+                            if cfg!(target_os = "macos") {
+                                window.titlebar_double_click();
+                            } else {
+                                window.zoom_window();
+                            }
                         } else {
                             this.bar_drag = true;
                         }
@@ -494,6 +500,44 @@ impl Traqueur {
             }
             self.wake(cx);
         }
+    }
+
+    // ---- window edges ----------------------------------------------------------
+
+    /// Strips along the window's edges that resize it, on Linux where the
+    /// desktop draws no frame to do it with (GNOME on Wayland).
+    pub(super) fn render_window_edges(&self, window: &Window) -> Vec<Div> {
+        const EDGE: Pixels = px(4.);
+        const CORNER: Pixels = px(8.);
+
+        let Decorations::Client { tiling } = window.window_decorations() else { return Vec::new() };
+        if !cfg!(target_os = "linux") || window.is_maximized() || window.is_fullscreen() {
+            return Vec::new();
+        }
+        let strip = |edge: ResizeEdge, cursor: CursorStyle| {
+            div()
+                .absolute()
+                .cursor(cursor)
+                // What is underneath can still be scrolled.
+                .block_mouse_except_scroll()
+                .on_mouse_down(MouseButton::Left, move |_, window, _| window.start_window_resize(edge))
+        };
+        let (top, bottom, left, right) = (!tiling.top, !tiling.bottom, !tiling.left, !tiling.right);
+        let (rising, falling) = (CursorStyle::ResizeUpRightDownLeft, CursorStyle::ResizeUpLeftDownRight);
+        // The corners last, over the ends of the sides.
+        [
+            (top, strip(ResizeEdge::Top, CursorStyle::ResizeUpDown).top_0().left_0().w_full().h(EDGE)),
+            (bottom, strip(ResizeEdge::Bottom, CursorStyle::ResizeUpDown).bottom_0().left_0().w_full().h(EDGE)),
+            (left, strip(ResizeEdge::Left, CursorStyle::ResizeLeftRight).top_0().left_0().h_full().w(EDGE)),
+            (right, strip(ResizeEdge::Right, CursorStyle::ResizeLeftRight).top_0().right_0().h_full().w(EDGE)),
+            (top && left, strip(ResizeEdge::TopLeft, falling).top_0().left_0().size(CORNER)),
+            (top && right, strip(ResizeEdge::TopRight, rising).top_0().right_0().size(CORNER)),
+            (bottom && left, strip(ResizeEdge::BottomLeft, rising).bottom_0().left_0().size(CORNER)),
+            (bottom && right, strip(ResizeEdge::BottomRight, falling).bottom_0().right_0().size(CORNER)),
+        ]
+        .into_iter()
+        .filter_map(|(free, strip)| free.then_some(strip))
+        .collect()
     }
 
     // ---- status bar ------------------------------------------------------------
