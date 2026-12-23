@@ -420,14 +420,23 @@ MMD1 7 (2), MMD2 8 (2), Oktalyzer 8 (3) and SoundFX 8 (1). All eight Digi
 Booster songs agree too, once their eight channels are added up into Paula's
 four.
 
-What that found:
+That hears when a note sounds and how loud it is, not how high. So the periods
+and volumes UADE's routines write to Paula are also compared with piste's, on
+every tick, for songs on four channels. SoundFX was the first: of 113 songs, 44
+had wrong pitches in their first 45 seconds. Its effects now run as its own two
+replay routines have them (`player/soundfx.rs`), and all 778,000 ticks agree in
+pitch and in volume. Its arpeggio turns back by way of the base note, a slide by
+semitones moves from the tick after the one that asks for it, the lowest notes
+go on below ProTracker's, and SoundFX 2.0 (MultiMedia Sound) has commands of its
+own, where it was played by 1.x's.
+
+What the rest found:
 
 - ticks. Each of these formats now lasts what its player sets the Amiga to,
   where they were whole frames of a rounded tempo;
 - OctaMED's hold and decay, which its player counts itself, and command `08`;
 - in its five to eight channel mode, instrument volumes are not read, and two
   channels have one volume;
-- a SoundFX slide took the volume of a command for its speed;
 - Ultimate Soundtracker 1.8 to 2.0 was told by its sample names having no disk
   names, where it always wrote them (libopenmpt has the test the same wrong way
   round, under a comment that has it right). In `1db121fd` effect 1 is thus an
@@ -436,11 +445,17 @@ What that found:
 
 Where the two still differ, and piste is left as it is:
 
+- in Soundtracker's songs an arpeggio's last note sounds on until the next row
+  with a note or an effect. UADE goes back to the base note on the next row, as
+  later trackers did; none of the five Soundtracker routines at hand (Ultimate
+  Soundtracker's, D.O.C.'s VI and IX, 2.2 and 2.4) writes a pitch there;
 - UADE plays StarTrekker's synthetic instruments with Audio Sculpture's
   routine. Its levels differ, and it starts `426f418a` past an `F00`;
 - it runs Ultimate Soundtracker 1.0 to 1.21 songs off the timer at 121 beats
   a minute, where they were played on the screen's 50 Hz. At its tempo, the
   three songs tried are the same throughout;
+- Oktalyzer's three arpeggios are played as ProTracker's one, which is wrong in
+  piste: UADE plays `B05` as five semitones up on every fourth tick;
 - Oktalyzer's and OctaMED's 5-8 channel ticks differ by 0.01% and 0.15%, the
   latter because UADE mixes at the higher of the player's two rates.
 

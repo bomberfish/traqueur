@@ -194,11 +194,6 @@ const PERIODS: [u16; 84] = [
 /// The note of the first entry of [`PERIODS`].
 const FIRST_NOTE: usize = 25;
 
-/// The period of `note` at finetune 0, if the table reaches it.
-pub(crate) fn note_period(note: u8) -> Option<u16> {
-    PERIODS.get((note as usize).checked_sub(FIRST_NOTE)?).copied()
-}
-
 /// The note whose period is nearest to `period`; 0 for no note.
 pub(crate) fn period_to_note(period: u16) -> u8 {
     if period == 0 || period == 0xFFF {
@@ -796,8 +791,6 @@ mod tests {
         assert_eq!(period_to_note(856), 49);
         assert_eq!(period_to_note(428), 61);
         assert_eq!(period_to_note(0), 0);
-        assert_eq!(note_period(61), Some(428));
-        assert_eq!(note_period(1), None);
     }
 
     #[test]

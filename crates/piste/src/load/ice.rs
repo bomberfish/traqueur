@@ -124,6 +124,8 @@ pub fn load(data: &[u8]) -> Result<Module> {
     }
     module.patterns = patterns;
     module.samples = samples;
+    // Slides stop at the lowest and highest notes, as in every Soundtracker.
+    module.amiga_limits = true;
     // No mixing level in the file: as with MOD, fewer channels play louder.
     module.mix_volume = (256 / module.channels.max(1)).clamp(32, 128) as u8;
     Ok(module)

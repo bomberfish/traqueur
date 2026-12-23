@@ -19,6 +19,7 @@ mod polytracker;
 mod protracker;
 mod screamtracker;
 mod screamtracker2;
+mod soundfx;
 mod synth;
 mod ultratracker;
 mod unis669;
@@ -87,6 +88,7 @@ struct MedHold {
 #[derive(Clone, Default)]
 struct Channel {
     med: MedHold,
+    soundfx: soundfx::State,
     /// The cell on the current row and its decoded effect.
     cell: Cell,
     fx: Fx,
@@ -1721,6 +1723,11 @@ impl Player {
             }
             if module.med_clock == Some(MedClock::EightChannel) {
                 self.med_pairs();
+            }
+        }
+        if soundfx::made(module) {
+            for channel in 0..self.channels.len() {
+                self.soundfx_tick(module, channel);
             }
         }
         self.update_voices(&song);
@@ -4954,8 +4961,6 @@ mod tests {
         assert_eq!(notes(Arpeggio::Held, Format::S3m), [61, 65, 68, 61, 65, 68, 68]);
         assert_eq!(notes(Arpeggio::HeldFromSecond, Format::It), [68, 61, 65, 68, 61, 65, 65]);
         assert_eq!(notes(Arpeggio::HeldFromSecond, Format::Mod), [68, 61, 65, 68, 61, 65, 65]);
-        // SoundFX: base ticks leave the pitch where it was.
-        assert_eq!(notes(Arpeggio::HeldSoundFx, Format::Mod), [61, 65, 68, 68, 65, 65, 65]);
     }
 
     #[test]

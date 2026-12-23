@@ -3,17 +3,20 @@
 //! Amiga tracker with four channels and its own small effect set.
 //!
 //! The file starts with the samples' lengths; the signature follows them.
-//! SoundFX's effects are rewritten into ProTracker's, by whose rules the
-//! song plays: its "slide by so many semitones at such a speed" becomes a
-//! portamento on the first row and a tone portamento to the target note
-//! on the rows after, and its relative volume effects become set-volume
-//! effects, as in libopenmpt.
+//! Effects ProTracker has too are written as its own, and the relative
+//! volumes as plain ones; those it has not have numbers of their own. How
+//! they all play is in the player's `soundfx` module. The two versions'
+//! commands are not the same: 3 and 4 switch the filter in 1.x, where 2.0
+//! has a vibrato on 4, volumes on `C` and speeds on `F`.
 
 use crate::load::amigakit::{
-    Cursor, Event, FINETUNE_HZ, Fx, amiga_panning, clip_loop, finetune, mod_entry, note_period, padded_text, vol,
+    Cursor, Event, FINETUNE_HZ, Fx, amiga_panning, clip_loop, finetune, mod_entry, padded_text,
 };
 use crate::load::reader::{LoadError, Pcm, Result};
-use crate::module::{Format, Loop, LoopKind, Module, ORDER_END, Pattern, Sample};
+use crate::module::{
+    EFFECT_SOUNDFX_STEP_DOWN, EFFECT_SOUNDFX_STEP_UP, EFFECT_SOUNDFX_SWING, Format, Loop, LoopKind, Module, ORDER_END,
+    Pattern, Sample,
+};
 
 const ROWS: usize = 64;
 const MAX_SAMPLE_BYTES: u32 = 131072;
@@ -28,15 +31,6 @@ struct Header {
     /// In bytes, unlike the loop's length.
     loop_start: u16,
     loop_length: u16,
-}
-
-/// The fastest a slide between two notes may go without overshooting in
-/// the five ticks a row slides for; 0 if the notes are out of range.
-fn clamp_slide(rate: u8, low_note: u8, high_note: u8) -> u8 {
-    match (note_period(low_note), note_period(high_note)) {
-        (Some(low), Some(high)) if low_note < high_note => rate.min(((low - high) / 5) as u8),
-        _ => 0,
-    }
 }
 
 /// Where the signature is, and how many samples the file has.
@@ -110,106 +104,84 @@ pub fn load(data: &[u8]) -> Result<Module> {
 
     // A sample's default volume, for the relative volume effects.
     let default_volume = |instrument: u8| (instrument as usize).checked_sub(1).and_then(|index| headers.get(index)).map_or(64, |header| header.volume);
-    // Per channel: the last note played, and the semitone slide under way.
-    let (mut last_note, mut slide_to, mut slide_rate) = ([0u8; 4], [0u8; 4], [0u8; 4]);
+    let later = sample_count == 31;
+    // Per channel, whether a slide by semitones is under way, which in 1.x
+    // keeps off the filter's commands until the next note.
+    let mut sliding = [false; 4];
     let mut version = 0;
     let mut patterns = Vec::with_capacity(pattern_count);
     for _ in 0..pattern_count {
-        let mut events = vec![Event::default(); ROWS * 4];
-        for (index, slot) in events.iter_mut().enumerate() {
+        let mut cells = Vec::with_capacity(ROWS * 4);
+        for index in 0..ROWS * 4 {
             let channel = index % 4;
             let mut raw = file.array::<4>();
-            let mut m = Event::default();
             if raw[0] == 0xFF {
-                last_note[channel] = 0;
-                slide_rate[channel] = 0;
                 if fix_breaks && raw[1] == 0xFC {
                     raw[1] = 0xFE;
                 }
+                let mut m = Event::default();
                 match raw[1] {
                     // Stop the note.
                     0xFE => {
+                        sliding[channel] = false;
                         m.set_fx(Fx::Volume, 0);
-                        *slot = m;
-                        continue;
                     }
-                    // Nothing.
-                    0xFD => continue,
                     // Pattern break.
                     0xFC => {
-                        m.set_fx(Fx::Break, 0);
                         version = 9;
-                        *slot = m;
-                        continue;
+                        m.set_fx(Fx::Break, 0);
                     }
+                    // Nothing.
                     _ => {}
                 }
+                cells.push(m.to_mod());
+                continue;
             }
 
-            let (entry, command, param) = mod_entry(raw);
-            m = entry;
+            let (mut m, command, param) = mod_entry(raw);
             if m.note != 0 {
-                last_note[channel] = m.note;
-                slide_rate[channel] = 0;
+                sliding[channel] = false;
                 if m.note < 49 {
                     version = version.max(8);
                 }
             }
-            if command != 0 || param != 0 {
-                m.param = param;
-                let sliding = slide_rate[channel] != 0;
-                match command {
-                    0x1 if !sliding => m.fx = Fx::Arpeggio,
-                    // Portamento, as in Ultimate Soundtracker.
-                    0x2 if !sliding && param & 0xF0 != 0 => m.set_fx(Fx::PortaDown, param >> 4),
-                    0x2 if !sliding && param & 0x0F != 0 => m.set_fx(Fx::PortaUp, param & 0x0F),
-                    // The filter on and off; a slide under way comes first.
-                    0x3 if !sliding => m.set_fx(Fx::ModEx, 0x00),
-                    0x4 if !sliding => m.set_fx(Fx::ModEx, 0x01),
-                    // Louder or quieter than the sample's own volume. Beside
-                    // a slide under way, the volume column takes it.
-                    0x5 | 0x6 if m.instrument != 0 => {
-                        let volume = default_volume(m.instrument);
-                        let volume = if command == 0x5 { volume.wrapping_add(param).min(0x3F) } else { volume.saturating_sub(param) };
-                        if sliding {
-                            m.set_volume_column(vol::VOLUME, volume);
-                        } else {
-                            m.set_fx(Fx::Volume, volume);
-                        }
-                    }
-                    // Slide down or up x semitones at speed y.
-                    0x7 => {
-                        slide_to[channel] = last_note[channel].wrapping_sub(param >> 4);
-                        slide_rate[channel] = param & 0x0F;
-                        m.set_fx(Fx::PortaDown, clamp_slide(slide_rate[channel], slide_to[channel], last_note[channel]));
-                    }
-                    0x8 => {
-                        slide_to[channel] = last_note[channel].wrapping_add(param >> 4);
-                        slide_rate[channel] = param & 0x0F;
-                        m.set_fx(Fx::PortaUp, clamp_slide(slide_rate[channel], last_note[channel], slide_to[channel]));
-                    }
-                    // 9 is an automatic slide, known from version 1.8 on.
-                    0x9 => version = version.max(8),
-                    _ => {}
+            // What ProTracker has no like of, by a number of its own.
+            let mut own = None;
+            match command {
+                0x1 => m.set_fx(Fx::Arpeggio, param),
+                // Portamento, as in Ultimate Soundtracker.
+                0x2 if param & 0xF0 != 0 => m.set_fx(Fx::PortaDown, param >> 4),
+                0x2 if param & 0x0F != 0 => m.set_fx(Fx::PortaUp, param & 0x0F),
+                // The filter on and off.
+                0x3 if !later && !sliding[channel] => m.set_fx(Fx::ModEx, 0x00),
+                0x4 if !later && !sliding[channel] => m.set_fx(Fx::ModEx, 0x01),
+                0x4 if later => m.set_fx(Fx::Vibrato, param),
+                // Louder or quieter than the sample's own volume.
+                0x5 if m.instrument != 0 => {
+                    m.set_fx(Fx::Volume, default_volume(m.instrument).saturating_add(param).min(64));
                 }
-            }
-
-            // A slide under way carries on as a glide to its target note.
-            if m.fx == Fx::None && slide_rate[channel] != 0 {
-                if slide_to[channel] != 0 {
-                    last_note[channel] = slide_to[channel];
-                    m.note = if slide_to[channel] <= 120 { slide_to[channel] } else { 0 };
-                    m.param = slide_rate[channel];
-                    slide_to[channel] = 0;
-                } else {
-                    // The speed stays, whatever the row's own command says.
-                    m.param = 0;
+                0x6 if m.instrument != 0 => {
+                    m.set_fx(Fx::Volume, default_volume(m.instrument).saturating_sub(param));
                 }
-                m.fx = Fx::TonePorta;
+                0x7 | 0x8 => {
+                    sliding[channel] = true;
+                    own = Some(if command == 0x7 { EFFECT_SOUNDFX_STEP_DOWN } else { EFFECT_SOUNDFX_STEP_UP });
+                }
+                0x9 if !later => {
+                    version = version.max(8);
+                    own = Some(EFFECT_SOUNDFX_SWING);
+                }
+                0xC if later => m.set_fx(Fx::Volume, param.min(64)),
+                0xF if later => m.set_fx(Fx::Speed, (param & 0x1F).max(1)),
+                _ => {}
             }
-            *slot = m;
+            let mut cell = m.to_mod();
+            if let Some(effect) = own {
+                (cell.effect, cell.param) = (effect, param);
+            }
+            cells.push(cell);
         }
-        patterns.push(Pattern { rows: ROWS, cells: events.into_iter().map(Event::to_mod).collect() });
+        patterns.push(Pattern { rows: ROWS, cells });
     }
 
     let mut samples = Vec::with_capacity(sample_count);
@@ -253,8 +225,6 @@ pub fn load(data: &[u8]) -> Result<Module> {
         module.type_name = "sfx2".to_string();
         module.format_name = "SoundFX 2.0 / MultiMedia Sound".to_string();
     }
-    // An arpeggio plays its notes outright, in an order of its own.
-    module.arpeggio = crate::module::Arpeggio::HeldSoundFx;
     // A pattern loop waits for any other channel's to finish.
     module.one_loop_at_a_time = true;
     module.channels = 4;
@@ -312,18 +282,20 @@ mod tests {
     }
 
     #[test]
-    fn a_volume_command_leaves_the_slide_at_its_speed() {
-        let mut file = tiny(15);
-        // A note sliding up two semitones at speed 1, then two rows on a
-        // quieter volume.
-        let patterns = 530 + 130;
-        for (row, event) in [[0x01, 0xAC, 0x18, 0x21], [0; 4], [0, 0, 0x16, 0x0A]].into_iter().enumerate() {
-            file[patterns + row * 16..][..4].copy_from_slice(&event);
-        }
-        let module = load(&file).unwrap();
-        let cell = |row: usize| module.patterns[0].cells[row * 4];
-        assert_eq!((cell(1).effect, cell(1).param), (3, 1));
-        assert_eq!((cell(2).effect, cell(2).param), (3, 0));
+    fn the_two_versions_have_different_commands() {
+        let with = |samples: usize, event: [u8; 4]| {
+            let mut file = tiny(samples);
+            let patterns = samples * 34 + 20 + 130 + if samples == 31 { 4 } else { 0 };
+            file[patterns..][..4].copy_from_slice(&event);
+            let cell = load(&file).unwrap().patterns[0].cells[0];
+            (cell.effect, cell.param)
+        };
+        assert_eq!((with(15, [1, 0xAC, 0x14, 0x48]), with(31, [1, 0xAC, 0x14, 0x48])), ((14, 1), (4, 0x48)));
+        assert_eq!((with(15, [1, 0xAC, 0x13, 0]), with(31, [1, 0xAC, 0x13, 0])), ((14, 0), (0, 0)));
+        assert_eq!((with(15, [1, 0xAC, 0x1F, 3]), with(31, [1, 0xAC, 0x1F, 3])), ((0, 0), (15, 3)));
+        assert_eq!((with(15, [1, 0xAC, 0x19, 0x12]).0, with(31, [1, 0xAC, 0x19, 0x12]).0), (EFFECT_SOUNDFX_SWING, 0));
+        // Louder than the sample's 40, up to 64.
+        assert_eq!(with(15, [1, 0xAC, 0x15, 0x30]), (12, 64));
     }
 
     #[test]
@@ -335,11 +307,10 @@ mod tests {
         assert_eq!(module.samples.len(), 15);
         let pattern = &module.patterns[0];
         assert_eq!((pattern.rows, pattern.cells.len()), (64, 256));
-        // The semitone slide: a portamento now, a glide to D#5 next row,
-        // and the glide continuing after that.
-        assert_eq!((pattern.cells[0].note, pattern.cells[0].effect, pattern.cells[0].param), (61, 1, 2));
-        assert_eq!((pattern.cells[4].note, pattern.cells[4].effect, pattern.cells[4].param), (64, 3, 2));
-        assert_eq!((pattern.cells[8].note, pattern.cells[8].effect, pattern.cells[8].param), (0, 3, 0));
+        // The semitone slide, and nothing written for what it goes on to do.
+        assert_eq!((pattern.cells[0].note, pattern.cells[0].param), (61, 0x32));
+        assert_eq!(pattern.cells[0].effect, EFFECT_SOUNDFX_STEP_UP);
+        assert_eq!((pattern.cells[4].note, pattern.cells[4].effect, pattern.cells[4].param), (0, 0, 0));
         assert_eq!((pattern.cells[1].effect, pattern.cells[1].param), (12, 56));
         assert_eq!((pattern.cells[2].effect, pattern.cells[2].param, pattern.cells[2].vol_cmd), (12, 0, VolCmd::None));
         assert_eq!((pattern.cells[3].effect, pattern.cells[3].param), (2, 3));
@@ -352,7 +323,6 @@ mod tests {
 
         let module = load(&tiny(31)).unwrap();
         assert_eq!((module.type_name.as_str(), module.samples.len()), ("sfx2", 31));
-        assert_eq!(module.arpeggio, crate::module::Arpeggio::HeldSoundFx);
         assert_eq!(module.patterns[0].cells[0].note, 61);
         assert_eq!(module.samples[0].data.len(), 8);
     }

@@ -391,7 +391,11 @@ impl Player {
         if scream && cell.effect == 19 {
             parameter = recall(&mut state.mem_special, parameter);
         }
-        let fx = decode(format, cell.effect, parameter);
+        let fx = if super::soundfx::has_own(module, cell.effect) {
+            Fx::None
+        } else {
+            decode(format, cell.effect, parameter)
+        };
         // Scream Tracker's arpeggio plays over the channel's period without
         // changing it. A row with no effect (or a volume slide, a vibrato or
         // a tone portamento, which work from that period) puts it back; a
@@ -1469,19 +1473,15 @@ impl Player {
     fn held_arpeggio(&mut self, song: &Song, channel: usize, parameter: u8) {
         let module = &song.module;
         let tick = self.tick;
-        let (step, on_base) = match module.arpeggio {
-            Arpeggio::HeldFromSecond => ((tick + 2) % 3, true),
-            Arpeggio::HeldSoundFx => ((if tick > 3 { tick ^ 3 } else { tick }) % 3, false),
-            _ => (tick % 3, true),
+        let step = match module.arpeggio {
+            Arpeggio::HeldFromSecond => (tick + 2) % 3,
+            _ => tick % 3,
         };
         let offset = match step {
             1 => parameter >> 4,
             2 => parameter & 15,
             _ => 0,
         };
-        if offset == 0 && !on_base {
-            return;
-        }
         let state = &self.channels[channel];
         let Some(sample) = module.samples.get(state.sample) else { return };
         let note = state.note.saturating_add(offset).min(120);

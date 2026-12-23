@@ -458,10 +458,6 @@ pub enum Arpeggio {
     /// As `Held`, in the order second, base, first (DigiBooster,
     /// DigiBooster Pro).
     HeldFromSecond,
-    /// As `Held`, but base ticks leave the pitch alone, and from the
-    /// fourth tick on the order runs back: base, first, second, base,
-    /// first, base (SoundFX).
-    HeldSoundFx,
 }
 
 /// How a vibrato moves under Impulse Tracker's effects, in a format that
@@ -822,6 +818,16 @@ pub struct OrpheusEnvelope {
 /// after it, until an instrument number, are held for the low digit's ticks
 /// and then lose the high digit of volume a tick.
 pub const EFFECT_HOLD: u8 = 52;
+/// SoundFX's commands `7` and `8`: from the next tick on, the pitch slides
+/// down, or up, by the parameter's high digit in semitones, its period
+/// changing by the low digit on every tick but a row's first.
+pub const EFFECT_SOUNDFX_STEP_DOWN: u8 = 53;
+/// See [`EFFECT_SOUNDFX_STEP_DOWN`].
+pub const EFFECT_SOUNDFX_STEP_UP: u8 = 54;
+/// SoundFX 1.x's command `9`: until the next note, the period swings about
+/// the note's by eight times the high digit, eight at a time, every so many
+/// ticks (the low digit).
+pub const EFFECT_SOUNDFX_SWING: u8 = 55;
 
 /// What OctaMED's tempo counts, which says how its player times a tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
