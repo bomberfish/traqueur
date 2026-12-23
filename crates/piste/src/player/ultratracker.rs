@@ -63,6 +63,10 @@ pub(super) const CLOSED: u16 = 0x200;
 /// The loudest there is.
 const LOUDEST: u16 = 0xF70;
 
+/// How long the program takes to start a note, in seconds, before it comes to
+/// the next channel's: most of it the card's, the rest a fast PC's.
+const START: f64 = 45e-6;
+
 /// Seconds version 1.5 takes to draw a row before playing it, on a fast PC.
 const OLD_ROW: f64 = 0.00075;
 
@@ -82,6 +86,8 @@ pub(super) struct Clock {
     broke_to: Option<usize>,
     /// Frames spent on the tick so far, waiting for voices to stop.
     spent: f64,
+    /// Notes it has started on this tick.
+    started: u32,
     /// ...and up to where a tempo last started the PC's timer afresh.
     afresh: f64,
     /// Version 1.6's periods, for each sample.
@@ -349,7 +355,7 @@ impl Player {
 
         // (Version 1.5 draws a row before it plays it.)
         let drawn = if new || tick != 0 { 0.0 } else { OLD_ROW * self.rate as f64 };
-        (self.ultra.spent, self.ultra.afresh) = (drawn, 0.0);
+        (self.ultra.spent, self.ultra.afresh, self.ultra.started) = (drawn, 0.0, 0);
         for channel in 0..channels {
             let now = &mut self.channels[channel].ultra;
             (now.told, now.stopping) = (false, 0.0);
@@ -785,7 +791,8 @@ impl Player {
             ..Voice::default()
         };
         voice.cursor.position = (position as u64) << FRAC_BITS;
-        voice.wait = self.ultra.spent as u32;
+        voice.wait = (self.ultra.spent + self.ultra.started as f64 * START * self.rate as f64) as u32;
+        self.ultra.started += 1;
         self.voices[channel] = voice;
     }
 
@@ -1229,6 +1236,20 @@ mod tests {
             sought.render(&mut part, &mut side, None);
             // (Past what a ramp under way at the time leaves.)
             assert!(near(&left[at + 512..], &part[512..]), "version {version}");
+        }
+    }
+
+    #[test]
+    fn a_row_s_notes_start_one_after_another() {
+        for version in [3, 4] {
+            let note = cell(C2, 0, 0, 0);
+            let mut player = player(version, &[&[note, UltraCell::default(), note, note]]);
+            player.skip_tick();
+            let start = |channel: usize| player.ultra.spent as u32 + (channel as f64 * START * RATE as f64) as u32;
+            // (Counted from before the tick was run.)
+            let mut fresh = self::player(version, &[&[note, UltraCell::default(), note, note]]);
+            fresh.next_tick();
+            assert_eq!([0, 2, 3].map(|channel: usize| fresh.voices[channel].wait), [0, 1, 2].map(start), "version {version}");
         }
     }
 }

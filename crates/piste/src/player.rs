@@ -3439,6 +3439,7 @@ impl Player {
             let (ultra, far) = (ultratracker::made(module), farandole::made(module));
             let orph = own && orpheus::made(module);
             let unis = own && unis669::made(module);
+            let card_before = voice.coming.unwrap_or(voice.cursor.increment);
             voice.cursor.increment = if voice.halted.is_some() {
                 0
             } else if xt {
@@ -3677,6 +3678,11 @@ impl Player {
                     card_starts |= 1 << index;
                     voice.late = card_busy;
                 } else if !voice.dying {
+                    // It is told its pitch when its turn comes, which is also
+                    // when the driver looks where it has got to.
+                    let turn = (card_busy + ultrasound::KEEP_UP / 2) as f64 * ultrasound::WORD * self.rate as f64;
+                    voice.reached = (voice.cursor.position + (turn * card_before as f64) as u64) >> FRAC_BITS << FRAC_BITS;
+                    voice.turn_after(turn.round() as u32, card_before);
                     card_busy += ultrasound::KEEP_UP;
                 } else if slides {
                     card_busy += ultrasound::LET_GO;
@@ -3782,6 +3788,9 @@ impl Player {
             }
 
             self.voices[index] = voice;
+        }
+        if module.ultrasound.is_some() {
+            self.poly_wait();
         }
         // The Ultrasound's new notes start together, once every channel has
         // been seen to. Their volumes were already on their way.
@@ -6378,6 +6387,30 @@ mod tests {
         let glide = Cell { note: 63, effect: 7, param: 8, ..Cell::default() };
         assert_eq!(heard(vec![note(61), off, Cell { vol_cmd: VolCmd::Volume, vol: 64, ..glide }])[12..], [0; 6]);
         assert!(heard(vec![note(61), off, Cell { instrument: 1, ..glide }])[14] > 0);
+    }
+
+    #[test]
+    fn an_ultrasound_hears_of_a_held_note_s_pitch_when_its_turn_comes() {
+        // The second channel slides down while the first starts a note.
+        let cells = vec![note(61), note(61), note(61), effect(5, 0x20), Cell::default(), effect(5, 0x20)];
+        let mut scream = module(Format::S3m, cells);
+        (scream.channels, scream.channel_settings) = (2, vec![Default::default(); 2]);
+        scream.patterns[0].rows = 3;
+        scream.initial_speed = 1;
+        scream.ultrasound = Some(crate::module::Ultrasound { voices: 16, stereo: true });
+        scream.fast_volume_slides = false;
+        let mut player = Player::new(Song::new(scream), 1_000_000);
+        player.next_tick();
+        player.channels[1].period += 400;
+        player.voices[0].fresh = true;
+        player.update_voices(&player.song.clone());
+        let voice = &player.voices[1];
+        // (A millionth of a second a word.)
+        assert_eq!(voice.turn, ultrasound::SET_UP + ultrasound::RAMP + ultrasound::KEEP_UP / 2);
+        assert!(voice.coming.is_some_and(|coming| coming < voice.cursor.increment));
+        // ...which is also where the driver sees it, in whole samples.
+        let seen = voice.cursor.position + voice.turn as u64 * voice.cursor.increment;
+        assert_eq!(voice.reached, seen >> FRAC_BITS << FRAC_BITS);
     }
 
     #[test]

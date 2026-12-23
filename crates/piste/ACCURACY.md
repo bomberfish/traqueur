@@ -182,7 +182,7 @@ windows over about the first half minute.
 | FastTracker 2.09, Sound Blaster 16 at 44,000 Hz | 13 | 0.990 to 1.000 |
 | Impulse Tracker 2.14, Sound Blaster 16 at 45,454 Hz | 13 | 0.981 to 1.000 |
 | Impulse Tracker 2.14 patch 3, the same | 2 | 0.977 and 0.997 |
-| Scream Tracker 3.21, Gravis Ultrasound | 9 | 0.975 to 0.999 |
+| Scream Tracker 3.21, Gravis Ultrasound | 47 | 0.920 to 0.999 |
 | Scream Tracker 3.21, Sound Blaster Pro | 5 | 0.973 to 0.993 |
 | Scream Tracker 3.01, Gravis Ultrasound | 6 | 0.959 to 0.993 |
 | Scream Tracker 3.01, Sound Blaster Pro | 6 | 0.972 to 0.994 |
@@ -362,6 +362,20 @@ processor. How fast a real PC's bus was is not measured. (DOSBox-X pans an
 Ultrasound twice as far as the table it takes from the chip's manual says;
 piste uses the same table as it stands. The scores add the two sides up, and
 hardly change with it.)
+
+Thirty-eight more songs of 3.21, picked at random from those saved on one, were
+then recorded for half a minute each: 0.981 on average, half of them above
+0.99. In two of the lowest a held note crept away from the recording, by a
+millisecond in a few seconds. The driver tells the card a held note's pitch when
+it comes to that channel, and looks there where the note has got to, from which
+a pan starts it again; piste had both at the start of the tick. The two went
+from 0.968 to 0.981 and from 0.979 to 0.983. In a test song, each pan takes a
+note back 20.190 ms in Scream Tracker and 20.192 in piste.
+
+What is left in the lowest, 0.92 to 0.96, is how the emulator works: it makes
+the card's output two frames at a time, so notes start up to a twentieth of a
+millisecond off, which shows in bright sounds and in slides. (Its mixing has to
+be set to be sample-accurate too, or a pan goes a whole millisecond further.)
 
 The Amiga's trackers before ProTracker are followed from their own programs:
 NoiseTracker 1.2 and 2.0, SoundTracker 2.1, III and VI, and Ultimate
@@ -1035,6 +1049,14 @@ Heard in the small song, as well as read. In both versions:
 - `5xx` plays a sample backwards, or without its loop, and `5xC` lets it out of
   its loop.
 
+In both, a row's notes start one after another, 45 millionths of a second
+apart, each once the program has seen to the ones before. Measured channel by
+channel, as MultiTracker's were. Of ten songs recorded again, nine come closer
+for it and one, which hardly has two notes at once, stays as it was: one goes
+from 0.915 to 0.996, and the two that had stood out, from 0.895 to 0.956 and from
+0.861 to 0.914. The latter pans its notes hard to the sides, and with the
+emulator's balance (below) comes to 0.922.
+
 In 1.5 a tempo, or a speed of 0, starts the timer afresh when the program comes
 to it. By then it has drawn the row and waited for the last note of each channel
 so far to stop, so the row is that much longer, and songs with a tempo in every
@@ -1059,7 +1081,8 @@ And where they differ:
 What remains:
 
 - how long the program took on the machine a song was made on. piste takes a
-  fast PC's time to draw a row in 1.5, and nothing for the rest of its work;
+  fast PC's time to draw a row in 1.5 and to start a note, and nothing for the
+  rest of its work;
 - versions 1 and 2. Version 1's volumes are on another scale, and 1.5 has the
   table to convert them; that 1.5's rules are otherwise those of the programs
   that saved them is assumed;
