@@ -297,7 +297,32 @@ impl Traqueur {
                             .flex()
                             .flex_col()
                             .min_w_0()
-                            .child(div().text_size(t.font_size * 1.6).line_height(t.row * 1.6).text_color(t.fg).child("traqueur"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .gap(t.ch * 1.5)
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(t.font_size * 1.6)
+                                            .line_height(t.row * 1.6)
+                                            .text_color(t.fg)
+                                            .child("traqueur"),
+                                    )
+                                    // Lowered from the middle to stand on the same line as
+                                    // the larger name.
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .top(t.font_size * 0.2)
+                                            .flex_none()
+                                            .whitespace_nowrap()
+                                            .text_color(t.fg_faint)
+                                            .child(version()),
+                                    ),
+                            )
                             .child(div().text_color(t.fg_dim).truncate().child("tracker module player"))
                             .child(div().text_color(t.fg_faint).truncate().child(status)),
                     ),
@@ -397,6 +422,14 @@ impl Traqueur {
         div().id("welcome").flex_1().min_h_0().w_full().overflow_y_scroll().child(
             div().flex().flex_col().min_h_full().items_center().justify_center().p(t.pad * 2.).child(menu),
         )
+    }
+}
+
+/// The version, and the commit it was built from where that is known.
+fn version() -> SharedString {
+    match option_env!("TRAQUEUR_COMMIT") {
+        Some(commit) => format!("v{}  {commit}", env!("CARGO_PKG_VERSION")).into(),
+        None => concat!("v", env!("CARGO_PKG_VERSION")).into(),
     }
 }
 
