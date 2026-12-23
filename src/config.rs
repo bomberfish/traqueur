@@ -553,7 +553,7 @@ impl Default for VideoConfig {
     fn default() -> Self {
         VideoConfig {
             ffmpeg: String::new(),
-            width: 1920,
+            width: 1440,
             height: 1080,
             fps: 60,
             format: VideoFormat::default(),

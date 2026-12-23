@@ -484,9 +484,9 @@ mod tests {
     #[test]
     fn arguments_suit_each_encoder() {
         let options = VideoConfig::default();
-        assert_eq!(bit_rate(&options), 9953);
+        assert_eq!(bit_rate(&options), 7464);
         let args = encoder_args("h264_videotoolbox", &options);
-        assert!(args.windows(2).any(|pair| pair == ["-b:v", "9953k"]));
+        assert!(args.windows(2).any(|pair| pair == ["-b:v", "7464k"]));
         assert!(filter("h264_vaapi").ends_with("format=nv12,hwupload"));
         assert_eq!(input_args("h264_vaapi")[0], "-vaapi_device");
         let prores = VideoConfig { codec: VideoCodec::Prores, ..options };

@@ -292,7 +292,7 @@ opus_kbps = 160
 
 [video]                  # exporting the oscilloscopes as a video
 ffmpeg = ""              # the ffmpeg to use; empty looks next to traqueur, then on the PATH
-width = 1920
+width = 1440
 height = 1080
 fps = 60
 format = "mp4"           # mp4, mov, mkv, webm (another where that cannot hold the codec)
