@@ -9,7 +9,7 @@
 //! cells follows libopenmpt, which plays the format by Impulse Tracker's
 //! rules.
 
-use crate::load::amigakit::{Cursor, Event, Fx, clip_loop, text, to_volume_column, vol};
+use crate::load::amigakit::{Cursor, Event, Fx, clip_loop, text, vol};
 use crate::load::reader::{LoadError, Pcm, Result};
 use crate::module::{ChannelSetting, Format, Loop, LoopKind, Module, ORDER_END, ORDER_SKIP, Pattern, Sample};
 
@@ -72,9 +72,7 @@ fn read_pattern(mut chunk: Cursor, channels: usize, paired: &[i8; 8], headers: &
             let at = row * channels + channel;
             let pair = paired[channel];
             let mixed = pair != 0;
-            // The other channel of a pair may have left an effect here.
-            let mut m = events[at];
-            let (old_fx, old_param) = (m.fx, m.param);
+            let mut m = Event::default();
             let [note, instrument, effect, param] = chunk.array::<4>();
 
             if (1..=36).contains(&note) {
@@ -122,52 +120,20 @@ fn read_pattern(mut chunk: Cursor, channels: usize, paired: &[i8; 8], headers: &
                 // (27, the release of a sample, does nothing in the
                 // tracker's own replay routine.)
                 28 if param & 0x0F != 0 => m.set_fx(Fx::Speed, param & 0x0F),
-                31 => {
-                    // Volume: permanent on mixed channels, as usual on
-                    // hardware ones.
-                    if param & 0x0F != 0 {
-                        m.set_fx(if mixed { Fx::ChannelVolSlide } else { Fx::VolumeSlide }, param & 0x0F);
-                    }
+                // Volume. A pair has one, which either channel sets.
+                31 if mixed => m.set_fx(Fx::Oktalyzer(if pair > 0 { 14 } else { 15 }), param),
+                31 if param <= 0x40 => m.set_volume_column(vol::VOLUME, param),
+                31 if param & 0x0F != 0 => {
+                    let by = param & 0x0F;
                     match param >> 4 {
-                        // 40 sets the volume too; 41 to 4F slide down.
-                        0..=4 if param <= 0x40 => {
-                            if mixed {
-                                m.set_fx(Fx::ChannelVolume, param);
-                            } else {
-                                m.set_volume_column(vol::VOLUME, param);
-                                m.set_fx(old_fx, old_param);
-                            }
-                        }
-                        4 => {}
-                        5 => m.param <<= 4,
-                        6 => m.param = 0xF0 | m.param.min(0x0E),
-                        7 => m.param = m.param.min(0x0E) << 4 | 0x0F,
-                        _ => m.set_fx(old_fx, old_param),
-                    }
-
-                    // The two channels of a pair share one volume; the
-                    // effect is copied to the other, this row or the next.
-                    if matches!(m.fx, Fx::ChannelVolume | Fx::ChannelVolSlide) {
-                        let other_channel = (channel as isize + pair as isize) as usize;
-                        if other_channel < channels {
-                            let other = &mut events[row * channels + other_channel];
-                            if let Some((command, value)) = to_volume_column(other.fx, other.param, true) {
-                                other.set_volume_column(command, value);
-                            }
-                            if other.fx.weight() < m.fx.weight() {
-                                other.set_fx(m.fx, m.param);
-                            } else if row + 1 < rows {
-                                events[(row + 1) * channels + other_channel].set_fx(m.fx, m.param);
-                            }
-                        }
+                        4 => m.set_fx(Fx::VolumeSlide, by),
+                        5 => m.set_fx(Fx::VolumeSlide, by << 4),
+                        6 => m.set_fx(Fx::VolumeSlide, 0xF0 | by.min(0x0E)),
+                        7 => m.set_fx(Fx::VolumeSlide, by.min(0x0E) << 4 | 0x0F),
+                        _ => {}
                     }
                 }
                 _ => {}
-            }
-
-            // An effect from the other channel of the pair was here first.
-            if old_fx != Fx::None && m.fx != old_fx {
-                m.fill_two(m.fx, m.param, old_fx, old_param, false);
             }
             events[at] = m;
         }
@@ -355,11 +321,11 @@ mod tests {
         assert_eq!((pattern.rows, pattern.cells.len()), (2, 10));
 
         // The paired channel plays the unlooped copy at full volume, and
-        // its volume effect is a channel volume, shared with its partner.
+        // its volume effect is the pair's.
         let cell = pattern.cells[0];
         assert_eq!((cell.note, cell.instrument, cell.vol_cmd, cell.vol), (49, 37, VolCmd::Volume, 64));
-        assert_eq!((cell.effect, cell.param), (13, 0x20));
-        assert_eq!((pattern.cells[1].effect, pattern.cells[1].param), (13, 0x20));
+        assert_eq!((cell.effect, cell.param), (crate::module::EFFECT_OKTALYZER + 14, 0x20));
+        assert_eq!(pattern.cells[1], crate::module::Cell::default());
         let cell = pattern.cells[2];
         assert_eq!((cell.note, cell.instrument, cell.effect, cell.param), (61, 1, 1, 5));
         assert_eq!(pattern.cells[5 + 3], crate::module::Cell::default());

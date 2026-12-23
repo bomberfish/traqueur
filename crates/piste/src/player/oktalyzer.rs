@@ -32,6 +32,24 @@ const COMMANDS: [Command; 7] = [
     Command::UpOnce,
 ];
 
+/// The number of a pair's volume, set by its first channel. (The next is the
+/// second's.)
+const PAIR_VOLUME: usize = 2 * COMMANDS.len();
+
+/// What a pair's volume is after a tick of command `v`.
+fn pair_volume(volume: i32, parameter: u8, tick: u32) -> i32 {
+    let by = (parameter & 0x0F) as i32;
+    let to = match parameter {
+        0..=0x40 => parameter as i32,
+        0x41..=0x4F => volume - by,
+        0x50..=0x5F => volume + by,
+        0x60..=0x6F if tick == 0 => volume - by,
+        0x70..=0x7F if tick == 0 => volume + by,
+        _ => volume,
+    };
+    to.clamp(0, 64)
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct State {
     /// The note, in semitones from the lowest, with what slides did to it.
@@ -97,8 +115,17 @@ impl Player {
             state.oktalyzer.play(cell.note as i32 - 49);
         }
         let Some(at) = cell.effect.checked_sub(EFFECT_OKTALYZER).map(usize::from) else { return };
+        if at > PAIR_VOLUME + 1 {
+            return;
+        }
         let Some(&command) = COMMANDS.get(at % COMMANDS.len()) else { return };
         if at >= 2 * COMMANDS.len() {
+            let volume = pair_volume(state.channel_volume, cell.param, tick);
+            state.channel_volume = volume;
+            let other = if at == PAIR_VOLUME { channel.checked_add(1) } else { channel.checked_sub(1) };
+            if let Some(other) = other.and_then(|other| self.channels.get_mut(other)) {
+                other.channel_volume = volume;
+            }
             return;
         }
         if let Some(note) = state.oktalyzer.tick(command, at >= COMMANDS.len(), cell.param, tick) {
@@ -138,6 +165,18 @@ mod tests {
         let after = [(Command::DownBaseUp, 0x37), (Command::Up, 1)];
         assert_eq!(rows(12, false, &after)[1], [13, 14, 15, 16]);
         assert_eq!(rows(12, true, &after)[1], [10, 11, 12, 13]);
+    }
+
+    #[test]
+    fn a_pairs_volume_slides_from_the_first_tick() {
+        let ticks = |parameter| [0, 1].map(|tick| pair_volume(40, parameter, tick));
+        assert_eq!(ticks(0x10), [16, 16]);
+        assert_eq!(ticks(0x43), [37, 37]);
+        assert_eq!(ticks(0x53), [43, 43]);
+        assert_eq!(ticks(0x63), [37, 40]);
+        assert_eq!(ticks(0x73), [43, 40]);
+        assert_eq!(ticks(0x83), [40, 40]);
+        assert_eq!((pair_volume(2, 0x4F, 1), pair_volume(60, 0x5F, 1)), (0, 64));
     }
 
     #[test]

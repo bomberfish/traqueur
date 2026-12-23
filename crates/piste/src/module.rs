@@ -840,7 +840,9 @@ pub const EFFECT_MED_VIBRATO: u8 = 56;
 
 /// The first of Oktalyzer's commands that move a note by semitones, its `a`,
 /// `b`, `c` (arpeggios), `d`, `u` (slides), `l` and `h` (the same, once);
-/// then the seven again as a channel mixed in software has them.
+/// then the seven again as a channel mixed in software has them. The last two
+/// are `v` in the first and the second channel of a mixed pair: the volume,
+/// or a slide of it, of both.
 pub const EFFECT_OKTALYZER: u8 = 57;
 
 /// What OctaMED's tempo counts, which says how its player times a tick.

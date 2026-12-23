@@ -769,7 +769,7 @@ impl Player {
                 self.global_volume = (self.global_volume + slide(p, true, true, false)).clamp(0, 128);
             }
             Fx::ChannelVolSlide(p) => {
-                let step = if self.chibi { super::chibi::channel_slide(p, true) } else { slide(p, true, true, super::oktalyzer::made(module)) };
+                let step = if self.chibi { super::chibi::channel_slide(p, true) } else { slide(p, true, true, false) };
                 state.channel_volume = (state.channel_volume + step).clamp(0, 64);
             }
             Fx::PanSlide(p) if self.chibi => self.pan_slide_chibi(channel, p, true),
