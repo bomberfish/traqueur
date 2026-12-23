@@ -164,14 +164,16 @@ pub(crate) async fn export(job: Job, name: String, progress: Arc<Progress>) -> R
         step((done * AUDIO_SHARE as f32) as u32)
     })
     .await?;
-    let frames = (sound.frames * options.fps as u64).div_ceil(RATE as u64).max(1);
     let seconds = sound.frames as f64 / RATE as f64;
 
-    // The packets with nothing but the encoder's delay in them are left
-    // out, which brings the sound to within half a packet of the picture.
+    // Of the packets with nothing but the encoder's delay in them the last
+    // stays: a decoder needs it to make out the one after, where the song
+    // begins. The picture waits for as long as that makes the sound late.
     let aac = kind == Kind::Aac;
     let packet = if aac { AAC_FRAME } else { OPUS_FRAME } as u64;
-    let early = (sound.delay as u64 + packet / 2) / packet;
+    let early = (sound.delay as u64 / packet).saturating_sub(1);
+    let late = sound.delay as u64 - early * packet;
+    let frames = ((sound.frames + late) * options.fps as u64).div_ceil(RATE as u64).max(1);
     let wanted = (sound.frames + sound.delay as u64).div_ceil(packet).saturating_sub(early);
     let packets: Vec<_> = sound.packets.into_iter().skip(early as usize).take(wanted as usize).collect();
 
@@ -204,6 +206,7 @@ pub(crate) async fn export(job: Job, name: String, progress: Arc<Progress>) -> R
 
     let (mut encoder, mut encoded) = config.init().map_err(said)?;
     let mut reel = Reel::new(&job);
+    reel.late = late;
     let mut painter = Painter::new(reel.format()).await?;
     for index in 0..frames {
         let canvas = painter.paint(&reel.shapes(index))?;
