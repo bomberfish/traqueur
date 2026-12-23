@@ -142,10 +142,6 @@ pub enum Step {
     /// The vibrato's waveform: a sine for 0, else the first 32 values of
     /// one-based sample number `sample` (a sample not there reads as 0).
     VibratoWave(u16),
-    /// After `ticks` more ticks, the track carries on at step `then`,
-    /// whatever it is doing: a wait goes on, and the pace is not reset.
-    /// For a note's hold and decay.
-    Hold { ticks: u8, then: u16 },
 }
 
 /// A synthetic instrument's program.

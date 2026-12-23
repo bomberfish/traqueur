@@ -18,7 +18,6 @@
 //!   ([`Synth`]): a track for the level's table and
 //!   one for the waveform's, their waveforms as looped samples, and one
 //!   silent sample more, after all the others, for voices to rest on.
-//!   The instrument's hold and decay are in the level's script.
 //! - A sample's transposition is not something the MOD rules know, so any
 //!   file that uses one gets instruments, whose key maps do the
 //!   transposing. Key maps also choose the sample of a multi-octave
@@ -26,7 +25,7 @@
 //! - libopenmpt's notes run eight semitones higher than the model's. A
 //!   file that goes there has all its notes written an octave lower, and
 //!   its key maps make up for it.
-//! - A sampled instrument's "hold" and "decay" are kept for the player
+//! - An instrument's "hold" and "decay" are kept for the player
 //!   ([`Module::med_holds`]), which counts them as the Amiga's player does,
 //!   and command `08` is written with [`EFFECT_HOLD`].
 //! - In the five to eight channel mode the samples are given full volume, as
@@ -1825,13 +1824,10 @@ fn read_songs(file: &mut Cursor, version: u8, channels: usize, song_count: usize
 
 /// One of a synthetic instrument's tables as a track of steps, with a
 /// [`Step::Mark`] before each command for jumps to land on. Jumps within
-/// the track and the hold's decay are left as byte offsets, and so is a
+/// the track are left as byte offsets, and so is a
 /// jump into the other track, for [`synth`] to settle.
-fn script_track(table: &[u8], speed: u8, hold: Option<(u8, u8)>, volume: bool, first: usize, samples: usize) -> Vec<Step> {
+fn script_track(table: &[u8], speed: u8, volume: bool, first: usize, samples: usize) -> Vec<Step> {
     let mut steps = vec![Step::Pace(speed)];
-    if let Some((ticks, decay)) = hold {
-        steps.push(Step::Hold { ticks, then: decay as u16 });
-    }
     // A waveform, by its number in the instrument; past the last sample of
     // the file, there is none.
     let sample = |number: u8| {
@@ -1903,10 +1899,9 @@ fn script_track(table: &[u8], speed: u8, hold: Option<(u8, u8)>, volume: bool, f
 /// waveform's. `samples` is how many samples the file has; no period is
 /// ever shorter than `shortest`.
 fn synth(script: &Script, samples: usize, rest: u16, shortest: u16) -> Synth {
-    let hold = (script.hold != 0 && script.hold != 0xFF).then_some((script.hold, script.decay));
     let mut tracks = vec![
-        script_track(&script.volume, script.volume_speed, hold, true, script.first, samples),
-        script_track(&script.wave, script.wave_speed, None, false, script.first, samples),
+        script_track(&script.volume, script.volume_speed, true, script.first, samples),
+        script_track(&script.wave, script.wave_speed, false, script.first, samples),
     ];
     // Byte offsets become steps: the first command at the offset or after
     // it. (A jump past the last goes nowhere: the track ends. One into
@@ -1926,7 +1921,6 @@ fn synth(script: &Script, samples: usize, rest: u16, shortest: u16) -> Synth {
         for step in steps.iter_mut() {
             match step {
                 Step::Jump(at) => *at = find(index, *at).unwrap_or(u16::MAX),
-                Step::Hold { then, .. } => *then = find(index, *then).unwrap_or(u16::MAX),
                 Step::Restart { track, step: at } => match find(*track as usize, *at) {
                     Some(target) => *at = target,
                     None => *step = Step::ArpeggioNote(0),
@@ -2253,7 +2247,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
             module.instruments.push(instrument);
             // (The 5-8 channel mode's player has no decay.)
             let decay = if eight_channel { 0 } else { mapping.decay };
-            module.med_holds.push(if mapping.synth { (0, 0) } else { (mapping.hold, decay) });
+            module.med_holds.push(mapping.script.as_ref().map_or((mapping.hold, decay), |script| (script.hold, script.decay)));
         }
         module.use_instruments = !module.instruments.is_empty();
         module.lone_instrument_restarts_envelopes = uses_instruments;
@@ -2975,12 +2969,12 @@ mod tests {
         assert_eq!(
             synth.tracks[0],
             [
-                Pace(2), Hold { ticks: 3, then: 12 }, Mark(0), Volume(64), Mark(1), VolumeStep(2), Mark(3), VolumeStep(-5),
+                Pace(2), Mark(0), Volume(64), Mark(1), VolumeStep(2), Mark(3), VolumeStep(-5),
                 Mark(5), Wait(2), Mark(7), Repace(4), Mark(9), VolumeEnvelope { sample: 3, looped: false }, Mark(11),
                 VolumeEnvelope { sample: 4, looped: true }, Mark(13), Restart { track: 1, step: 9 },
                 // (The level's script has no vibrato waveform: F7 is a byte
                 // on its own, and 0x50 is no level.)
-                Mark(15), Mark(16), Volume(32), Mark(17), Mark(18), Jump(2),
+                Mark(15), Mark(16), Volume(32), Mark(17), Mark(18), Jump(1),
             ]
         );
         assert_eq!(
@@ -2990,13 +2984,13 @@ mod tests {
                 ArpeggioNote(12), ArpeggioNote(7), Mark(6), VibratoDepth(16), Mark(8), VibratoSpeed(32), Mark(10),
                 VibratoWave(0), Mark(12), VibratoWave(3), Mark(14), PitchStep(3), Mark(16), PitchStep(-4), Mark(18), ResetPitch,
                 // A waveform past the file's last still ends the turn.
-                Mark(19), Wait(0), Mark(20), Wait(0), Mark(22), Restart { track: 0, step: 2 }, Mark(24), End,
+                Mark(19), Wait(0), Mark(20), Wait(0), Mark(22), Restart { track: 0, step: 1 }, Mark(24), End,
             ]
         );
         assert_eq!((synth.periods.len(), synth.period_range, synth.rest), (0, (113, u16::MAX), 9));
 
         // Jumps that find nothing: within the track it ends; into the
-        // other it does nothing. No hold without a hold time, nor with 255.
+        // other it does nothing.
         let script = Script { volume: vec![0xFE, 0x7F, 0xFA, 0x7F], wave: vec![], hold: 255, ..script };
         let synth = super::synth(&script, 4, 9, 113);
         assert_eq!(synth.tracks[0], [Pace(2), Mark(0), Jump(u16::MAX), Mark(2), ArpeggioNote(0)]);

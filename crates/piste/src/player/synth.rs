@@ -77,8 +77,6 @@ struct Track {
     envelope: u16,
     envelope_loops: bool,
     envelope_at: u8,
-    /// Ticks to go before carrying on at a step, whatever else happens.
-    hold: Option<(u8, u16)>,
 }
 
 impl Default for Track {
@@ -97,7 +95,6 @@ impl Default for Track {
             envelope: 0,
             envelope_loops: false,
             envelope_at: 0,
-            hold: None,
         }
     }
 }
@@ -454,19 +451,20 @@ fn synth_jump(synth: &Synth, state: &mut SynthVoice, to: u8) {
     (track.next, track.wait) = (target as u32, 0);
 }
 
+/// OctaMED's decay of a synthetic note: the level's track carries on at the
+/// first mark numbered `to` or more, or not at all, leaving off any wait.
+pub(super) fn synth_decay(song: &Song, voice: &mut Voice, to: u8) {
+    let instrument = song.module.instruments.get(voice.instrument.wrapping_sub(1));
+    let Some(steps) = instrument.and_then(|instrument| instrument.synth.as_ref()?.tracks.first()) else { return };
+    let target = steps.iter().position(|step| matches!(step, Step::Mark(mark) if *mark >= to as u16));
+    let track = &mut voice.synth.tracks[0];
+    (track.next, track.wait) = (target.map_or(u32::MAX, |target| target as u32), 0);
+}
+
 /// One track's turn on this tick.
 fn turn(song: &Song, synth: &Synth, voice: &mut Voice, index: usize) {
     let mut track = voice.synth.tracks[index];
     let replay = voice.synth.replay;
-    if let Some((ticks, then)) = track.hold {
-        track.hold = match ticks.checked_sub(1) {
-            Some(ticks) => Some((ticks, then)),
-            None => {
-                track.next = then as u32;
-                None
-            }
-        };
-    }
     'turn: {
         if track.sustain != 0 {
             track.sustain -= 1;
@@ -602,7 +600,6 @@ fn turn(song: &Song, synth: &Synth, voice: &mut Voice, index: usize) {
                 Step::VibratoSpeed(speed) => voice.synth.wobble_speed = speed,
                 Step::VibratoDepth(depth) => voice.synth.wobble_depth = depth,
                 Step::VibratoWave(sample) => voice.synth.wobble_wave = sample,
-                Step::Hold { ticks, then } => track.hold = Some((ticks, then)),
             }
         }
     }
@@ -1382,13 +1379,22 @@ mod tests {
     }
 
     #[test]
-    fn a_hold_sends_the_track_on_whatever_it_is_doing() {
+    fn a_synthetic_note_decays_by_its_script() {
+        let levels = |hold: (u8, u8), track: Vec<Step>, cells: Vec<Cell>| {
+            let mut module = module(vec![track], HIGH as u8, cells);
+            module.type_name = "med".into();
+            module.med_holds = vec![hold];
+            fine_levels(module, 7).iter().map(|level| level / 256).collect::<Vec<_>>()
+        };
         // Out of a loop...
-        let track = vec![Step::Pace(1), Step::Hold { ticks: 3, then: 5 }, Step::Volume(64), Step::Wait(1), Step::Jump(2), Step::Volume(16), Step::End];
-        assert_eq!(med_levels(track, 7), [64, 64, 64, 64, 16, 16, 16]);
-        // ...and past a step, once a wait is over.
-        let track = vec![Step::Pace(1), Step::Hold { ticks: 1, then: 4 }, Step::Wait(3), Step::Volume(48), Step::Volume(16), Step::End];
-        assert_eq!(med_levels(track, 6), [64, 64, 64, 64, 16, 16]);
+        let track = vec![Step::Pace(1), Step::Mark(0), Step::Volume(64), Step::Wait(1), Step::Jump(1), Step::Mark(6), Step::Volume(16), Step::End];
+        assert_eq!(levels((3, 6), track.clone(), vec![note()]), [64, 64, 64, 16, 16, 16, 16]);
+        // ...as command 08 has it, if it is there...
+        let short = Cell { effect: crate::module::EFFECT_HOLD, param: 0x62, ..note() };
+        assert_eq!(levels((3, 6), track, vec![short]), [64, 64, 16, 16, 16, 16, 16]);
+        // ...and out of a wait.
+        let track = vec![Step::Pace(1), Step::Mark(0), Step::Volume(48), Step::Wait(90), Step::Mark(3), Step::Volume(16), Step::End];
+        assert_eq!(levels((4, 3), track, vec![note()]), [48, 48, 48, 48, 16, 16, 16]);
     }
 
     #[test]

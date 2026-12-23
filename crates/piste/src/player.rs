@@ -1784,7 +1784,7 @@ impl Player {
         }
         if module.type_name == "med" {
             for channel in 0..self.channels.len() {
-                self.med_hold(module, channel);
+                self.med_hold(&song, channel);
             }
             if module.med_clock == Some(MedClock::EightChannel) {
                 self.med_pairs(module);
@@ -3007,8 +3007,12 @@ impl Player {
     /// A tick of OctaMED's hold and decay, which its player counts itself: a
     /// note is held for so many ticks, and on into each row that has an
     /// instrument number and no note, or a note to slide to; then it loses
-    /// its decay in volume every tick, or with no decay is cut.
-    fn med_hold(&mut self, module: &Module, channel: usize) {
+    /// its decay in volume every tick, or with no decay is cut. (A synthetic
+    /// one goes on where the decay says in its level's script.) A note started
+    /// over on a later tick is held for longer by as many ticks as went by, or
+    /// as if new if its time was up.
+    fn med_hold(&mut self, song: &Song, channel: usize) {
+        let module = &song.module;
         let cell = self.channels[channel].cell;
         let delay = self.channels[channel].delay;
         let has_note = (1..=120).contains(&cell.note);
@@ -3026,34 +3030,45 @@ impl Player {
                 (state.med.hold, state.med.decay) = (cell.param & 0x0F, cell.param >> 4);
             }
         }
-        if has_note && !glide && self.pass == 0 && self.tick == delay {
-            // (The player keeps the count in a signed byte.)
-            let synthetic = module
-                .instruments
-                .get(state.instrument.wrapping_sub(1))
-                .is_some_and(|instrument| instrument.synth.is_some());
-            state.med.left = (!synthetic && (1..128).contains(&state.med.hold)).then_some(state.med.hold as u32);
-            state.med.then = state.med.decay;
-            state.med.fading = 0;
+        // (The player keeps the count in a signed byte.)
+        let held = |hold: u8| (1..128).contains(&hold).then_some(hold as u32);
+        let starts = has_note && !glide && self.pass == 0;
+        if starts && self.tick == 0 {
+            // Before a late note, the count is the last one's.
+            state.med.left = held(state.med.hold);
         }
         let goes_on = next.is_some_and(|next| {
             let slides = next.effect == 3 || next.vol_cmd == VolCmd::TonePorta;
             if next.note == 0 { next.instrument != 0 } else { slides }
         });
+        let again = self.tick > 0 && self.voices[channel].fresh;
         if let Some(left) = &mut state.med.left {
             if goes_on {
                 *left += self.speed;
             }
-            match left.checked_sub(1) {
-                Some(rest) => *left = rest,
-                None => {
-                    state.med.left = None;
+            if *left > 0 {
+                *left -= 1;
+            } else {
+                state.med.left = None;
+                let voice = &mut self.voices[channel];
+                let synthetic = module.instruments.get(voice.instrument.wrapping_sub(1)).is_some_and(|instrument| instrument.synth.is_some());
+                if again {
+                    // Started over on this very tick.
+                } else if synthetic {
+                    synth::synth_decay(song, voice, state.med.then);
+                } else {
                     state.med.fading = state.med.then;
                     if state.med.then == 0 {
-                        self.voices[channel].active = false;
+                        voice.active = false;
                     }
                 }
             }
+        }
+        if again {
+            state.med.left = state.med.left.map_or(held(state.med.hold), |left| Some(left + self.tick));
+        }
+        if again || (starts && self.tick == delay) {
+            (state.med.then, state.med.fading) = (state.med.decay, 0);
         }
         if state.med.fading != 0 {
             state.volume = (state.volume - state.med.fading as i32).max(0);
@@ -3120,15 +3135,12 @@ impl Player {
         }
     }
 
-    /// The cell a channel is to play on the row after this one, going by the
-    /// order list alone: jumps are not looked for.
+    /// The cell a channel is to play on the row after this one, once that is
+    /// decided. After the song's last it is the first again.
     fn next_cell(&self, module: &Module, channel: usize) -> Option<Cell> {
-        let pattern = module.patterns.get(self.pattern)?;
-        if self.row + 1 < pattern.rows {
-            return module.cell(self.pattern, self.row + 1, channel).copied();
-        }
-        let next = module.orders.iter().skip(self.order + 1).find(|&&entry| entry != ORDER_SKIP)?;
-        module.cell(*next as usize, 0, channel).copied()
+        let mut rest = module.orders.iter().skip(self.next_order).chain(&module.orders);
+        let next = rest.find(|&&entry| entry != ORDER_SKIP && entry != ORDER_END)?;
+        module.cell(*next as usize, self.next_row, channel).copied()
     }
 
     /// Releases a channel's key.

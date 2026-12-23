@@ -476,7 +476,14 @@ What the rest found:
 
 - ticks. Each of these formats now lasts what its player sets the Amiga to,
   where they were whole frames of a rounded tempo;
-- OctaMED's hold and decay, which its player counts itself, and command `08`;
+- OctaMED's hold and decay, which its player counts itself, and command `08`.
+  Read again in the player's source: a note is held on into the row that comes
+  next, jump or no jump; one started over is held for longer by the ticks gone
+  by, or as if new if its time was up; and synthetic instruments go by the same
+  count, so command `08` sets theirs too, the decay being where their level's
+  script goes on. Four of 1,120 songs from Modland (MMD0 to MMD2) play otherwise
+  for it: against UADE two go from 92.0% and 94.4% of ticks the same to 98.8%
+  and 99.6%, one from 95.1% to 95.7%, and one stays at 98.0%;
 - in its five to eight channel mode, instrument volumes are not read, and two
   channels have one volume;
 - Ultimate Soundtracker 1.8 to 2.0 was told by its sample names having no disk
@@ -503,7 +510,11 @@ Where the two still differ, and piste is left as it is:
   later trackers did; none of the five Soundtracker routines at hand (Ultimate
   Soundtracker's, D.O.C.'s VI and IX, 2.2 and 2.4) writes a pitch there;
 - UADE plays StarTrekker's synthetic instruments with Audio Sculpture's
-  routine. Its levels differ, and it starts `426f418a` past an `F00`;
+  routine. Its levels differ, it starts `426f418a` past an `F00`, and it breaks
+  down 19 seconds into `kingkeldon`, which lasts 98;
+- in SoundTracker 2.6's songs rows may swing between two speeds, such as 3 and
+  4 ticks. UADE plays even rows at a near tempo instead (143 for that), and so
+  drifts by 0.1% in `29f922ca`;
 - it runs Ultimate Soundtracker 1.0 to 1.21 songs off the timer at 121 beats
   a minute, where they were played on the screen's 50 Hz. At its tempo, the
   three songs tried are the same throughout;
@@ -676,8 +687,9 @@ What remains:
 
 - noise is made anew on each tick from where the screen's beam happens to be, so
   piste's is as noisy but not the same;
-- songs with eight channels play without these instruments, as do songs whose
-  second file is missing;
+- songs with eight channels play without these instruments, and none on Modland
+  has a second file. Songs whose second file is missing play without them too:
+  `01aa3f69` is silent for that in UADE as well;
 - 1.2 was read only in part: its synthesiser is the same code as 1.3's, but its
   songs were run in 1.3.
 

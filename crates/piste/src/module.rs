@@ -958,8 +958,9 @@ pub struct Module {
     /// channel of each.
     pub mixed_pairs: u8,
     /// Each OctaMED instrument's hold and decay, in the order of
-    /// [`instruments`](Module::instruments); zeros for the synthetic ones,
-    /// whose scripts see to it.
+    /// [`instruments`](Module::instruments). A synthetic one's decay is where
+    /// its level's script goes on, by the [`Mark`](crate::synth::Step::Mark)s
+    /// in it.
     pub med_holds: Vec<(u8, u8)>,
     /// Channels keep to their own sides whatever the song's panning
     /// commands say, as on the Sound Blaster Pro.
