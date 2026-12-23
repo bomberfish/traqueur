@@ -35,7 +35,7 @@ use voice::{EnvelopeCursor, Voice};
 
 use crate::mixer::{self, FRAC_BITS, Interpolation};
 use crate::module::{
-    Cell, DuplicateAction, DuplicateCheck, Format, MedClock, Module, NOTE_CUT, NOTE_FADE, NOTE_OFF, NewNoteAction,
+    Cell, DuplicateAction, DuplicateCheck, EFFECT_HOLD, Format, MedClock, Module, NOTE_CUT, NOTE_FADE, NOTE_OFF, NewNoteAction,
     ORDER_END, ORDER_SKIP, PanLaw, Pitch, Sample, VolCmd,
 };
 use crate::paula::Amiga;
@@ -65,8 +65,23 @@ const CHUNK: usize = 512;
 const XM_NOTE_OFFSET: i32 = 12;
 
 /// Per-channel sequencer state: what the pattern has asked of the channel.
+/// OctaMED's hold and decay on a channel.
+#[derive(Clone, Copy, Default)]
+struct MedHold {
+    /// What the last instrument number, or command `08`, gave.
+    hold: u8,
+    decay: u8,
+    /// Ticks the sounding note is still held, if it is.
+    left: Option<u32>,
+    /// What it decays by, once held no longer, and what it loses a tick
+    /// while it does.
+    then: u8,
+    fading: u8,
+}
+
 #[derive(Clone, Default)]
 struct Channel {
+    med: MedHold,
     /// The cell on the current row and its decoded effect.
     cell: Cell,
     fx: Fx,
@@ -1695,6 +1710,11 @@ impl Player {
             }
             latch.finish(self);
         }
+        if module.type_name == "med" {
+            for channel in 0..self.channels.len() {
+                self.med_hold(module, channel);
+            }
+        }
         self.update_voices(&song);
 
         // Tempo is beats per minute at 24 ticks per beat. A tick is a whole
@@ -2878,6 +2898,76 @@ impl Player {
         voice.fade = 65536;
     }
 
+    /// A tick of OctaMED's hold and decay, which its player counts itself: a
+    /// note is held for so many ticks, and on into each row that has an
+    /// instrument number and no note, or a note to slide to; then it loses
+    /// its decay in volume every tick, or with no decay is cut.
+    fn med_hold(&mut self, module: &Module, channel: usize) {
+        let cell = self.channels[channel].cell;
+        let delay = self.channels[channel].delay;
+        let has_note = (1..=120).contains(&cell.note);
+        let glide = matches!(self.channels[channel].fx, Fx::TonePorta(_) | Fx::TonePortaVol(_))
+            || cell.vol_cmd == VolCmd::TonePorta;
+        let begins = self.tick == 0 && self.pass == 0;
+        let next = if begins { self.next_cell(module, channel) } else { None };
+        let state = &mut self.channels[channel];
+        if begins {
+            if cell.instrument != 0 {
+                (state.med.hold, state.med.decay) =
+                    module.med_holds.get(cell.instrument as usize - 1).copied().unwrap_or_default();
+            }
+            if cell.effect == EFFECT_HOLD {
+                (state.med.hold, state.med.decay) = (cell.param & 0x0F, cell.param >> 4);
+            }
+        }
+        if has_note && !glide && self.pass == 0 && self.tick == delay {
+            // (The player keeps the count in a signed byte.)
+            let synthetic = module
+                .instruments
+                .get(state.instrument.wrapping_sub(1))
+                .is_some_and(|instrument| instrument.synth.is_some());
+            state.med.left = (!synthetic && (1..128).contains(&state.med.hold)).then_some(state.med.hold as u32);
+            state.med.then = state.med.decay;
+            state.med.fading = 0;
+        }
+        let goes_on = next.is_some_and(|next| {
+            let slides = next.effect == 3 || next.vol_cmd == VolCmd::TonePorta;
+            if next.note == 0 { next.instrument != 0 } else { slides }
+        });
+        if let Some(left) = &mut state.med.left {
+            if goes_on {
+                *left += self.speed;
+            }
+            match left.checked_sub(1) {
+                Some(rest) => *left = rest,
+                None => {
+                    state.med.left = None;
+                    state.med.fading = state.med.then;
+                    if state.med.then == 0 {
+                        self.voices[channel].active = false;
+                    }
+                }
+            }
+        }
+        if state.med.fading != 0 {
+            state.volume = (state.volume - state.med.fading as i32).max(0);
+            if state.volume == 0 {
+                state.med.fading = 0;
+            }
+        }
+    }
+
+    /// The cell a channel is to play on the row after this one, going by the
+    /// order list alone: jumps are not looked for.
+    fn next_cell(&self, module: &Module, channel: usize) -> Option<Cell> {
+        let pattern = module.patterns.get(self.pattern)?;
+        if self.row + 1 < pattern.rows {
+            return module.cell(self.pattern, self.row + 1, channel).copied();
+        }
+        let next = module.orders.iter().skip(self.order + 1).find(|&&entry| entry != ORDER_SKIP)?;
+        module.cell(*next as usize, 0, channel).copied()
+    }
+
     /// Releases a channel's key.
     fn key_off(&mut self, song: &Song, channel: usize) {
         let module = &song.module;
@@ -4059,6 +4149,35 @@ mod tests {
         assert!(near(counts("med", 6.0 * 1_773_447.0 / 14_500.0 / 6.0, Some(MedClock::Timer)), 14_501.0));
         assert!(near(counts("med", 200.0, Some(MedClock::Beats(8))), 4.0 * 2_217.0));
         assert!(near(counts("med", 110.0, Some(MedClock::EightChannel)), 360.0 * 227.0 / 5.0));
+    }
+
+    #[test]
+    fn octamed_holds_a_note_and_lets_it_decay() {
+        // Speed 3, one channel: a note held for 4 ticks that then loses
+        // 16 a tick, and on the third row a second one, which command 08
+        // gives 2 ticks and no decay.
+        let mut cells = vec![Cell::default(); 6];
+        cells[0] = Cell { note: 61, instrument: 1, ..Cell::default() };
+        cells[3] = Cell { note: 61, instrument: 1, effect: EFFECT_HOLD, param: 0x02, ..Cell::default() };
+        let play = |second: Cell| {
+            let mut module = module(Format::Mod, cells.clone());
+            module.type_name = "med".to_string();
+            module.med_holds = vec![(4, 16)];
+            module.patterns[0].cells[1] = second;
+            module.initial_speed = 3;
+            let mut player = Player::new(Song::new(module), 48_000);
+            (0..15)
+                .map(|_| {
+                    player.next_tick();
+                    player.channel_voice(0).map_or(-1, |voice| (voice.volume * 64.0).round() as i32)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(play(Cell::default())[..9], [64, 64, 64, 64, 48, 32, 16, -1, -1]);
+        // An instrument number with no note holds on for the row.
+        let held = play(Cell { instrument: 1, ..Cell::default() });
+        assert_eq!(held[..9], [64, 64, 64, 64, 64, 64, 64, 48, 32]);
+        assert_eq!(held[9..12], [64, 64, -1]);
     }
 
     #[test]

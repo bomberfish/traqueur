@@ -818,6 +818,11 @@ pub struct OrpheusEnvelope {
     pub loop_: Option<(u8, u8)>,
 }
 
+/// OctaMED's command `08`, "hold and decay": the notes its channel starts
+/// after it, until an instrument number, are held for the low digit's ticks
+/// and then lose the high digit of volume a tick.
+pub const EFFECT_HOLD: u8 = 52;
+
 /// What OctaMED's tempo counts, which says how its player times a tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MedClock {
@@ -889,6 +894,10 @@ pub struct Module {
     /// How an OctaMED song's tempo is turned into time on the Amiga; not for
     /// its software-mixed songs.
     pub med_clock: Option<MedClock>,
+    /// Each OctaMED instrument's hold and decay, in the order of
+    /// [`instruments`](Module::instruments); zeros for the synthetic ones,
+    /// whose scripts see to it.
+    pub med_holds: Vec<(u8, u8)>,
     /// Channels keep to their own sides whatever the song's panning
     /// commands say, as on the Sound Blaster Pro.
     pub fixed_panning: bool,
@@ -1048,6 +1057,7 @@ impl Module {
             mix_rate: None,
             ultrasound: None,
             med_clock: None,
+            med_holds: Vec::new(),
             fixed_panning: false,
             linear_slides: false,
             old_effects: false,

@@ -26,9 +26,9 @@
 //! - libopenmpt's notes run eight semitones higher than the model's. A
 //!   file that goes there has all its notes written an octave lower, and
 //!   its key maps make up for it.
-//! - A sampled instrument's "hold" and "decay" become a volume envelope.
-//!   MED does not count the first tick of a row against them; the module
-//!   says so, and the player's envelopes rest on that tick.
+//! - A sampled instrument's "hold" and "decay" are kept for the player
+//!   ([`Module::med_holds`]), which counts them as the Amiga's player does,
+//!   and command `08` is written with [`EFFECT_HOLD`].
 //! - Tempos in an effect are whole numbers (those `Fxx` cannot say are
 //!   written with [`EFFECT_TEMPO`]); speeds stop at 31.
 //! - "Set pitch" is written with [`EFFECT_RETUNE`], the synth jump with
@@ -42,7 +42,7 @@ use std::collections::BTreeMap;
 use crate::load::reader::{LoadError, Pcm, Reader, Result};
 use crate::synth::{Change, Step, Synth};
 use crate::module::{
-    Cell, ChannelSetting, EFFECT_PARAMETER_LOW, EFFECT_RETUNE, EFFECT_SYNTH_JUMP, EFFECT_TEMPO, Envelope, EnvelopePoint, FirstTick, Format, Instrument, Loop,
+    Cell, ChannelSetting, EFFECT_HOLD, EFFECT_PARAMETER_LOW, EFFECT_RETUNE, EFFECT_SYNTH_JUMP, EFFECT_TEMPO, FirstTick, Format, Instrument, Loop,
     LoopKind, MedClock, Module, NOTE_CUT, NOTE_MAX,
     NOTE_MIN, ORDER_END, ORDER_SKIP, Pattern, Sample, VolCmd,
 };
@@ -465,6 +465,7 @@ enum Fx {
     OffsetPercentage,
     SynthJump,
     TonePortaDuration,
+    Hold,
 }
 
 impl Fx {
@@ -473,7 +474,7 @@ impl Fx {
     fn weight(self) -> u8 {
         match self {
             Fx::None => 0,
-            Fx::ExtraParam => 1,
+            Fx::Hold | Fx::ExtraParam => 1,
             Fx::SynthJump => 2,
             Fx::Tremolo => 3,
             Fx::Vibrato => 4,
@@ -774,7 +775,7 @@ fn convert_effect(cell: &mut Entry, command: u8, param: u8, param2: u8, context:
         0x06 if param != 0 => (Fx::VibratoVol, param),
         0x06 => (Fx::Vibrato, 0),
         // Hold and decay.
-        0x08 => return (Fx::None, 0),
+        0x08 => (Fx::Hold, param),
         // Ticks per line.
         0x09 if (1..=0x20).contains(&param) => (Fx::Speed, param),
         0x09 => return (Fx::None, 0),
@@ -1750,23 +1751,6 @@ fn read_songs(file: &mut Cursor, version: u8, channels: usize, song_count: usize
     Ok(songs)
 }
 
-/// The envelope that plays an instrument's hold and decay: full volume
-/// for `hold` ticks, then down to nothing.
-///
-/// MED counts neither against the first tick of a row; the module says
-/// so ([`Module::envelopes_skip_first_tick`]) and the player's envelopes
-/// stand still then.
-fn hold_envelope(hold: u8, decay: u8) -> Envelope {
-    let hold = hold.max(1) as u16;
-    let fall = if decay != 0 { 64 / decay as u16 } else { 0 };
-    let point = |tick: u16, value: u8| EnvelopePoint { tick, value };
-    let mut points = vec![point(0, 64), point(hold - 1, 64), point(hold + fall, 0)];
-    if hold == 1 {
-        points.remove(0);
-    }
-    Envelope { enabled: true, points, ..Envelope::default() }
-}
-
 /// One of a synthetic instrument's tables as a track of steps, with a
 /// [`Step::Mark`] before each command for jumps to land on. Jumps within
 /// the track and the hold's decay are left as byte offsets, and so is a
@@ -1930,6 +1914,7 @@ fn effect(entry: &Entry, below: Option<&Entry>, extended: bool) -> (u8, u8) {
         Fx::Midi if extended => (35, param),
         Fx::ExtraParam => (EFFECT_PARAMETER_LOW, param),
         Fx::SynthJump => (EFFECT_SYNTH_JUMP, param),
+        Fx::Hold => (EFFECT_HOLD, param),
         Fx::ExtraFinePorta | Fx::Midi | Fx::ChannelVolume | Fx::OffsetPercentage => (0, 0),
     }
 }
@@ -2141,12 +2126,9 @@ pub fn load(data: &[u8]) -> Result<Module> {
                 let shortest = if hardware_mixing { 113 } else { 55 };
                 instrument.synth = mapping.script.as_ref().map(|script| synth(script, samples, rest, shortest));
                 instrument.global_volume = mapping.volume.min(64) * 2;
-                if mapping.hold != 0 {
-                    instrument.volume_envelope = hold_envelope(mapping.hold, mapping.decay);
-                    instrument.fadeout = if mapping.decay != 0 { mapping.decay as u32 * 1024 } else { 65534 };
-                }
             }
             module.instruments.push(instrument);
+            module.med_holds.push(if mapping.synth { (0, 0) } else { (mapping.hold, mapping.decay) });
         }
         module.use_instruments = !module.instruments.is_empty();
         module.lone_instrument_restarts_envelopes = uses_instruments;
@@ -2625,11 +2607,7 @@ mod tests {
         assert_eq!((keys[49], keys[83], keys[84], keys[85], keys[96], keys[119]), ((50, 1), (84, 1), (73, 1), (74, 1), (73, 1), (84, 1)));
         let keys = &module.instruments[1].keymap;
         assert_eq!((keys[11], keys[49], keys[95], keys[96], keys[108]), ((12, 2), (38, 2), (84, 2), (73, 2), (73, 2)));
-        assert!(!module.instruments[0].volume_envelope.enabled);
-        let envelope = &module.instruments[1].volume_envelope;
-        assert!(envelope.enabled && envelope.sustain.is_none() && envelope.loop_.is_none());
-        let points: Vec<(u16, u8)> = envelope.points.iter().map(|point| (point.tick, point.value)).collect();
-        assert_eq!(points, [(0, 64), (1, 64), (6, 0)]);
+        assert!(!module.instruments[1].volume_envelope.enabled);
     }
 
     #[test]
@@ -2904,18 +2882,6 @@ mod tests {
         assert!(block.write_effect(1, Writer { fx: Fx::ChannelVolume, param: 9, row: 0, channel: Some(0), forwards: true }));
         assert_eq!((block.cells[0].vol_cmd, block.cells[0].vol, block.cells[0].fx), (Vol::Panning, 48, Fx::ChannelVolume));
         assert!(!block.write_effect(1, Writer { fx: Fx::Speed, param: 3, row: 0, channel: Some(0), forwards: true }));
-    }
-
-    #[test]
-    fn hold_and_decay_envelopes() {
-        let points = |hold, decay| -> Vec<(u16, u8)> {
-            hold_envelope(hold, decay).points.iter().map(|point| (point.tick, point.value)).collect()
-        };
-        // Full for `hold` ticks, then down by `decay` a tick.
-        assert_eq!(points(6, 0), [(0, 64), (5, 64), (6, 0)]);
-        assert_eq!(points(2, 16), [(0, 64), (1, 64), (6, 0)]);
-        assert_eq!(points(1, 64), [(0, 64), (2, 0)]);
-        assert_eq!(points(255, 1), [(0, 64), (254, 64), (319, 0)]);
     }
 
     #[test]
