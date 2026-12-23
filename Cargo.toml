@@ -3,6 +3,7 @@ name = "traqueur"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+repository = "https://github.com/bomberfish/traqueur"
 description = "A tracker module player built with GPUI, with its own replayer in safe Rust"
 
 [workspace]

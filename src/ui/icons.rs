@@ -38,13 +38,15 @@ pub enum Icon {
     Close,
     Square,
     Warn,
+    /// An arrow out of the app, for links.
+    Away,
     /// A folder's disclosure triangle, closed and open.
     Collapsed,
     Expanded,
 }
 
 impl Icon {
-    pub const ALL: [Icon; 33] = [
+    pub const ALL: [Icon; 34] = [
         Icon::Dot,
         Icon::Play,
         Icon::Pause,
@@ -76,6 +78,7 @@ impl Icon {
         Icon::Close,
         Icon::Square,
         Icon::Warn,
+        Icon::Away,
         Icon::Collapsed,
         Icon::Expanded,
     ];
@@ -139,6 +142,7 @@ impl Icon {
             Icon::Close => &[".......", "##...##", ".##.##.", "..###..", ".##.##.", "##...##", "......."],
             Icon::Square => &[".......", ".#####.", ".#...#.", ".#...#.", ".#...#.", ".#####.", "......."],
             Icon::Warn => &["...#...", "..###..", "..#.#..", ".##.##.", ".##.##.", "#######", "###.###"],
+            Icon::Away => &["..#####", ".....##", "....#.#", "...#..#", "..#...#", ".#.....", "#......"],
             Icon::Collapsed => &[".......", "..#....", "..##...", "..###..", "..##...", "..#....", "......."],
             Icon::Expanded => &[".......", ".......", ".#####.", "..###..", "...#...", ".......", "......."],
         }

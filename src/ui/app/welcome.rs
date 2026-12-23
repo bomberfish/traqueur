@@ -378,7 +378,20 @@ impl Traqueur {
                     t,
                 )
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.step_theme(1, cx))),
+            )
+            .child(section("about", t))
+            .child(
+                item("welcome-source", Icon::Away, "view the source".into(), "github", t)
+                    .on_click(|_, _, cx| cx.open_url(env!("CARGO_PKG_REPOSITORY"))),
             );
+        #[cfg(target_family = "wasm")]
+        {
+            menu = menu.child(
+                item("welcome-download", Icon::Down, "download for desktop".into(), "coming soon", t)
+                    .opacity(0.4)
+                    .on_click(|_, _, cx| cx.open_url(concat!(env!("CARGO_PKG_REPOSITORY"), "/releases"))),
+            );
+        }
 
         // Centred where it fits, scrolling where it does not.
         div().id("welcome").flex_1().min_h_0().w_full().overflow_y_scroll().child(
