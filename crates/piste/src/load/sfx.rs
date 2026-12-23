@@ -159,10 +159,10 @@ pub fn load(data: &[u8]) -> Result<Module> {
                 m.param = param;
                 let sliding = slide_rate[channel] != 0;
                 match command {
-                    0x1 => m.fx = Fx::Arpeggio,
+                    0x1 if !sliding => m.fx = Fx::Arpeggio,
                     // Portamento, as in Ultimate Soundtracker.
-                    0x2 if param & 0xF0 != 0 => m.set_fx(Fx::PortaDown, param >> 4),
-                    0x2 if param & 0x0F != 0 => m.set_fx(Fx::PortaUp, param & 0x0F),
+                    0x2 if !sliding && param & 0xF0 != 0 => m.set_fx(Fx::PortaDown, param >> 4),
+                    0x2 if !sliding && param & 0x0F != 0 => m.set_fx(Fx::PortaUp, param & 0x0F),
                     // The filter on and off; a slide under way comes first.
                     0x3 if !sliding => m.set_fx(Fx::ModEx, 0x00),
                     0x4 if !sliding => m.set_fx(Fx::ModEx, 0x01),
@@ -173,7 +173,6 @@ pub fn load(data: &[u8]) -> Result<Module> {
                         let volume = if command == 0x5 { volume.wrapping_add(param).min(0x3F) } else { volume.saturating_sub(param) };
                         if sliding {
                             m.set_volume_column(vol::VOLUME, volume);
-                            m.param = volume;
                         } else {
                             m.set_fx(Fx::Volume, volume);
                         }
@@ -202,6 +201,9 @@ pub fn load(data: &[u8]) -> Result<Module> {
                     m.note = if slide_to[channel] <= 120 { slide_to[channel] } else { 0 };
                     m.param = slide_rate[channel];
                     slide_to[channel] = 0;
+                } else {
+                    // The speed stays, whatever the row's own command says.
+                    m.param = 0;
                 }
                 m.fx = Fx::TonePorta;
             }
@@ -307,6 +309,21 @@ mod tests {
         file.extend(cells.concat());
         file.extend([1, 2, 3, 4, 5, 6, 7, 8]);
         file
+    }
+
+    #[test]
+    fn a_volume_command_leaves_the_slide_at_its_speed() {
+        let mut file = tiny(15);
+        // A note sliding up two semitones at speed 1, then two rows on a
+        // quieter volume.
+        let patterns = 530 + 130;
+        for (row, event) in [[0x01, 0xAC, 0x18, 0x21], [0; 4], [0, 0, 0x16, 0x0A]].into_iter().enumerate() {
+            file[patterns + row * 16..][..4].copy_from_slice(&event);
+        }
+        let module = load(&file).unwrap();
+        let cell = |row: usize| module.patterns[0].cells[row * 4];
+        assert_eq!((cell(1).effect, cell(1).param), (3, 1));
+        assert_eq!((cell(2).effect, cell(2).param), (3, 0));
     }
 
     #[test]
