@@ -16,6 +16,10 @@ use crate::module::{Cell, Format, Loop, LoopKind, Module, Pattern, Sample};
 const LENGTH: f64 = 1.92;
 
 fn song() -> Arc<Song> {
+    Song::new(module())
+}
+
+fn module() -> Module {
     let mut module = Module::new(Format::It);
     module.channels = 1;
     module.channel_settings = vec![Default::default()];
@@ -36,7 +40,7 @@ fn song() -> Arc<Song> {
     cells[0] = Cell { note: 61, instrument: 1, ..Cell::default() };
     module.patterns.push(Pattern { rows: 16, cells });
     module.orders = vec![0];
-    Song::new(module)
+    module
 }
 
 fn path(name: &str) -> PathBuf {
@@ -259,4 +263,74 @@ fn metadata_from_the_module() {
             ("MODULE_FORMAT".to_string(), "Impulse Tracker IT".to_string())
         ]
     );
+}
+
+#[test]
+fn an_export_to_memory_is_the_file() {
+    for encoding in [Encoding::Wav(Wav::default()), Encoding::Flac(Flac::default()), Encoding::Opus(Opus::default())] {
+        let song = song();
+        let metadata = Metadata::from_song(&song);
+        let path = path(&format!("memory.{}", encoding.extension()));
+        let mut player = Player::new(song.clone(), RATE);
+        export(&mut player, &path, &encoding, &metadata, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        let mut exporter = Exporter::new(Player::new(song, RATE), &encoding, metadata).unwrap();
+        while exporter.step().unwrap().is_some() {}
+        let (bytes, seconds) = exporter.finish().unwrap();
+        assert!((seconds - LENGTH).abs() < 0.01);
+        // A WAV file's ID3v2 fields come in any order, after the sound.
+        let sound = |bytes: &[u8]| {
+            let end = (0..bytes.len()).find(|at| bytes[*at..].starts_with(b"ID3 ")).unwrap_or(bytes.len());
+            bytes[..end].to_vec()
+        };
+        let file = std::fs::read(&path).unwrap();
+        assert_eq!(bytes.len(), file.len());
+        assert!(sound(&bytes) == sound(&file), "{:?}", encoding.kind());
+    }
+}
+
+#[test]
+fn aac_packets_make_a_tagged_file() {
+    let song = song();
+    let mut file = AacFile::new().unwrap();
+    for _ in 0..94 {
+        // A silent stereo packet.
+        file.packet(&[0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c]).unwrap();
+    }
+    let bytes = file.finish(1024, 92_160, &Metadata::from_song(&song)).unwrap();
+    let path = path("packets.m4a");
+    std::fs::write(&path, bytes).unwrap();
+    let tagged = lofty::read_from_path(&path).unwrap();
+    assert!((tagged.properties().duration().as_secs_f64() - 94.0 * 1024.0 / 48_000.0).abs() < 0.01);
+    assert_eq!(tagged.primary_tag().unwrap().get_string(ItemKey::TrackTitle), Some("Export Test"));
+}
+
+/// Each channel by itself, added up, is the whole song.
+#[test]
+fn channels_exported_apart_add_up() {
+    let mut module = module();
+    module.channels = 2;
+    module.channel_settings = vec![Default::default(); 2];
+    let mut cells = vec![Cell::default(); 32];
+    cells[0] = Cell { note: 61, instrument: 1, ..Cell::default() };
+    cells[9] = Cell { note: 68, instrument: 1, ..Cell::default() };
+    module.patterns = vec![Pattern { rows: 16, cells }];
+    let song = Song::new(module);
+    let render = |muted: Option<usize>| {
+        let mut player = Player::new(song.clone(), RATE);
+        if let Some(channel) = muted {
+            player.set_muted(channel, true);
+        }
+        let mut rendering = Rendering::new(&mut player);
+        let mut sound = Vec::new();
+        while let Some((left, _)) = rendering.block(&mut player) {
+            sound.extend_from_slice(left);
+        }
+        sound
+    };
+    let (whole, first, second) = (render(None), render(Some(1)), render(Some(0)));
+    assert!(whole.len() == first.len() && whole.len() == second.len());
+    assert!(second.iter().any(|value| value.abs() > 0.05));
+    for ((whole, first), second) in whole.iter().zip(&first).zip(&second) {
+        assert!((whole - first - second).abs() < 1e-5);
+    }
 }

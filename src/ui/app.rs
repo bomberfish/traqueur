@@ -6,6 +6,7 @@
 mod automix;
 mod chrome;
 mod detail;
+mod export;
 mod folders;
 mod list;
 mod menu;
@@ -13,7 +14,6 @@ mod pattern;
 mod playlist;
 mod scopes;
 mod settings;
-#[cfg(not(target_family = "wasm"))]
 mod video;
 mod welcome;
 
@@ -198,7 +198,6 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("backspace", ResetTempoPitch, root),
         KeyBinding::new("u", UnmuteAll, root),
         KeyBinding::new(mod_key!("-e"), ExportAudio, root),
-        #[cfg(not(target_family = "wasm"))]
         KeyBinding::new(mod_key!("-shift-e"), ExportVideo, root),
         KeyBinding::new(mod_key!("-shift-r"), RevealFile, root),
         KeyBinding::new("escape", Dismiss, root),
@@ -489,8 +488,12 @@ pub struct Traqueur {
     device: SharedString,
     /// The export running, if one is: what it makes and how far it is.
     exporting: Option<(&'static str, Arc<crate::export::Progress>)>,
-    #[cfg(not(target_family = "wasm"))]
-    video_export: Option<video::VideoExport>,
+    video_export: Option<Arc<crate::export::Progress>>,
+    /// The panel for exporting audio, if it is open.
+    export_panel: Option<export::ExportPanel>,
+    /// The formats and video codecs the browser can encode.
+    #[cfg(target_family = "wasm")]
+    encoders: (Vec<crate::export::Kind>, Vec<crate::config::VideoCodec>),
     /// The `ffmpeg` a video export would use.
     #[cfg(not(target_family = "wasm"))]
     ffmpeg: video::Ffmpeg,
@@ -686,8 +689,10 @@ impl Traqueur {
             bar_drag: false,
             device: "".into(),
             exporting: None,
-            #[cfg(not(target_family = "wasm"))]
             video_export: None,
+            export_panel: None,
+            #[cfg(target_family = "wasm")]
+            encoders: Default::default(),
             #[cfg(not(target_family = "wasm"))]
             ffmpeg: video::Ffmpeg::default(),
             frames: FrameMeter::default(),
@@ -700,8 +705,7 @@ impl Traqueur {
         };
 
         this.apply_config(cx);
-        #[cfg(not(target_family = "wasm"))]
-        this.find_ffmpeg(cx);
+        this.find_encoders(cx);
         if let Some(note) = this.cfg.note.take() {
             this.error(format!("config.toml: {note}"));
         }
@@ -1517,8 +1521,7 @@ impl Traqueur {
             self.pitch_semitones.hash(hasher);
             self.mutes.hash(hasher);
             self.exporting.is_some().hash(hasher);
-            #[cfg(not(target_family = "wasm"))]
-            (self.video_export.is_some(), self.ffmpeg.found()).hash(hasher);
+            (self.video_export.is_some(), self.can_export_video()).hash(hasher);
             // The name lists light up as notes trigger: follow the flashes
             // coarsely, and only while one of those lists is showing.
             if matches!(self.tab, DetailTab::Samples | DetailTab::Instruments) {
@@ -1811,12 +1814,14 @@ impl Traqueur {
     fn on_toggle_settings(&mut self, _: &ToggleSettings, _: &mut Window, cx: &mut Context<Self>) {
         self.show_settings = !self.show_settings;
         self.show_help = false;
+        self.export_panel = None;
         cx.notify();
     }
 
     fn on_toggle_help(&mut self, _: &ToggleHelp, _: &mut Window, cx: &mut Context<Self>) {
         self.show_help = !self.show_help;
         self.show_settings = false;
+        self.export_panel = None;
         cx.notify();
     }
 
@@ -1826,6 +1831,7 @@ impl Traqueur {
         }
         self.show_help = false;
         self.show_settings = false;
+        self.export_panel = None;
         cx.notify();
     }
 
@@ -1898,85 +1904,6 @@ impl Traqueur {
         if self.cfg.path.exists() {
             cx.open_with_system(&self.cfg.path);
         }
-    }
-
-    fn on_export_audio(&mut self, _: &ExportAudio, _: &mut Window, cx: &mut Context<Self>) {
-        self.export_audio(cx);
-    }
-
-    /// Asks where to export the current song, then renders it there in the
-    /// background. The name's extension picks the format (the dialog
-    /// suggests the one in the settings); while an export runs, this stops
-    /// it instead.
-    pub(crate) fn export_audio(&mut self, cx: &mut Context<Self>) {
-        if let Some((_, progress)) = &self.exporting {
-            progress.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-            return;
-        }
-        #[cfg(target_family = "wasm")]
-        {
-            self.error("export is not available in the browser");
-            cx.notify();
-        }
-        #[cfg(not(target_family = "wasm"))]
-        self.start_export(cx);
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    fn start_export(&mut self, cx: &mut Context<Self>) {
-        let Some(track) = self.track.clone() else { return };
-        let stem = track
-            .path
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "export".into());
-        let directory = track.path.parent().map(PathBuf::from).unwrap_or_default();
-        let export = self.cfg.config.export.clone();
-        let suggested = format!("{stem}.{}", export.format.extension());
-        let receiver = cx.prompt_for_new_path(&directory, Some(&suggested));
-        let settings = self.cfg.config.render_settings(self.tempo, 2f64.powf(self.pitch_semitones as f64 / 12.0));
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(path))) = receiver.await else { return };
-            let (path, encoding) = export.encoding_for(&path);
-            let progress = Arc::new(crate::export::Progress::default());
-            let Ok(started) = this.update(cx, |this, cx| {
-                // Another export may have begun while the dialog was open.
-                if this.exporting.is_some() {
-                    return false;
-                }
-                this.exporting = Some((encoding.kind().label(), progress.clone()));
-                this.wake_until = Instant::now() + Duration::from_secs(3600);
-                cx.notify();
-                true
-            }) else {
-                return;
-            };
-            if !started {
-                return;
-            }
-            let target = path.clone();
-            let song = track.song.clone();
-            let watched = progress.clone();
-            let result = cx
-                .background_executor()
-                .spawn(async move { crate::export::render(&song, &target, settings, encoding, &watched) })
-                .await;
-            this.update(cx, |this, cx| {
-                this.exporting = None;
-                this.wake_until = Instant::now();
-                let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-                match result {
-                    Ok(seconds) => this.info(format!("exported {name} ({})", format_time(seconds))),
-                    Err(_) if progress.cancel.load(std::sync::atomic::Ordering::Relaxed) => {
-                        this.info("export cancelled")
-                    }
-                    Err(error) => this.error(format!("export failed: {error}")),
-                }
-                this.wake(cx);
-            })
-            .ok();
-        })
-        .detach();
     }
 
     fn on_minimize(&mut self, _: &Minimize, window: &mut Window, _: &mut Context<Self>) {
@@ -2273,12 +2200,7 @@ impl Render for Traqueur {
             .on_action(cx.listener(Self::on_reset_tempo_pitch))
             .on_action(cx.listener(Self::on_unmute_all))
             .on_action(cx.listener(Self::on_export_audio))
-            .on_action(cx.listener(|this, action: &ExportVideo, window, cx| {
-                #[cfg(not(target_family = "wasm"))]
-                this.on_export_video(action, window, cx);
-                #[cfg(target_family = "wasm")]
-                let _ = (this, action, window, cx);
-            }))
+            .on_action(cx.listener(Self::on_export_video))
             .on_action(cx.listener(Self::on_reveal_file))
             .on_action(cx.listener(Self::on_open_config))
             .on_action(cx.listener(Self::on_minimize))
@@ -2389,6 +2311,9 @@ impl Render for Traqueur {
         }
         if self.show_help {
             root = root.child(self.render_help(&t, cx));
+        }
+        if let Some(panel) = self.render_export_panel(&t, cx) {
+            root = root.child(panel);
         }
         if let Some(menu) = self.render_context_menu(&t, cx) {
             root = root.child(menu);

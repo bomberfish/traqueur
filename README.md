@@ -63,7 +63,18 @@ needed rather than kept in memory. A page has one thread and no file
 system, so the audio is rendered from the sound callback and the frame
 loop rather than a thread of its own, settings are kept in the page's
 storage, the playlist is not brought back after a reload, and revealing
-files, copying paths and export are not there.
+files and copying paths are not there.
+
+Exports are downloads. WAV and FLAC are made by the app itself; AAC, Opus
+and the videos' H.264 and HEVC by the browser's own encoders (WebCodecs),
+so what is offered depends on the browser, and there is no MP3 or Vorbis.
+One file per channel comes as a `.zip`.
+
+The page can be installed as an app from the browser's menu, and then
+opens without a connection too. A new version is fetched while the old one
+runs and takes over the next time it is opened. (From `localhost` nothing
+is kept, so that a new build shows at once, unless the address ends in
+`?keep`.)
 
 The song shows in the browser's media menu and the system's now-playing
 display, and media keys work, also while the page is in the background.
@@ -187,7 +198,7 @@ These keys work after a click in the playlist; elsewhere the arrows,
 | `cmd-o` `cmd-shift-o` | open files, open a folder |
 | `cmd-z` | undo removing from the playlist |
 | `cmd-backspace` | clear the playlist |
-| `cmd-e` | export the song as WAV, FLAC, MP3, AAC, Vorbis or Opus (again to stop) |
+| `cmd-e` | export the song, or some of its channels together or apart, as WAV, FLAC, MP3, AAC, Vorbis or Opus (again to go ahead, and again to stop) |
 | `cmd-shift-e` | export the oscilloscopes as a video with the song (again to stop) |
 | `cmd-t` `cmd-shift-t` | next / previous theme |
 | `cmd-=` `cmd--` | text size |
@@ -309,6 +320,8 @@ paced by `CVDisplayLink` instead wherever one can still be started (it
 is deprecated; the view's own link takes over if not); that is the one
 change in the vendored copy of GPUI's macOS backend
 (`vendor/gpui_platform_macos`, wired in through `[patch.crates-io]`).
+The one of its web backend (`vendor/gpui_platform_web`) is there to build
+with web-sys's unstable APIs switched on, which WebCodecs needs.
 `TRAQUEUR_DISPLAY_LINK=ca` or `=cv` forces either.
 
 To check what a machine can do, apart from traqueur: `swift
@@ -328,12 +341,13 @@ sRGB).
 
 `cargo run --release --example probe -- song.mod` measures how fast
 `piste` renders a file; `cargo run --release --example video -- song.mod
-out.mp4 [h264|hevc|prores] [WxH] [fps]` exports a video without the app.
+out.mp4 [h264|hevc|prores] [WxH] [fps]` exports a video without the app,
+and `--example export -- song.mod folder [format] [split]` the sound.
 
 ## Licence
 
-MIT; see [LICENCE](LICENCE). The vendored copy of GPUI's macOS backend in
-`vendor/gpui_platform_macos` keeps its own Apache 2.0 licence. piste has
+MIT; see [LICENCE](LICENCE). The vendored copies of GPUI's macOS and web
+backends in `vendor/` keep their own Apache 2.0 licence. piste has
 code ported from other players, whose notices are in
 [crates/piste/THIRD-PARTY.md](crates/piste/THIRD-PARTY.md). The audio
 encoders have licences of their own, summarised in

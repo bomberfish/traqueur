@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
+use super::bit_rate;
 use crate::config::{VideoCodec, VideoConfig, VideoQuality};
 
 const EXECUTABLE: &str = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
@@ -166,16 +167,6 @@ pub fn filter(encoder: &str) -> String {
     };
     let upload = if encoder.ends_with("_vaapi") { ",hwupload" } else { "" };
     format!("format={format}{upload}")
-}
-
-/// Bit rate in kbit/s for `options`: bits per pixel per frame by quality.
-pub fn bit_rate(options: &VideoConfig) -> u64 {
-    let bits_per_pixel = match options.quality {
-        VideoQuality::Low => 0.04,
-        VideoQuality::Standard => 0.08,
-        VideoQuality::High => 0.16,
-    };
-    (options.width as f64 * options.height as f64 * options.fps as f64 * bits_per_pixel / 1000.0) as u64
 }
 
 /// Encoder options for `encoder` making `options`.

@@ -3120,7 +3120,10 @@ impl Player {
             }
             {
                 let voice = &mut self.voices[index];
-                if voice.dying && voice.gains.is_silent() && (voice.stopping || !voice.foreground) {
+                // (A muted one's volume is still up on an Ultrasound, and takes
+                // the time to be let go.)
+                let up = module.ultrasound.is_some() && voice.volume_set != ultrasound::CLOSED;
+                if voice.dying && voice.gains.is_silent() && !up && (voice.stopping || !voice.foreground) {
                     voice.active = false;
                     continue;
                 }
@@ -6245,6 +6248,28 @@ mod tests {
             let first = left.iter().position(|&sample| sample != 0.0).unwrap();
             assert!(late.contains(&first), "{channels} notes after {first} frames");
         }
+    }
+
+    #[test]
+    fn a_muted_channel_on_an_ultrasound_takes_its_time_all_the_same() {
+        // A note on every row of three channels: each lets go of the one
+        // before, which the card has to be told, heard or not.
+        let mut scream = module(Format::S3m, vec![note(61)]);
+        (scream.channels, scream.channel_settings) = (3, vec![Default::default(); 3]);
+        scream.patterns[0].cells = vec![note(61); 64 * 3];
+        scream.patterns[0].rows = 64;
+        scream.ultrasound = Some(crate::module::Ultrasound { voices: 16, stereo: true });
+        let song = Song::new(scream);
+        let last = |muted: bool| {
+            let mut player = Player::new(song.clone(), 48_000);
+            player.set_muted(0, muted);
+            player.set_muted(1, muted);
+            let (mut left, mut right, mut taps) = (vec![0.0; 40_000], vec![0.0; 40_000], vec![0.0; 120_000]);
+            player.render(&mut left, &mut right, Some(&mut taps));
+            taps.split_off(80_000)
+        };
+        assert!(last(true).iter().any(|&sample| sample != 0.0));
+        assert!(last(false) == last(true));
     }
 
     #[test]

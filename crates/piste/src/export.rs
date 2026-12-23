@@ -6,20 +6,27 @@
 //! `muxide` for the MP4 container, `vorbis_rs`, and `opus` with `ogg`.
 //! Tags are written by `lofty` where the encoder cannot write them itself.
 //!
-//! Only built with the `export` feature.
+//! Only built with the `export` feature. `export-pure` is the part of it
+//! that is all Rust, which also builds for WebAssembly: WAV and FLAC, and
+//! files made of AAC or Opus packets from elsewhere ([`AacFile`],
+//! [`OpusFile`]). There [`Exporter`] works a block at a time, in memory.
 
 mod codecs;
+mod packets;
 mod tags;
 #[cfg(test)]
 mod tests;
 
 use std::fmt;
-use std::io;
+use std::fs::File;
+use std::io::{self, Cursor, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::player::Player;
 use crate::song::Song;
+pub use packets::{AAC_FRAME, AacFile, OPUS_FRAME, OpusFile, adts_header};
 
 /// Every export is rendered at this rate. Opus needs it, and the other
 /// formats take it as well as any other.
@@ -304,10 +311,10 @@ impl From<io::Error> for Error {
 /// in seconds.
 ///
 /// The player is used as the caller has set it up (interpolation, tempo,
-/// repeat and so on) but renders at [`RATE`]; output stops when the song
-/// ends or at [`MAX_SECONDS`]. `progress` is told the share done, from 0.0
-/// to 1.0, after each block. Setting `cancel` stops the export and removes
-/// the unfinished file, as does any failure.
+/// muted channels, repeat and so on) but renders at [`RATE`]; output stops
+/// when the song ends or at [`MAX_SECONDS`]. `progress` is told the share
+/// done, from 0.0 to 1.0, after each block. Setting `cancel` stops the
+/// export and removes the unfinished file, as does any failure.
 pub fn export(
     player: &mut Player,
     path: &Path,
@@ -316,52 +323,167 @@ pub fn export(
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
 ) -> Result<f64, Error> {
-    let result = render(player, path, encoding, metadata, progress, cancel);
+    let file = File::create(path)?;
+    let result = export_to(player, Box::new(file), encoding, metadata, progress, cancel).and_then(|(seconds, finished)| {
+        let mut file = File::options().read(true).write(true).open(path)?;
+        tags::write(&mut file, encoding.kind(), metadata, &finished)?;
+        Ok(seconds)
+    });
     if result.is_err() {
         let _ = std::fs::remove_file(path);
     }
     result
 }
 
-fn render(
+fn export_to(
     player: &mut Player,
-    path: &Path,
+    out: Box<dyn codecs::Output>,
     encoding: &Encoding,
     metadata: &Metadata,
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
-) -> Result<f64, Error> {
-    let mut encoder = codecs::open(path, encoding, metadata)?;
-    player.set_rate(RATE);
-    // The share done is the song's own clock against its length: both run
-    // at the song's tempo, so a tempo setting changes neither.
-    let song_length = player.song().duration().max(0.001);
-    let start = player.position_seconds();
-    let limit = (MAX_SECONDS * RATE as f64) as u64;
-
-    let mut left = vec![0f32; BLOCK];
-    let mut right = vec![0f32; BLOCK];
-    let mut frames_total: u64 = 0;
+) -> Result<(f64, codecs::Finished), Error> {
+    let mut encoder = codecs::open(out, encoding, metadata)?;
+    let mut rendering = Rendering::new(player);
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }
-        let wanted = BLOCK.min((limit - frames_total) as usize);
-        let frames = player.render(&mut left[..wanted], &mut right[..wanted], None);
-        encoder.write(&left[..frames], &right[..frames])?;
-        frames_total += frames as u64;
-        let done = ((player.position_seconds() - start) / song_length).max(frames_total as f64 / limit as f64);
-        progress(done.clamp(0.0, 1.0) as f32);
-        if frames < wanted || frames_total >= limit {
-            break;
-        }
+        let Some((left, right)) = rendering.block(player) else { break };
+        encoder.write(left, right)?;
+        progress(rendering.done(player));
     }
     if cancel.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
     }
-    let finished = encoder.finish()?;
-    tags::write(path, encoding.kind(), metadata, &finished)?;
-    Ok(frames_total as f64 / RATE as f64)
+    Ok((rendering.seconds(), encoder.finish()?))
+}
+
+/// A song rendered for export a block at a time, at [`RATE`]: what
+/// [`export`] does, for a caller with an encoder of its own.
+pub struct Rendering {
+    left: Vec<f32>,
+    right: Vec<f32>,
+    frames: u64,
+    start: f64,
+    song_length: f64,
+    ended: bool,
+}
+
+impl Rendering {
+    /// Sets `player` to render from where it is. The same player has to be
+    /// given to the other functions.
+    pub fn new(player: &mut Player) -> Rendering {
+        player.set_rate(RATE);
+        Rendering {
+            left: vec![0.0; BLOCK],
+            right: vec![0.0; BLOCK],
+            frames: 0,
+            start: player.position_seconds(),
+            // The share done is the song's own clock against its length:
+            // both run at the song's tempo, so a tempo setting changes
+            // neither.
+            song_length: player.song().duration().max(0.001),
+            ended: false,
+        }
+    }
+
+    /// The next block, left and right, or `None` once the song has ended or
+    /// has reached [`MAX_SECONDS`].
+    pub fn block(&mut self, player: &mut Player) -> Option<(&[f32], &[f32])> {
+        let limit = (MAX_SECONDS * RATE as f64) as u64;
+        let wanted = BLOCK.min((limit - self.frames) as usize);
+        if self.ended || wanted == 0 {
+            return None;
+        }
+        let frames = player.render(&mut self.left[..wanted], &mut self.right[..wanted], None);
+        self.frames += frames as u64;
+        self.ended = frames < wanted;
+        Some((&self.left[..frames], &self.right[..frames]))
+    }
+
+    /// The share done, from 0.0 to 1.0.
+    pub fn done(&self, player: &Player) -> f32 {
+        let song = (player.position_seconds() - self.start) / self.song_length;
+        song.max(self.frames as f64 / (MAX_SECONDS * RATE as f64)).clamp(0.0, 1.0) as f32
+    }
+
+    /// Frames rendered so far.
+    pub fn frames(&self) -> u64 {
+        self.frames
+    }
+
+    pub fn seconds(&self) -> f64 {
+        self.frames as f64 / RATE as f64
+    }
+}
+
+/// An export to memory, a block at a time: for where there are no files or
+/// no thread to spend on it, as in a browser.
+pub struct Exporter {
+    player: Player,
+    rendering: Rendering,
+    encoder: Box<dyn codecs::Encoder>,
+    memory: Memory,
+    kind: Kind,
+    metadata: Metadata,
+}
+
+impl Exporter {
+    /// `player` as for [`export`].
+    pub fn new(mut player: Player, encoding: &Encoding, metadata: Metadata) -> Result<Exporter, Error> {
+        let memory = Memory::default();
+        Ok(Exporter {
+            encoder: codecs::open(Box::new(memory.clone()), encoding, &metadata)?,
+            rendering: Rendering::new(&mut player),
+            player,
+            memory,
+            kind: encoding.kind(),
+            metadata,
+        })
+    }
+
+    /// Does one block (some 85 ms of sound) and returns the share done, or
+    /// `None` when there is nothing left but to [`finish`](Self::finish).
+    pub fn step(&mut self) -> Result<Option<f32>, Error> {
+        let Some((left, right)) = self.rendering.block(&mut self.player) else { return Ok(None) };
+        self.encoder.write(left, right)?;
+        Ok(Some(self.rendering.done(&self.player)))
+    }
+
+    /// The file and its length in seconds.
+    pub fn finish(self) -> Result<(Vec<u8>, f64), Error> {
+        let finished = self.encoder.finish()?;
+        let mut file = std::mem::take(&mut *self.memory.lock());
+        tags::write(&mut file, self.kind, &self.metadata, &finished)?;
+        Ok((file.into_inner(), self.rendering.seconds()))
+    }
+}
+
+/// A file in memory, which the encoder writes and we keep.
+#[derive(Clone, Default)]
+struct Memory(Arc<Mutex<Cursor<Vec<u8>>>>);
+
+impl Memory {
+    fn lock(&self) -> MutexGuard<'_, Cursor<Vec<u8>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Write for Memory {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.lock().write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Seek for Memory {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.lock().seek(to)
+    }
 }
 
 /// Rounds to 16 bits with triangular dither, from a fixed seed so the same

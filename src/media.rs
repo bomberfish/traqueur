@@ -139,7 +139,7 @@ mod imp {
     use wasm_bindgen::prelude::*;
     use web_sys::{Blob, BlobPropertyBag, Event, HtmlAudioElement, Url};
 
-    // web-sys has these only behind its flag for unstable APIs.
+    // Only what is used here, and checked for as it is called.
     #[wasm_bindgen]
     extern "C" {
         type MediaSession;

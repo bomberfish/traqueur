@@ -9,7 +9,10 @@ description = "A tracker module replayer (MOD, S3M, XM, IT) in safe Rust"
 # Rendering songs to audio files (see `piste::export`). Off by default, so
 # the replayer itself has no dependencies and builds anywhere, the browser
 # included. The encoders build their C code from bundled sources.
-export = ["dep:hound", "dep:flacenc", "dep:mp3lame-encoder", "dep:fdk-aac", "dep:muxide", "dep:vorbis_rs", "dep:opus", "dep:ogg", "dep:lofty"]
+export = ["export-pure", "dep:mp3lame-encoder", "dep:fdk-aac", "dep:vorbis_rs", "dep:opus"]
+# The part of it that is all Rust, for where C code cannot be built: WAV and
+# FLAC, and the containers for AAC and Opus encoded by something else.
+export-pure = ["dep:hound", "dep:flacenc", "dep:muxide", "dep:ogg", "dep:lofty"]
 
 [dependencies]
 hound = { version = "3.5.1", optional = true }
