@@ -879,11 +879,13 @@ impl Player {
     }
 
     /// Writes a period to the chip, to which 0 is the longest, and which
-    /// cannot keep up with one much below 113.
+    /// cannot keep up with one much below 113 (as its emulation finds out
+    /// for itself).
     fn protracker_write(&mut self, channel: usize, period: i16) {
+        let shortest = if self.asks_for_words(&self.song.module) { 1 } else { 113 };
         self.channels[channel].period = match period as u16 as i32 {
             0 => 65536,
-            period => period.max(113),
+            period => period.max(shortest),
         } * 4;
     }
 
@@ -1232,6 +1234,6 @@ mod tests {
     fn ultimate_soundtracker_bends_from_the_row_s_own_note() {
         let ticks = older_ticks("Ultimate Soundtracker 1.0-1.21", 15, &[cell(61, 1, 2, 2), cell(0, 0, 2, 2)], 8);
         // With no note there it counts from nothing.
-        assert_eq!((ticks[5].0, ticks[7].0), (438, 113));
+        assert_eq!((ticks[5].0, ticks[7].0), (438, 2));
     }
 }

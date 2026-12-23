@@ -1006,6 +1006,30 @@ Not compared: how long the sound chip takes to start a waveform of the same
 length as the last. Not known: what the original plays when a sample is empty,
 or for a table entry of 1.3 that depends on where it was loaded.
 
+### The Amiga's sound chip
+
+Paula asks for its data a word (two samples) ahead. What has been asked for is
+looked at once a scan line, and each channel has its own slot in the next line
+at which its word is read. piste follows this for songs of up to four
+channels, by the state machine and slots in WinUAE's source, which has this
+where UADE, branched off long before, does not:
+
+- a note is heard one or two scan lines (64 to 128 microseconds) after it is
+  asked for, once its first two words are in;
+- at periods under about 124 a word can come too late, and the last one is
+  played again; no channel gets through more than two samples a line, which is
+  as fast as period 113.5.
+
+Nothing in 156 songs (33 MODs, 73 of other Amiga formats, 50 of Future
+Composer's; a minute of each) sounds or falls silent for it but for a tick
+or two at a time, where a sample ends or a waveform changes just after a tick, not just
+before.
+
+Not checked: WinUAE itself has not been run against it, only read. Not
+followed: how long each replay routine keeps a channel switched off before a
+note, about half a millisecond in ProTracker's, and the bytes a channel plays
+on for in that time.
+
 ### ChibiTracker
 
 ChibiTracker writes Impulse Tracker files and plays them its own way. Its
