@@ -1,6 +1,6 @@
 //! Unwrapping packed and container files before the format loaders see
-//! them: PowerPacker (`PP20`), XPK (`SQSH`), MMCMP, Unreal music packages
-//! and gzip.
+//! them: PowerPacker (`PP20`), XPK (`SQSH`), MMCMP, Unreal music packages,
+//! gzip and Pack-Ice.
 //!
 //! Every scheme here reads untrusted data, so nothing indexes without a
 //! check, every back-reference is tested against what has been produced,
@@ -9,6 +9,7 @@
 //! guess.
 
 pub mod gzip;
+pub mod ice;
 pub mod mmcmp;
 pub mod pp20;
 pub mod umx;
@@ -29,8 +30,10 @@ pub fn unpack(data: &[u8]) -> Option<Vec<u8>> {
 /// carries none of the signatures, another error when it carries one and
 /// its contents are damaged or unsupported.
 pub fn try_unpack(data: &[u8]) -> Result<Vec<u8>> {
-    let schemes: [fn(&[u8]) -> Result<Vec<u8>>; 5] =
-        [pp20::unpack, xpk::unpack, mmcmp::unpack, umx::unpack, gzip::unpack];
+    // Pack-Ice comes last: its oldest version is known only by how the file
+    // ends.
+    let schemes: [fn(&[u8]) -> Result<Vec<u8>>; 6] =
+        [pp20::unpack, xpk::unpack, mmcmp::unpack, umx::unpack, gzip::unpack, ice::unpack];
     for scheme in schemes {
         match scheme(data) {
             Err(LoadError::NotThisFormat) => continue,
