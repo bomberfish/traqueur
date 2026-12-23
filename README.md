@@ -103,8 +103,8 @@ families (ProTracker, Scream Tracker 3, FastTracker 2, Impulse Tracker)
 and played by one core. Unreal music packages (UMX) and gzipped modules
 open too.
 
-Files packed with PowerPacker, XPK (SQSH) or MMCMP are unpacked on the
-way in. Formats are recognised by content, not by file name.
+Files packed with PowerPacker, XPK (SQSH), MMCMP or Pack-Ice are unpacked
+on the way in. Formats are recognised by content, not by file name.
 
 Playback is checked against ports and clones of the original trackers
 where there are any (ProTracker, FastTracker 2, Scream Tracker 3, Impulse
