@@ -818,6 +818,24 @@ pub struct OrpheusEnvelope {
     pub loop_: Option<(u8, u8)>,
 }
 
+/// OctaMED's command `08`, "hold and decay": the notes its channel starts
+/// after it, until an instrument number, are held for the low digit's ticks
+/// and then lose the high digit of volume a tick.
+pub const EFFECT_HOLD: u8 = 52;
+
+/// What OctaMED's tempo counts, which says how its player times a tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MedClock {
+    /// A CIA timer: the tempo divides 470000, and the tempos up to 10 stand
+    /// for Soundtracker's.
+    Timer,
+    /// Beats per minute, with this many lines to the beat.
+    Beats(u8),
+    /// The five to eight channel mode: ten tempos, a tick being one buffer of
+    /// the mix.
+    EightChannel,
+}
+
 #[derive(Clone, Debug)]
 pub struct Module {
     pub format: Format,
@@ -873,6 +891,13 @@ pub struct Module {
     /// The Gravis Ultrasound a Scream Tracker file was saved with, whose
     /// pitches, levels and timing it was heard at.
     pub ultrasound: Option<Ultrasound>,
+    /// How an OctaMED song's tempo is turned into time on the Amiga; not for
+    /// its software-mixed songs.
+    pub med_clock: Option<MedClock>,
+    /// Each OctaMED instrument's hold and decay, in the order of
+    /// [`instruments`](Module::instruments); zeros for the synthetic ones,
+    /// whose scripts see to it.
+    pub med_holds: Vec<(u8, u8)>,
     /// Channels keep to their own sides whatever the song's panning
     /// commands say, as on the Sound Blaster Pro.
     pub fixed_panning: bool,
@@ -1031,6 +1056,8 @@ impl Module {
             pan_separation: 128,
             mix_rate: None,
             ultrasound: None,
+            med_clock: None,
+            med_holds: Vec::new(),
             fixed_panning: false,
             linear_slides: false,
             old_effects: false,

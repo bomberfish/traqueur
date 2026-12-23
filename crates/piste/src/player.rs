@@ -35,7 +35,7 @@ use voice::{EnvelopeCursor, Voice};
 
 use crate::mixer::{self, FRAC_BITS, Interpolation};
 use crate::module::{
-    Cell, DuplicateAction, DuplicateCheck, Format, Module, NOTE_CUT, NOTE_FADE, NOTE_OFF, NewNoteAction,
+    Cell, DuplicateAction, DuplicateCheck, EFFECT_HOLD, Format, MedClock, Module, NOTE_CUT, NOTE_FADE, NOTE_OFF, NewNoteAction,
     ORDER_END, ORDER_SKIP, PanLaw, Pitch, Sample, VolCmd,
 };
 use crate::paula::Amiga;
@@ -65,8 +65,28 @@ const CHUNK: usize = 512;
 const XM_NOTE_OFFSET: i32 = 12;
 
 /// Per-channel sequencer state: what the pattern has asked of the channel.
+/// OctaMED's hold and decay on a channel.
+#[derive(Clone, Copy, Default)]
+struct MedHold {
+    /// What the last instrument number, or command `08`, gave.
+    hold: u8,
+    decay: u8,
+    /// Ticks the sounding note is still held, if it is.
+    left: Option<u32>,
+    /// What it decays by, once held no longer, and what it loses a tick
+    /// while it does.
+    then: u8,
+    fading: u8,
+    /// In the five to eight channel mode: on each of the first four
+    /// channels, the volume of the Paula channel it shares, and on every
+    /// channel the volume last given to it.
+    paula: Option<i32>,
+    given: i32,
+}
+
 #[derive(Clone, Default)]
 struct Channel {
+    med: MedHold,
     /// The cell on the current row and its decoded effect.
     cell: Cell,
     fx: Fx,
@@ -1695,6 +1715,14 @@ impl Player {
             }
             latch.finish(self);
         }
+        if module.type_name == "med" {
+            for channel in 0..self.channels.len() {
+                self.med_hold(module, channel);
+            }
+            if module.med_clock == Some(MedClock::EightChannel) {
+                self.med_pairs();
+            }
+        }
         self.update_voices(&song);
 
         // Tempo is beats per minute at 24 ticks per beat. A tick is a whole
@@ -1725,21 +1753,13 @@ impl Player {
         frames as u32
     }
 
-    /// An Amiga MOD's tick in frames, fractions and all: ProTracker's CIA timer counts
-    /// 709379 Hz down from 1773447 / tempo (truncated) and fires on the
-    /// count after zero; with VBlank timing it is the PAL screen's 49.92 Hz.
+    /// An Amiga song's tick in frames, fractions and all: its CIA timer counts
+    /// 709379 Hz down from a number and fires on the count after zero; with
+    /// VBlank timing it is the PAL screen's 49.92 Hz. For an Amiga MOD the
+    /// number is ProTracker's, 1773447 / tempo (truncated), as Digi
+    /// Booster's is.
     fn amiga_tick(&self) -> Option<f64> {
         let module = &self.song.module;
-        // Amiga MODs: ProTracker's own, or any four-channel one, as an
-        // Amiga played them all. (Not other formats under MOD rules, nor
-        // the PC's many-channel MODs.)
-        let amiga = module.format == Format::Mod
-            && module.pitch == Pitch::Family
-            && module.type_name == "mod"
-            && (module.channels == 4 || self.quirks.has(Quirk::TempoOnSecondTick));
-        if self.tempo_fraction != 0 {
-            return None;
-        }
         // Scream Tracker's own files on a Sound Blaster, which is sent a
         // million over 23 bytes a second, in mono and in stereo.
         if module.format == Format::S3m && module.mix_rate.is_some() {
@@ -1756,16 +1776,39 @@ impl Player {
             let count = 1_193_180 / hertz;
             return Some(self.rate as f64 * count as f64 * 132.0 / 157_500_000.0 / self.tempo_factor);
         }
-        if !amiga {
-            return None;
-        }
         const CIA_CLOCK: f64 = 28_375_160.0 / 40.0;
-        let hertz = if self.quirks.has(Quirk::VblankTiming) {
-            28_375_160.0 / 8.0 / (313.0 * 227.0)
-        } else {
-            CIA_CLOCK / ((1_773_447 / self.tempo.max(1)) + 1) as f64
+        const VBLANK: f64 = 28_375_160.0 / 8.0 / (313.0 * 227.0);
+        let cia = |count: u32| count as f64 + 1.0;
+        let tempo = self.tempo as f64 + self.tempo_fraction as f64 / TEMPO_UNIT as f64;
+        // How many of the CIA's counts a tick lasts.
+        let counts = match module.type_name.as_str() {
+            // Amiga MODs: ProTracker's own, or any four-channel one, as an
+            // Amiga played them all. (Not other formats under MOD rules, nor
+            // the PC's many-channel MODs.)
+            "mod" if module.format == Format::Mod
+                && module.pitch == Pitch::Family
+                && (module.channels == 4 || self.quirks.has(Quirk::TempoOnSecondTick)) =>
+            {
+                if self.quirks.has(Quirk::VblankTiming) {
+                    CIA_CLOCK / VBLANK
+                } else if self.tempo_fraction != 0 {
+                    // Soundtracker's own tempo, which set the timer to a
+                    // number the fraction was worked out from.
+                    cia((CIA_CLOCK * 2.5 / tempo).round() as u32)
+                } else {
+                    cia(1_773_447 / self.tempo.max(1))
+                }
+            }
+            "digi" => cia(1_773_447 / self.tempo.max(1)),
+            // Oktalyzer keeps the screen's time.
+            "okt" => CIA_CLOCK / VBLANK * 125.0 / tempo.max(1.0),
+            // A SoundFX file holds the number itself; the tempo was made
+            // from it.
+            "sfx" | "sfx2" => cia((14_565.0 * 122.0 / tempo.max(1.0)).round() as u32),
+            "med" => med_counts(module.med_clock?, tempo),
+            _ => return None,
         };
-        Some(self.rate as f64 / (hertz * self.tempo_factor))
+        Some(self.rate as f64 * counts / (CIA_CLOCK * self.tempo_factor))
     }
 
     /// How many bytes Scream Tracker counts to a tick on a Sound Blaster.
@@ -2866,6 +2909,97 @@ impl Player {
         voice.fade = 65536;
     }
 
+    /// A tick of OctaMED's hold and decay, which its player counts itself: a
+    /// note is held for so many ticks, and on into each row that has an
+    /// instrument number and no note, or a note to slide to; then it loses
+    /// its decay in volume every tick, or with no decay is cut.
+    fn med_hold(&mut self, module: &Module, channel: usize) {
+        let cell = self.channels[channel].cell;
+        let delay = self.channels[channel].delay;
+        let has_note = (1..=120).contains(&cell.note);
+        let glide = matches!(self.channels[channel].fx, Fx::TonePorta(_) | Fx::TonePortaVol(_))
+            || cell.vol_cmd == VolCmd::TonePorta;
+        let begins = self.tick == 0 && self.pass == 0;
+        let next = if begins { self.next_cell(module, channel) } else { None };
+        let state = &mut self.channels[channel];
+        if begins {
+            if cell.instrument != 0 {
+                (state.med.hold, state.med.decay) =
+                    module.med_holds.get(cell.instrument as usize - 1).copied().unwrap_or_default();
+            }
+            if cell.effect == EFFECT_HOLD {
+                (state.med.hold, state.med.decay) = (cell.param & 0x0F, cell.param >> 4);
+            }
+        }
+        if has_note && !glide && self.pass == 0 && self.tick == delay {
+            // (The player keeps the count in a signed byte.)
+            let synthetic = module
+                .instruments
+                .get(state.instrument.wrapping_sub(1))
+                .is_some_and(|instrument| instrument.synth.is_some());
+            state.med.left = (!synthetic && (1..128).contains(&state.med.hold)).then_some(state.med.hold as u32);
+            state.med.then = state.med.decay;
+            state.med.fading = 0;
+        }
+        let goes_on = next.is_some_and(|next| {
+            let slides = next.effect == 3 || next.vol_cmd == VolCmd::TonePorta;
+            if next.note == 0 { next.instrument != 0 } else { slides }
+        });
+        if let Some(left) = &mut state.med.left {
+            if goes_on {
+                *left += self.speed;
+            }
+            match left.checked_sub(1) {
+                Some(rest) => *left = rest,
+                None => {
+                    state.med.left = None;
+                    state.med.fading = state.med.then;
+                    if state.med.then == 0 {
+                        self.voices[channel].active = false;
+                    }
+                }
+            }
+        }
+        if state.med.fading != 0 {
+            state.volume = (state.volume - state.med.fading as i32).max(0);
+            if state.volume == 0 {
+                state.med.fading = 0;
+            }
+        }
+    }
+
+    /// Channels 1 and 5, 2 and 6 and so on are mixed into one of Paula's
+    /// channels in the five to eight channel mode, and have its volume: the
+    /// last one either of them was given.
+    fn med_pairs(&mut self) {
+        for first in 0..self.channels.len().min(8).saturating_sub(4) {
+            let second = first + 4;
+            let mut volume = self.channels[first].med.paula.unwrap_or(64);
+            for channel in [first, second] {
+                let state = &self.channels[channel];
+                if state.volume != state.med.given {
+                    volume = state.volume;
+                }
+            }
+            self.channels[first].med.paula = Some(volume);
+            for channel in [first, second] {
+                let state = &mut self.channels[channel];
+                (state.volume, state.med.given) = (volume, volume);
+            }
+        }
+    }
+
+    /// The cell a channel is to play on the row after this one, going by the
+    /// order list alone: jumps are not looked for.
+    fn next_cell(&self, module: &Module, channel: usize) -> Option<Cell> {
+        let pattern = module.patterns.get(self.pattern)?;
+        if self.row + 1 < pattern.rows {
+            return module.cell(self.pattern, self.row + 1, channel).copied();
+        }
+        let next = module.orders.iter().skip(self.order + 1).find(|&&entry| entry != ORDER_SKIP)?;
+        module.cell(*next as usize, 0, channel).copied()
+    }
+
     /// Releases a channel's key.
     fn key_off(&mut self, song: &Song, channel: usize) {
         let module = &song.module;
@@ -3621,6 +3755,40 @@ impl GlobalLatch {
     }
 }
 
+/// The CIA counts in one of OctaMED's ticks, from the tempo the loader made of
+/// the song's own number: the number is found again, and the player's
+/// arithmetic done with it.
+fn med_counts(clock: MedClock, tempo: f64) -> f64 {
+    /// What its player sets the timer to for Soundtracker's tempos, 1 to 10.
+    const OLD: [u32; 10] = [2417, 4833, 7250, 9666, 12083, 14500, 16916, 19332, 21436, 24163];
+    let tempo = tempo.max(1.0);
+    match clock {
+        MedClock::Timer => {
+            // (Where an old tempo and a new one make the same beats per
+            // minute, their timer counts are all but the same too.)
+            let old = (1..=10u32).find(|&old| (6.0 * 1_773_447.0 / 14_500.0 / old as f64 - tempo).abs() <= 0.5);
+            let count = match old {
+                Some(old) => OLD[old as usize - 1],
+                None => 470_000 / ((tempo * 0.264).round() as u32).max(11),
+            };
+            count as f64 + 1.0
+        }
+        MedClock::Beats(lines) => {
+            let lines = lines.max(1) as u32;
+            let number = (tempo * 4.0 / lines as f64).round() as u32;
+            // The player runs on every fourth interrupt.
+            4.0 * ((1_773_447 / (number * lines).max(1)) as f64 + 1.0)
+        }
+        MedClock::EightChannel => {
+            // The tempos the loader names them by, and the mix buffer of each
+            // in bytes, played at period 227.
+            const TEMPOS: [u32; 10] = [179, 164, 152, 141, 131, 123, 116, 110, 104, 99];
+            let at = TEMPOS.iter().position(|&beats| tempo.round() as u32 >= beats).unwrap_or(9);
+            (220 + 20 * at) as f64 * 227.0 / 5.0
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3989,6 +4157,86 @@ mod tests {
         assert_eq!(protracker_arpeggio(113 * 4, 2, 0, true, true), 850 * 4);
         assert_eq!(protracker_arpeggio(113 * 4, 3, 0, true, true), 802 * 4);
         assert_eq!(protracker_arpeggio(protracker_period(83, -1, true), 2, -1, true, true), 65536 * 4);
+    }
+
+    #[test]
+    fn an_amiga_tick_lasts_as_long_as_its_timer_says() {
+        // The timer counts of a tick, at the CIA's 709379 Hz.
+        let counts = |type_name: &str, tempo: f64, clock: Option<MedClock>| {
+            let mut module = module(Format::Mod, vec![Cell::default(); 4]);
+            module.channels = 4;
+            module.channel_settings = vec![Default::default(); 4];
+            module.type_name = type_name.to_string();
+            module.med_clock = clock;
+            module.set_initial_tempo(tempo);
+            let mut player = Player::new(Song::new(module), 709_379);
+            player.next_tick() as f64
+        };
+        let near = |a: f64, b: f64| (a - b).abs() <= 1.0;
+        assert!(near(counts("digi", 146.0, None), 12_147.0));
+        // Soundtracker's tempo 184 sets the timer to (240 - 184) * 122.
+        assert!(near(counts("mod", 709_379.0 * 2.5 / 6_832.0, None), 6_833.0));
+        // SoundFX's file says 5257.
+        assert!(near(counts("sfx", 14_565.0 * 122.0 / 5_257.0, None), 5_258.0));
+        // The screen's frame.
+        assert!(near(counts("okt", 125.0, None), 14_209.0));
+        // OctaMED: 470000 over tempo 33, Soundtracker's tempo 6, 100 beats
+        // a minute of 8 lines, and the eighth of the 8-channel tempos.
+        assert!(near(counts("med", 33.0 / 0.264, Some(MedClock::Timer)), 14_243.0));
+        assert!(near(counts("med", 6.0 * 1_773_447.0 / 14_500.0 / 6.0, Some(MedClock::Timer)), 14_501.0));
+        assert!(near(counts("med", 200.0, Some(MedClock::Beats(8))), 4.0 * 2_217.0));
+        assert!(near(counts("med", 110.0, Some(MedClock::EightChannel)), 360.0 * 227.0 / 5.0));
+    }
+
+    #[test]
+    fn octamed_holds_a_note_and_lets_it_decay() {
+        // Speed 3, one channel: a note held for 4 ticks that then loses
+        // 16 a tick, and on the third row a second one, which command 08
+        // gives 2 ticks and no decay.
+        let mut cells = vec![Cell::default(); 6];
+        cells[0] = Cell { note: 61, instrument: 1, ..Cell::default() };
+        cells[3] = Cell { note: 61, instrument: 1, effect: EFFECT_HOLD, param: 0x02, ..Cell::default() };
+        let play = |second: Cell| {
+            let mut module = module(Format::Mod, cells.clone());
+            module.type_name = "med".to_string();
+            module.med_holds = vec![(4, 16)];
+            module.patterns[0].cells[1] = second;
+            module.initial_speed = 3;
+            let mut player = Player::new(Song::new(module), 48_000);
+            (0..15)
+                .map(|_| {
+                    player.next_tick();
+                    player.channel_voice(0).map_or(-1, |voice| (voice.volume * 64.0).round() as i32)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(play(Cell::default())[..9], [64, 64, 64, 64, 48, 32, 16, -1, -1]);
+        // An instrument number with no note holds on for the row.
+        let held = play(Cell { instrument: 1, ..Cell::default() });
+        assert_eq!(held[..9], [64, 64, 64, 64, 64, 64, 64, 48, 32]);
+        assert_eq!(held[9..12], [64, 64, -1]);
+    }
+
+    #[test]
+    fn octamed_shares_a_volume_between_the_channels_it_mixes() {
+        let mut pairs = module(Format::Mod, vec![Cell::default(); 2 * 5]);
+        pairs.channels = 5;
+        pairs.channel_settings = vec![Default::default(); 5];
+        pairs.type_name = "med".to_string();
+        pairs.med_clock = Some(MedClock::EightChannel);
+        pairs.patterns[0].rows = 2;
+        let note = note(61);
+        pairs.patterns[0].cells[0] = note;
+        pairs.patterns[0].cells[4] = note;
+        // The fifth channel's volume is the first's too.
+        pairs.patterns[0].cells[9] = Cell { effect: 0xC, param: 16, ..Cell::default() };
+        pairs.initial_speed = 1;
+        let mut player = Player::new(Song::new(pairs), 48_000);
+        let mut levels = |_| {
+            player.next_tick();
+            [0, 4].map(|channel| player.channel_voice(channel).unwrap().volume)
+        };
+        assert_eq!([levels(0), levels(1)], [[1.0, 1.0], [0.25, 0.25]]);
     }
 
     #[test]

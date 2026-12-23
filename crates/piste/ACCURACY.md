@@ -407,6 +407,42 @@ What the comparison does not cover:
 - one channel modulating the next, in SoundTracker III to VI (effects 3 to B),
   which piste does not play.
 
+### Against the whole machine
+
+UADE emulates the Amiga itself and runs a replay routine for each format, so
+it hears what registers do not show. Songs from Modland and a few at hand are
+played in it and in piste, and the four channels compared as sound, every
+fiftieth of a second.
+
+Of eight songs each, the number in which no channel is heard for two such
+stretches or more in one and not in the other: OctaMED MMD0 8 (it was none),
+MMD1 7 (2), MMD2 8 (2), Oktalyzer 8 (3) and SoundFX 8 (1). All eight Digi
+Booster songs agree too, once their eight channels are added up into Paula's
+four.
+
+What that found:
+
+- ticks. Each of these formats now lasts what its player sets the Amiga to,
+  where they were whole frames of a rounded tempo;
+- OctaMED's hold and decay, which its player counts itself, and command `08`;
+- in its five to eight channel mode, instrument volumes are not read, and two
+  channels have one volume;
+- a SoundFX slide took the volume of a command for its speed.
+
+Where the two still differ, and piste is left as it is:
+
+- UADE plays StarTrekker's synthetic instruments with Audio Sculpture's
+  routine. Its levels differ, and it starts `426f418a` past an `F00`;
+- it runs Ultimate Soundtracker 1.0 to 1.21 songs off the timer at 121 beats
+  a minute, where they were played on the screen's 50 Hz. At its tempo, the
+  three songs tried are the same throughout. It does the same for 1.8 and
+  2.0, which did use the timer: there it may be right and piste, which plays
+  125, wrong;
+- in `1db121fd` it reads effect 1 as an arpeggio, piste (as libopenmpt does)
+  as a slide up. The parameters look like an arpeggio's;
+- Oktalyzer's and OctaMED's 5-8 channel ticks differ by 0.01% and 0.15%, the
+  latter because UADE mixes at the higher of the player's two rates.
+
 ### StarTrekker
 
 StarTrekker 1.2 and 1.3 have synthetic instruments, which they save beside the
