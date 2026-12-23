@@ -137,6 +137,15 @@ them; much of how these files are meant to sound is in those hard edges.
 `a500` (with that machine's fixed low-pass) or `off` (ordinary
 interpolation). The LED filter follows the music's `E0x` commands.
 
+### Sound Blaster sound
+
+Scream Tracker 2 and 3, MultiTracker and Composer 669 mixed for a Sound
+Blaster in eight bits, which leaves a slight roughness that comes and
+goes with the notes. Songs they saved are mixed with the same arithmetic,
+unless `audio.sound_blaster` is `false`. It goes with the `authentic`
+interpolation, and does not apply to songs made on a Gravis Ultrasound or
+with AdLib instruments.
+
 ## Using it
 
 Drop files or folders on the window, or open them with the keys below.
@@ -243,6 +252,7 @@ separation = 100         # stereo separation, 0 (mono) to 200
 ramping = true           # smooth volume changes to avoid clicks
 quirks = true            # imitate each tracker's habits
 amiga = "a1200"          # a500, a1200, off
+sound_blaster = true     # mix in eight bits what was made on a Sound Blaster
 
 [playback]
 repeat = "off"           # off, all, one

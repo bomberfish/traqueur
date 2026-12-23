@@ -151,6 +151,10 @@ pub struct AudioConfig {
     /// Play MOD files through an emulation of the Amiga's sound chip:
     /// `a500` (with its fixed low-pass), `a1200` (brighter) or `off`.
     pub amiga: Amiga,
+    /// Mix songs from the trackers written for a Sound Blaster in its eight
+    /// bits, as they did, with the roughness that gives. Only with the
+    /// `authentic` interpolation.
+    pub sound_blaster: bool,
 }
 
 impl Default for AudioConfig {
@@ -162,6 +166,7 @@ impl Default for AudioConfig {
             ramping: true,
             quirks: true,
             amiga: Amiga::default(),
+            sound_blaster: true,
         }
     }
 }
@@ -485,6 +490,7 @@ impl Config {
             ramping: self.audio.ramping,
             quirks: self.audio.quirks,
             amiga: self.audio.amiga,
+            sound_blaster: self.audio.sound_blaster,
             repeat_track: self.playback.repeat == Repeat::One,
             tempo,
             pitch,

@@ -35,7 +35,7 @@ The same API goes as deep as an app wants; traqueur has no other.
 | Where the song is, exact to the frame | `order`, `row`, `tick`, `rows_begun`, `frames_into_row` |
 | What is playing: notes, instruments, volume, panning, pitch | `channel_voice`, `voices_sounding`, `channel_level` |
 | Seeking, muting, speed, pitch, interpolation, Amiga sound | `seek_seconds`, `set_muted`, `set_tempo_factor`, ... |
-| Mixing at the rate the song's own tracker did | `set_native_rate` |
+| Mixing at the rate the song's own tracker did, and in a Sound Blaster's eight bits | `set_native_rate`, `set_eight_bit` |
 | Reading a song through without sound | `skip_tick` |
 | Everything in the file: patterns, samples, envelopes, quirks | `Song::module` |
 | Pattern text as a tracker shows it | `text::format_cell` |
@@ -95,6 +95,8 @@ a duration is found once by running the sequencer with the mixer off.
   emulation of its sound chip (band-limited steps, data read in the
   chip's own slots in each scan line) and the A500/A1200 output filters,
   the LED filter following `E0x`.
+- *Sound Blaster* (`soundblaster.rs`): the volume tables and eight-bit sums
+  of the trackers that mixed for that card.
 
 **Quirks** (`quirks.rs`). What a tracker's manual promised is plain
 format behaviour; what it did by accident, and music came to rely on, is

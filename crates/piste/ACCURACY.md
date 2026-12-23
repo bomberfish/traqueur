@@ -594,8 +594,31 @@ What remains:
   round;
 - why two of the 68 songs score 0.766 and 0.858, when the rest are above 0.91.
   Both keep time with the recording to within a few frames throughout;
-- how far apart a real Ultrasound put the sides;
-- the Sound Blaster's eight-bit mixing, which piste does in full.
+- how far apart a real Ultrasound put the sides.
+
+### The Sound Blaster's eight bits
+
+Scream Tracker 2 and 3, MultiTracker and Composer 669 mixed in the eight bits
+an early Sound Blaster took. `Player::set_eight_bit` (on in traqueur, off by
+default in piste) does so with their own arithmetic: a table for each volume,
+a sum for each side, and what brings that down to a byte. Scream Tracker 3's is
+from st3play; the others' was read from Scream Tracker 2.3, MultiTracker 1.01b
+and Composer 669 1.3. How it compares, in short windows each lined up by itself:
+
+| Tracker | Against | Bytes the same in full | in eight bits |
+| --- | --- | --- | --- |
+| Scream Tracker 3 | st3play, three songs | 2% to 11% | 46% to 96% |
+| Composer 669 | a model using the program's own table, one song | 0% | 57% |
+
+Where they part, a voice is a fraction of a sample earlier or later; where all
+the voices line up, every byte agrees. Four more Scream Tracker songs could not
+be lined up this way, with or without the eight bits. One MultiTracker song was
+compared with a recording: in its quiet moments piste was 7 to 12 dB short of
+treble above 3 kHz, and is now 1 to 6. Recordings of Scream Tracker 2 came
+out the same either way, so its part rests on the program's code alone.
+
+Composer 669's table is lower the quieter the voice, which pushes its whole side
+down a little: a fault of the program's, and kept.
 
 ### Scream Tracker 2
 

@@ -324,6 +324,14 @@ impl Traqueur {
             .child(section("sound", t))
             .child(line("interpolation", t).child(interpolation))
             .child(line("amiga", t).child(amiga))
+            .child(line("sound blaster", t).child(toggle(
+                "8-bit mixing",
+                config.audio.sound_blaster,
+                Some("mix Scream Tracker, MultiTracker and Composer 669 songs in the eight bits a Sound Blaster took, as those trackers did, with the slight roughness that gives; goes with authentic interpolation"),
+                t,
+                cx,
+                |config| config.audio.sound_blaster = !config.audio.sound_blaster,
+            )))
             .child(line("stereo", t).child(stepper(
                 "separation",
                 format!("{}%", config.audio.separation),
