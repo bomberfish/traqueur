@@ -21,4 +21,7 @@ fi
 cargo rustc --lib --target wasm32-unknown-unknown $flag --crate-type cdylib
 dir=target/wasm32-unknown-unknown/$profile
 "${WASM_BINDGEN:-wasm-bindgen}" --target web --no-typescript --out-dir web/pkg "$dir/traqueur.wasm"
+# What the service worker tells one build from another by.
+version=$(cat web/index.html web/sw.js web/manifest.webmanifest web/icons/* web/pkg/traqueur.js web/pkg/traqueur_bg.wasm | cksum | tr ' ' '-')
+echo "self.VERSION = \"$version\";" > web/pkg/version.js
 echo "built web/pkg; serve the web/ directory over http and open index.html"

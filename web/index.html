@@ -3,6 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="A player for tracker music: MOD, XM, S3M, IT and many more.">
+<meta name="theme-color" content="#000000">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icons/180.png">
 <title>traqueur</title>
 <style>
   html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
@@ -12,7 +17,32 @@
 <body>
 <script type="module">
   import init from "./pkg/traqueur.js";
-  init();
+
+  // The service worker keeps the app for use without a connection. Not on
+  // this machine's own server, where a new build should show at once: add
+  // ?keep to the address to have it there.
+  const local = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+  const keep = "serviceWorker" in navigator && (!local || location.search === "?keep");
+
+  // A newer build that was fetched last time takes over now, before
+  // anything of the old one has started. True if the page is to load again.
+  async function renewed() {
+    const waiting = (await navigator.serviceWorker.getRegistration())?.waiting;
+    if (!waiting) return false;
+    const over = new Promise(done => {
+      navigator.serviceWorker.addEventListener("controllerchange", () => done(true), { once: true });
+      setTimeout(() => done(false), 3000);
+    });
+    waiting.postMessage("take over");
+    return over;
+  }
+
+  if (keep && await renewed().catch(() => false)) {
+    location.reload();
+  } else {
+    await init();
+    if (keep) navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).catch(() => {});
+  }
 </script>
 </body>
 </html>
