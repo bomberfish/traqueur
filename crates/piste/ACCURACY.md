@@ -189,7 +189,7 @@ windows over about the first half minute.
 | Scream Tracker 3.03, Gravis Ultrasound | 2 | 0.976 and 0.997 |
 | MultiTracker 1.01b, Sound Blaster Pro at 20,000 Hz | 19 | 0.793 to 0.982 |
 | MultiTracker 1.01b, Gravis Ultrasound | 68 | 0.829 to 0.997 |
-| Scream Tracker 2.3, Sound Blaster at 15,909 Hz | 24 | 0.695 to 0.976 |
+| Scream Tracker 2.3, Sound Blaster at 15,909 Hz | 23 | 0.988 to 0.998 |
 | X-Tracker 1.03, Gravis Ultrasound | 23 | 0.837 to 0.998 |
 | PolyTracker 2.03, Gravis Ultrasound | 25 | 0.854 to 0.997 |
 | Composer 669 1.3, Sound Blaster Pro at 21,739 Hz | 26 | 0.863 to 0.996 |
@@ -215,6 +215,16 @@ as level beside the recording's:
 | | 11 to 16 kHz | 0.34, +11.4 dB | 0.80, +5.3 dB |
 | Scream Tracker 3, Ultrasound (38,588 Hz) | 8 to 19 kHz | 0.41, +2.0 dB | 0.40, 0.0 dB |
 
+The Sound Blaster Pro also had a filter for the treble, which a program could
+switch off. Recorded with the emulator's allowed and forbidden, Scream Tracker 3
+and Composer 669 switch it off, and MultiTracker does not: its songs were 8 dB
+down at 4 kHz there, and 16 at 8 kHz. (What is left of a difference in the
+others is a gentle slope of the emulator's own.) `Player::set_card_filter` has it,
+as a Butterworth of the second order at 3.2 kHz, which is what people who
+measured the card describe; the emulator's is two of the first. Two MultiTracker
+songs go from 0.943 to 0.971 and from 0.900 to 0.958 with it. It is off by
+default, for no file says that its author had that model.
+
 Impulse Tracker's Sound Blaster 16 driver mixes at 45,454 Hz, near enough to
 48,000 that it was long left out, but what it folds down is heard. Six songs of
 Impulse Tracker's recorded in 2.14 score 0.920 to 0.991 mixed at 48,000 Hz, and
@@ -225,8 +235,7 @@ scores by 0.0006 at most.
 The straight lines are the emulator's way, so that part of the match shows only
 that piste does the same. A real card holds each value until the next and then
 filters, each model its own way: held values alone were up to 19 dB too bright
-at the very top. (The emulator also has the Sound Blaster Pro's filter, which
-piste does not, hence the level left over.) It is done for Scream Tracker 2 and
+at the very top. It is done for Scream Tracker 2 and
 3, MultiTracker, Composer 669 and the Ultrasound's own trackers. FastTracker 2
 and Impulse Tracker let the user choose the rate, and songs with AdLib
 instruments are left alone.
@@ -726,6 +735,9 @@ Its own ways, all heard:
   row. An instrument the song lacks is silent, and a pattern it lacks is empty.
 - An Ultrasound has slightly slower rounds and coarser pitches, a logarithmic
   volume curve, and plays samples past their first 65,535 frames.
+- A sample longer than 65,535 frames is one only an Ultrasound plays to its end,
+  and marks a song as made on one. piste forgot this once it had the song laid
+  out, unless something else told it: one song went from 0.114 to 0.960.
 - On an Ultrasound a row's notes start one after another, 41 millionths of a
   second apart. A sound on two channels at once is coloured by that. Measured
   from four channels playing one sound, two on each side, at three speeds of
@@ -784,19 +796,26 @@ Where they part, a voice is a fraction of a sample earlier or later; where all
 the voices line up, every byte agrees. Four more Scream Tracker songs could not
 be lined up this way, with or without the eight bits. One MultiTracker song was
 compared with a recording: in its quiet moments piste was 7 to 12 dB short of
-treble above 3 kHz, and is now 1 to 6. Recordings of Scream Tracker 2 came
-out the same either way, so its part rests on the program's code alone.
+treble above 3 kHz, and is now 1 to 6.
+
+Scream Tracker 2's was long unconfirmed: recordings came out the same either way.
+They had been of the PC's own speaker, which 2.3 plays through until its setup is
+told otherwise. On a Sound Blaster a tone at 14 volumes from 1 to 64 has the
+level piste gives it at every one, to 0.02 of a byte's step, where 16 bits have
+the quietest at 0.30 and not 0.50. All 24 songs recorded there are closer with
+the eight bits, over all and above 4 kHz.
 
 Composer 669's table is lower the quieter the voice, which pushes its whole side
 down a little: a fault of the program's, and kept.
 
 ### Scream Tracker 2
 
-Scream Tracker 2.3 was played the same way: 16 songs from Modland from their
-start, and eight (four of them the same) from further in, where piste had
-changed most. (The lowest score is a song that opens with eight seconds of
-silence.) The program is packed, so its code was read in memory, beside
-2.21's and 2.24's. The mean went from 0.416 to 0.939. What it does, all heard:
+Scream Tracker 2.3 was played the same way, at first through the PC's speaker by
+mistake: 20 songs from Modland, on which the mean went from 0.416 to 0.939. Then 24
+on a Sound Blaster, which it gives 15,909 samples a second as well: 0.988 to
+0.998, but for one of 0.962, whose 365 KB of samples were too much for a PC of
+640 KB, so that some were missing. The program is packed, so its code was read
+in memory, beside 2.21's and 2.24's. What it does, all heard:
 
 - A slide with `E` or `F` lasts only while its rows do. On the second tick of
   the next row with neither, the pitch goes back to the note's. A `G` that is
@@ -821,7 +840,6 @@ What remains:
 
 - 2.3 has another fault, heard and left out: a note cut on channel 3 starts
   channel 2's sample again. None of 60 songs has a cut, and 2.2 does not do it;
-- its mixing, whose steps are coarse enough to hear in quiet songs;
 - the rate it mixed at, which depended on its owner's settings. piste takes
   what 2.3 starts with.
 

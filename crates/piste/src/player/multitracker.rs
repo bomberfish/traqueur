@@ -104,7 +104,7 @@ pub(super) fn for_ultrasound(module: &Module) -> bool {
     let moved = |cell: &Cell| cell.effect == letter(b'S') && cell.param >> 4 == 8;
     let usual = |(index, pan): (usize, u8)| pan >> 4 == if index % 2 == 0 { 4 } else { 11 } || (index % 2 == 1 && pan >> 4 == 12);
     module.patterns.iter().any(|pattern| pattern.cells.iter().any(moved))
-        || module.samples.iter().any(|sample| sample.data.len() > 65_535)
+        || module.long_samples
         || !module.channel_settings.iter().map(|setting| setting.pan).enumerate().all(usual)
 }
 
@@ -626,6 +626,17 @@ mod tests {
         }
         heard.retain(|(row, ..)| *row < cells.len());
         heard
+    }
+
+    #[test]
+    fn a_long_sample_is_one_for_the_ultrasound_once_the_song_is_laid_out_too() {
+        let rate = |length: usize| {
+            // (On the sides a Sound Blaster has them.)
+            let mut module = module(&[cell(24, 1, 0, 0)], 4);
+            module.samples[1].data = vec![100; length];
+            native_rate(&Song::new(module).module)
+        };
+        assert_eq!((rate(65_535), rate(65_536)), (MIX_RATE, CARD_RATE.round() as u32));
     }
 
     #[test]

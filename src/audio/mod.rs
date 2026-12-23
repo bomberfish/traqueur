@@ -138,6 +138,8 @@ pub struct RenderSettings {
     pub amiga: Amiga,
     /// Mix in a Sound Blaster's eight bits what was made on one.
     pub sound_blaster: bool,
+    /// Filter MultiTracker's songs as a Sound Blaster Pro did.
+    pub sound_blaster_pro_filter: bool,
     /// Loop the current song forever.
     pub repeat_track: bool,
     pub tempo: f64,
@@ -153,6 +155,7 @@ impl Default for RenderSettings {
             quirks: true,
             amiga: Amiga::default(),
             sound_blaster: true,
+            sound_blaster_pro_filter: false,
             repeat_track: false,
             tempo: 1.0,
             pitch: 1.0,
@@ -173,6 +176,7 @@ impl RenderSettings {
         player.set_quirks(self.quirks);
         player.set_amiga(self.amiga.to_piste());
         player.set_eight_bit(self.sound_blaster);
+        player.set_card_filter(self.sound_blaster_pro_filter);
         player.set_repeat(self.repeat_track);
         player.set_tempo_factor(self.tempo);
         player.set_pitch_factor(self.pitch);

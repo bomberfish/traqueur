@@ -392,6 +392,10 @@ pub struct Player {
     native_rate: bool,
     /// Whether to mix in a Sound Blaster's eight bits, where that is so too...
     eight_bit: bool,
+    /// Whether to filter as a Sound Blaster Pro did, where that applies, and
+    /// the filter while it does.
+    card_filter: bool,
+    filtering: Option<soundblaster::ProFilter>,
     /// ...and how, for a song it applies to.
     sound_blaster: Option<soundblaster::SoundBlaster>,
     /// ...and from there to the output's.
@@ -708,6 +712,8 @@ impl Player {
             output_rate: rate.max(1000),
             native_rate: false,
             eight_bit: false,
+            card_filter: false,
+            filtering: None,
             sound_blaster: None,
             upsampler: None,
             interpolation: Interpolation::default(),
@@ -828,7 +834,25 @@ impl Player {
         self.settle_rate();
     }
 
+    /// Whether to put songs through a Sound Blaster Pro's filter, which took
+    /// off the treble from 3.2 kHz up. The card starts with it on, and of the
+    /// trackers that knew the card only MultiTracker left it so: for others'
+    /// songs, or without [`set_native_rate`](Self::set_native_rate), this does
+    /// nothing. No file says whether its author's card had one, as other models
+    /// did not. Off by default.
+    pub fn set_card_filter(&mut self, filtered: bool) {
+        self.card_filter = filtered;
+        self.settle_rate();
+    }
+
     fn settle_rate(&mut self) {
+        let module = &self.song.module;
+        let filtered = self.card_filter && self.native_rate && multitracker::made(module) && !multitracker::for_ultrasound(module);
+        if !filtered {
+            self.filtering = None;
+        } else if self.filtering.is_none_or(|filter| filter.rate != self.output_rate) {
+            self.filtering = Some(soundblaster::ProFilter::new(self.output_rate));
+        }
         // (The AdLib chip has an output of its own, which this would dull.)
         let native = if self.native_rate && self.adlib.is_none() { native_rate(&self.song.module) } else { None };
         let native = native.filter(|&rate| rate < self.output_rate);
@@ -1089,6 +1113,7 @@ impl Player {
         state.output_rate = self.output_rate;
         state.native_rate = self.native_rate;
         (state.eight_bit, state.sound_blaster) = (self.eight_bit, self.sound_blaster);
+        (state.card_filter, state.filtering) = (self.card_filter, self.filtering);
         state.upsampler = self.upsampler.take();
         if let Some(upsampler) = &mut state.upsampler {
             upsampler.clear();
@@ -1131,6 +1156,8 @@ impl Player {
             output_rate: self.output_rate,
             native_rate: self.native_rate,
             eight_bit: self.eight_bit,
+            card_filter: self.card_filter,
+            filtering: self.filtering,
             sound_blaster: self.sound_blaster,
             upsampler: None,
             interpolation: self.interpolation,
@@ -1426,11 +1453,17 @@ impl Player {
     /// `left.len()` frames per channel. Returns the frames rendered, which
     /// falls short only when the song ends.
     pub fn render(&mut self, left: &mut [f32], right: &mut [f32], taps: Option<&mut [f32]>) -> usize {
-        let Some(mut upsampler) = self.upsampler.take() else {
-            return self.render_mix(left, right, taps);
+        let count = match self.upsampler.take() {
+            None => self.render_mix(left, right, taps),
+            Some(mut upsampler) => {
+                let count = upsampler.render(left, right, taps, |left, right, taps| self.render_mix(left, right, taps));
+                self.upsampler = Some(upsampler);
+                count
+            }
         };
-        let count = upsampler.render(left, right, taps, |left, right, taps| self.render_mix(left, right, taps));
-        self.upsampler = Some(upsampler);
+        if let Some(filter) = &mut self.filtering {
+            filter.process(&mut left[..count], &mut right[..count]);
+        }
         count
     }
 

@@ -954,6 +954,9 @@ pub struct Module {
     /// How an OctaMED song's tempo is turned into time on the Amiga; not for
     /// its software-mixed songs.
     pub med_clock: Option<MedClock>,
+    /// Some sample is longer than 65,535 frames. [`Song`](crate::Song) finds
+    /// this out, as it lets go of the samples it lays out.
+    pub long_samples: bool,
     /// Oktalyzer's pairs of channels mixed in software: a bit for the first
     /// channel of each.
     pub mixed_pairs: u8,
@@ -1123,6 +1126,7 @@ impl Module {
             mix_rate: None,
             ultrasound: None,
             med_clock: None,
+            long_samples: false,
             mixed_pairs: 0,
             med_holds: Vec::new(),
             fixed_panning: false,

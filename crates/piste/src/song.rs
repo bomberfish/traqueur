@@ -38,6 +38,7 @@ impl Song {
     /// Takes a parsed module, checks it over and prepares its samples.
     pub fn new(mut module: Module) -> Arc<Song> {
         sanitise(&mut module);
+        module.long_samples |= module.samples.iter().any(|sample| sample.data.len() > 65_535);
         let suspect = module.quirks.has(Quirk::VblankSuspect);
         module.quirks.unset(Quirk::VblankSuspect);
         // Impulse Tracker's ping-pong loops turn a frame early; ModPlug

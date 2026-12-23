@@ -35,7 +35,7 @@ The same API goes as deep as an app wants; traqueur has no other.
 | Where the song is, exact to the frame | `order`, `row`, `tick`, `rows_begun`, `frames_into_row` |
 | What is playing: notes, instruments, volume, panning, pitch | `channel_voice`, `voices_sounding`, `channel_level` |
 | Seeking, muting, speed, pitch, interpolation, Amiga sound | `seek_seconds`, `set_muted`, `set_tempo_factor`, ... |
-| Mixing at the rate the song's own tracker did, and in a Sound Blaster's eight bits | `set_native_rate`, `set_eight_bit` |
+| Mixing at the rate the song's own tracker did, in a Sound Blaster's eight bits, through a Sound Blaster Pro's filter | `set_native_rate`, `set_eight_bit`, `set_card_filter` |
 | Reading a song through without sound | `skip_tick` |
 | Everything in the file: patterns, samples, envelopes, quirks | `Song::module` |
 | Pattern text as a tracker shows it | `text::format_cell` |

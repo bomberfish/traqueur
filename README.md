@@ -160,6 +160,11 @@ unless `audio.sound_blaster` is `false`. It goes with the `authentic`
 interpolation, and does not apply to songs made on a Gravis Ultrasound or
 with AdLib instruments.
 
+A Sound Blaster Pro also had a filter that dulled everything above 3.2 kHz.
+Of these trackers only MultiTracker left it on, and no file says whether its
+author had that card or a later one without it, so `audio.sound_blaster_pro_filter`
+is off unless you turn it on.
+
 ## Using it
 
 Drop files or folders on the window, or open them with the keys below.
@@ -267,6 +272,7 @@ ramping = true           # smooth volume changes to avoid clicks
 quirks = true            # imitate each tracker's habits
 amiga = "a1200"          # a500, a1200, off
 sound_blaster = true     # mix in eight bits what was made on a Sound Blaster
+sound_blaster_pro_filter = false  # MultiTracker's songs as that card dulled them
 
 [playback]
 repeat = "off"           # off, all, one

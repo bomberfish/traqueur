@@ -155,6 +155,9 @@ pub struct AudioConfig {
     /// bits, as they did, with the roughness that gives. Only with the
     /// `authentic` interpolation.
     pub sound_blaster: bool,
+    /// Take the treble off MultiTracker's songs, as a Sound Blaster Pro did;
+    /// with `authentic` interpolation.
+    pub sound_blaster_pro_filter: bool,
 }
 
 impl Default for AudioConfig {
@@ -167,6 +170,7 @@ impl Default for AudioConfig {
             quirks: true,
             amiga: Amiga::default(),
             sound_blaster: true,
+            sound_blaster_pro_filter: false,
         }
     }
 }
@@ -680,6 +684,7 @@ impl Config {
             quirks: self.audio.quirks,
             amiga: self.audio.amiga,
             sound_blaster: self.audio.sound_blaster,
+            sound_blaster_pro_filter: self.audio.sound_blaster_pro_filter,
             repeat_track: self.playback.repeat == Repeat::One,
             tempo,
             pitch,

@@ -180,9 +180,75 @@ impl SoundBlaster {
     }
 }
 
+/// A Sound Blaster Pro's output filter: a Butterworth of the second order at
+/// 3.2 kHz, as those who measured one found it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ProFilter {
+    pub rate: u32,
+    /// What the newest three inputs and the last two outputs count for.
+    inputs: [f32; 3],
+    outputs: [f32; 2],
+    /// Those of the left and the right that are past.
+    past: [[f32; 4]; 2],
+}
+
+impl ProFilter {
+    pub(super) fn new(rate: u32) -> ProFilter {
+        let turn = (std::f64::consts::PI * (3_200.0 / rate.max(1) as f64).min(0.49)).tan();
+        let scale = 1.0 / (1.0 + std::f64::consts::SQRT_2 * turn + turn * turn);
+        let input = turn * turn * scale;
+        let outputs = [2.0 * (turn * turn - 1.0) * scale, (1.0 - std::f64::consts::SQRT_2 * turn + turn * turn) * scale];
+        ProFilter {
+            rate,
+            inputs: [input, 2.0 * input, input].map(|share| share as f32),
+            outputs: outputs.map(|share| share as f32),
+            past: [[0.0; 4]; 2],
+        }
+    }
+
+    pub(super) fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        for (side, past) in [left, right].into_iter().zip(&mut self.past) {
+            for value in side {
+                let input = *value;
+                let output = input * self.inputs[0] + past[0] * self.inputs[1] + past[1] * self.inputs[2]
+                    - past[2] * self.outputs[0]
+                    - past[3] * self.outputs[1];
+                *past = [input, past[0], output, past[2]];
+                *value = output;
+            }
+            // (What dies away is not to slow the arithmetic down.)
+            for value in past {
+                if value.abs() < 1e-15 {
+                    *value = 0.0;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pro_s_filter_halves_the_power_at_its_corner() {
+        let level = |hertz: f32| {
+            let mut filter = ProFilter::new(48_000);
+            let tone: Vec<f32> = (0..9_600).map(|at| (std::f32::consts::TAU * hertz * at as f32 / 48_000.0).sin()).collect();
+            let (mut left, mut right) = (tone.clone(), vec![0.0; tone.len()]);
+            // (Block sizes make no difference.)
+            for (left, right) in left.chunks_mut(701).zip(right.chunks_mut(701)) {
+                filter.process(left, right);
+            }
+            assert!(right.iter().all(|value| *value == 0.0));
+            let power = |sound: &[f32]| sound[4_800..].iter().map(|value| value * value).sum::<f32>();
+            10.0 * (power(&left) / power(&tone)).log10()
+        };
+        assert!(level(300.0).abs() < 0.05);
+        assert!((level(3_200.0) + 3.0).abs() < 0.05);
+        // Twelve decibels an octave.
+        assert!((level(6_400.0) + 12.6).abs() < 0.5, "{}", level(6_400.0));
+    }
 
     fn mixing(program: Program) -> SoundBlaster {
         SoundBlaster { program, step: 1.0, places: [0.0, 1.0] }

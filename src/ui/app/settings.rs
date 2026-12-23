@@ -284,6 +284,13 @@ impl Traqueur {
                 t,
                 cx,
                 |config| config.audio.sound_blaster = !config.audio.sound_blaster,
+            )).child(toggle(
+                "pro filter",
+                config.audio.sound_blaster_pro_filter,
+                Some("take the treble off MultiTracker songs above 3.2 kHz, as they were heard on a Sound Blaster Pro: MultiTracker left that card's filter on. later cards had none, and no file says which one its author had; goes with authentic interpolation"),
+                t,
+                cx,
+                |config| config.audio.sound_blaster_pro_filter = !config.audio.sound_blaster_pro_filter,
             )))
             .child(line("stereo", t).child(stepper(
                 "separation",
