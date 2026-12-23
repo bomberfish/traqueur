@@ -802,7 +802,7 @@ impl Player {
                 continue;
             }
             let (left, reached) = if paula && !wave.is_stereo() {
-                let Some(ahead) = voice.paula.frames_to(&voice.cursor, end) else { continue };
+                let Some(ahead) = voice.paula.frames_to(&voice.cursor, end, frames as u64) else { continue };
                 ahead
             } else {
                 let left = (end - position - 1) / increment + 1;

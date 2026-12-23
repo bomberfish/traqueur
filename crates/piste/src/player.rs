@@ -374,6 +374,8 @@ pub struct Player {
     quirks: Quirks,
     amiga: Amiga,
     amiga_output: crate::paula::Output,
+    /// The time on the Amiga's own clock: see [`crate::paula::Requests`].
+    amiga_clock: u64,
     /// The Amiga's LED filter, which `E0x` switches.
     led_filter: bool,
     /// The song was heard with Impulse Tracker's Sound Blaster 16 MMX driver.
@@ -672,6 +674,7 @@ impl Player {
             quirks: song.module.quirks,
             amiga: Amiga::default(),
             amiga_output: Default::default(),
+            amiga_clock: 0,
             led_filter: false,
             mmx: false,
             muted: vec![false; channels],
@@ -1067,6 +1070,7 @@ impl Player {
             quirks: self.quirks,
             amiga: self.amiga,
             amiga_output: self.amiga_output,
+            amiga_clock: self.amiga_clock,
             led_filter: self.led_filter,
             mmx: self.mmx,
             chibi: self.chibi,
@@ -1155,12 +1159,14 @@ impl Player {
         self.row_frames += frames as u64;
         // (In steps, where synthetic voices change waveform.)
         loop {
+            self.clock_paula(song, 0);
             let count = self.frames_to_wave_change(song, frames);
             let count = self.frames_to_swap(song, count);
             let count = self.poly_frames_to_start(count);
             self.advance_voices(count as u64);
             self.swap_samples(song, count);
             self.change_waves(song, count);
+            self.clock_paula(song, count as u64);
             frames -= count;
             if frames == 0 {
                 break;
@@ -1221,6 +1227,7 @@ impl Player {
         self.rows_begun = 0;
         self.row_frames = 0;
         self.seconds = 0.0;
+        self.amiga_clock = 0;
         self.audition = None;
         // A fresh chip, as Scream Tracker sets it up to play.
         let adlib = module.format == Format::S3m
@@ -1373,6 +1380,7 @@ impl Player {
             }
             let count = (self.frames_left as usize).min(frames - produced).min(CHUNK);
             // A synthetic voice changing waveform ends the chunk there.
+            self.clock_paula(&song, 0);
             let count = self.frames_to_wave_change(&song, count);
             let count = self.frames_to_swap(&song, count);
             let count = self.poly_frames_to_start(count);
@@ -1394,6 +1402,7 @@ impl Player {
             }
             self.change_waves(&song, count);
             self.swap_samples(&song, count);
+            self.clock_paula(&song, count as u64);
             if self.amiga != Amiga::Off && song.module.amiga {
                 self.amiga_output.process(
                     self.amiga,
@@ -1542,6 +1551,25 @@ impl Player {
         }
         if let Some(echo) = self.echo.as_mut() {
             echo.process(self.rate, left, right);
+        }
+    }
+
+    /// Whether the voices are Paula's own channels, which wait for their
+    /// data. (More than four were mixed by the program, not the chip.)
+    fn asks_for_words(&self, module: &Module) -> bool {
+        self.amiga != Amiga::Off && module.amiga && module.channels <= 4
+    }
+
+    /// Moves the Amiga's clock on by `frames`, and tells its channels.
+    fn clock_paula(&mut self, song: &Song, frames: u64) {
+        if self.amiga == Amiga::Off || !song.module.amiga {
+            return;
+        }
+        let clock = |now, channel| crate::paula::Requests::new(now, self.rate, self.pitch_factor, channel);
+        self.amiga_clock += clock(0, 0).step * frames;
+        let own = self.asks_for_words(&song.module);
+        for voice in self.voices.iter_mut().filter(|voice| voice.active) {
+            voice.paula.requests = if own { clock(self.amiga_clock, voice.channel) } else { Default::default() };
         }
     }
 
@@ -2634,7 +2662,7 @@ impl Player {
                 continue;
             }
             let (left, reached) = if paula && !wave.is_stereo() {
-                let Some(ahead) = voice.paula.frames_to(&voice.cursor, end) else { continue };
+                let Some(ahead) = voice.paula.frames_to(&voice.cursor, end, frames as u64) else { continue };
                 ahead
             } else {
                 let left = (end - position - 1) / increment + 1;

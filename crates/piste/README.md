@@ -92,8 +92,9 @@ a duration is found once by running the sequencer with the mixer off.
   ramps; IT's resonant filter. Channel taps come from the same pass, so
   per-channel oscilloscopes cost almost nothing.
 - *Amiga* (`paula.rs`): music written for the Amiga can go through an
-  emulation of its sound chip (band-limited steps) and the A500/A1200
-  output filters, the LED filter following `E0x`.
+  emulation of its sound chip (band-limited steps, data read in the
+  chip's own slots in each scan line) and the A500/A1200 output filters,
+  the LED filter following `E0x`.
 
 **Quirks** (`quirks.rs`). What a tracker's manual promised is plain
 format behaviour; what it did by accident, and music came to rely on, is
