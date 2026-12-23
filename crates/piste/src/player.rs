@@ -77,6 +77,11 @@ struct MedHold {
     /// while it does.
     then: u8,
     fading: u8,
+    /// In the five to eight channel mode: on each of the first four
+    /// channels, the volume of the Paula channel it shares, and on every
+    /// channel the volume last given to it.
+    paula: Option<i32>,
+    given: i32,
 }
 
 #[derive(Clone, Default)]
@@ -1714,6 +1719,9 @@ impl Player {
             for channel in 0..self.channels.len() {
                 self.med_hold(module, channel);
             }
+            if module.med_clock == Some(MedClock::EightChannel) {
+                self.med_pairs();
+            }
         }
         self.update_voices(&song);
 
@@ -2957,6 +2965,27 @@ impl Player {
         }
     }
 
+    /// Channels 1 and 5, 2 and 6 and so on are mixed into one of Paula's
+    /// channels in the five to eight channel mode, and have its volume: the
+    /// last one either of them was given.
+    fn med_pairs(&mut self) {
+        for first in 0..self.channels.len().min(8).saturating_sub(4) {
+            let second = first + 4;
+            let mut volume = self.channels[first].med.paula.unwrap_or(64);
+            for channel in [first, second] {
+                let state = &self.channels[channel];
+                if state.volume != state.med.given {
+                    volume = state.volume;
+                }
+            }
+            self.channels[first].med.paula = Some(volume);
+            for channel in [first, second] {
+                let state = &mut self.channels[channel];
+                (state.volume, state.med.given) = (volume, volume);
+            }
+        }
+    }
+
     /// The cell a channel is to play on the row after this one, going by the
     /// order list alone: jumps are not looked for.
     fn next_cell(&self, module: &Module, channel: usize) -> Option<Cell> {
@@ -4178,6 +4207,28 @@ mod tests {
         let held = play(Cell { instrument: 1, ..Cell::default() });
         assert_eq!(held[..9], [64, 64, 64, 64, 64, 64, 64, 48, 32]);
         assert_eq!(held[9..12], [64, 64, -1]);
+    }
+
+    #[test]
+    fn octamed_shares_a_volume_between_the_channels_it_mixes() {
+        let mut pairs = module(Format::Mod, vec![Cell::default(); 2 * 5]);
+        pairs.channels = 5;
+        pairs.channel_settings = vec![Default::default(); 5];
+        pairs.type_name = "med".to_string();
+        pairs.med_clock = Some(MedClock::EightChannel);
+        pairs.patterns[0].rows = 2;
+        let note = note(61);
+        pairs.patterns[0].cells[0] = note;
+        pairs.patterns[0].cells[4] = note;
+        // The fifth channel's volume is the first's too.
+        pairs.patterns[0].cells[9] = Cell { effect: 0xC, param: 16, ..Cell::default() };
+        pairs.initial_speed = 1;
+        let mut player = Player::new(Song::new(pairs), 48_000);
+        let mut levels = |_| {
+            player.next_tick();
+            [0, 4].map(|channel| player.channel_voice(channel).unwrap().volume)
+        };
+        assert_eq!([levels(0), levels(1)], [[1.0, 1.0], [0.25, 0.25]]);
     }
 
     #[test]

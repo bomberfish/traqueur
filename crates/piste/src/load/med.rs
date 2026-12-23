@@ -29,6 +29,9 @@
 //! - A sampled instrument's "hold" and "decay" are kept for the player
 //!   ([`Module::med_holds`]), which counts them as the Amiga's player does,
 //!   and command `08` is written with [`EFFECT_HOLD`].
+//! - In the five to eight channel mode the samples are given full volume, as
+//!   its player gives them, and the player shares a volume between the two
+//!   channels mixed into one of Paula's.
 //! - Tempos in an effect are whole numbers (those `Fxx` cannot say are
 //!   written with [`EFFECT_TEMPO`]); speeds stop at 31.
 //! - "Set pitch" is written with [`EFFECT_RETUNE`], the synth jump with
@@ -2030,6 +2033,9 @@ pub fn load(data: &[u8]) -> Result<Module> {
     // Which letters libopenmpt would show: ProTracker's for a file that
     // could be one, else FastTracker's.
     let uses_instruments = instruments.needed && !instruments.mappings.is_empty();
+    // In the five to eight channel mode the player takes no heed of the
+    // instruments' volumes: an instrument number gives full volume.
+    let full_volume = module.med_clock == Some(MedClock::EightChannel);
     let extended = uses_instruments || songs.blocks.iter().flatten().any(|block| block.rows != 64);
     // Played by ProTracker's rules, but not its loops: a pattern loop
     // waits for any other channel's to finish.
@@ -2125,7 +2131,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
             if uses_instruments {
                 let shortest = if hardware_mixing { 113 } else { 55 };
                 instrument.synth = mapping.script.as_ref().map(|script| synth(script, samples, rest, shortest));
-                instrument.global_volume = mapping.volume.min(64) * 2;
+                instrument.global_volume = if full_volume { 128 } else { mapping.volume.min(64) * 2 };
             }
             module.instruments.push(instrument);
             module.med_holds.push(if mapping.synth { (0, 0) } else { (mapping.hold, mapping.decay) });
@@ -2135,6 +2141,10 @@ pub fn load(data: &[u8]) -> Result<Module> {
         if unmapped {
             module.warnings.push("Too many samples: some instruments will be silent".to_string());
         }
+    }
+
+    if full_volume {
+        module.samples.iter_mut().for_each(|sample| sample.volume = 64);
     }
 
     Ok(module)
