@@ -138,10 +138,7 @@ pub fn unpack(data: &[u8]) -> Result<Vec<u8>> {
         let start_bits = header.u16le()? as u32;
         let mut areas = Vec::with_capacity(area_count);
         for _ in 0..area_count {
-            let (position, size) = (header.u32le()? as usize, header.u32le()? as usize);
-            // 16-bit values fill a whole number of byte pairs.
-            let whole = flags & (FLAG_PACKED | FLAG_16BIT) != (FLAG_PACKED | FLAG_16BIT);
-            areas.push((position, if whole { size } else { size & !1 }));
+            areas.push((header.u32le()? as usize, header.u32le()? as usize));
         }
         let block_len = areas.iter().fold(0usize, |sum, (_, size)| sum.saturating_add(*size));
         budget = budget.checked_sub(block_len).ok_or(LoadError::Invalid("MMCMP blocks overlap"))?;
@@ -198,12 +195,11 @@ pub fn unpack(data: &[u8]) -> Result<Vec<u8>> {
                     value ^= 0x8000;
                 }
                 let (low, high) = (value as u8, (value >> 8) as u8);
-                if flags & FLAG_BIG_ENDIAN != 0 {
-                    output.push(high)?;
-                    output.push(low)?;
-                } else {
-                    output.push(low)?;
-                    output.push(high)?;
+                let (first, second) = if flags & FLAG_BIG_ENDIAN != 0 { (high, low) } else { (low, high) };
+                output.push(first)?;
+                // Of an odd number of bytes, the last is half a value.
+                if !output.done() {
+                    output.push(second)?;
                 }
             }
         } else {
@@ -444,6 +440,17 @@ mod tests {
         let block =
             Block { flags, start_bits: 15, table: &[], coded: &writer.bytes, areas: &[(0, 4)], unpacked: &narrow };
         assert_eq!(unpack(&file(4, &[block])).as_deref(), Ok(narrow.as_slice()));
+    }
+
+    #[test]
+    fn an_odd_number_of_bytes_packed_as_words() {
+        let mut writer = Writer::default();
+        writer.put(0x102 << 1, 16).put(0x304 << 1, 16);
+        let unpacked = [0x02, 0x01, 0x04];
+        let flags = FLAG_PACKED | FLAG_16BIT | FLAG_ABSOLUTE;
+        let block =
+            Block { flags, start_bits: 15, table: &[], coded: &writer.bytes, areas: &[(0, 3)], unpacked: &unpacked };
+        assert_eq!(unpack(&file(3, &[block])).as_deref(), Ok(unpacked.as_slice()));
     }
 
     #[test]
