@@ -42,6 +42,7 @@ The same API goes as deep as an app wants; traqueur has no other.
 | Changing or building a song in memory | `load::load` or `Module::new`, then `Song::new` |
 | A StarTrekker song's second file, with its synthetic sounds | `Module::wants_companion`, `Module::add_companion`, `load::COMPANIONS` |
 | Trying an instrument | `play_note` |
+| The song as a MIDI file, its samples as WAV files | `midi::export`, `samples::export` |
 
 ## How it is built
 

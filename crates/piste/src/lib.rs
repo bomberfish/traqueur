@@ -13,12 +13,14 @@ pub struct Readme;
 #[cfg(feature = "export-pure")]
 pub mod export;
 pub mod load;
+pub mod midi;
 pub mod mixer;
 pub mod module;
 mod opl2;
 mod paula;
 pub mod quirks;
 mod player;
+pub mod samples;
 mod song;
 pub mod synth;
 mod tables;

@@ -109,3 +109,39 @@ pub fn new_folder(parent: &Path, name: &str) -> io::Result<PathBuf> {
         }
     }
 }
+
+/// Writes files to a new folder called `name` in `parent`, and returns that.
+/// If one fails, none are kept.
+pub fn save_all(parent: &Path, name: &str, files: &[piste::samples::SampleFile]) -> io::Result<PathBuf> {
+    let folder = new_folder(parent, name)?;
+    for (index, file) in files.iter().enumerate() {
+        if let Err(error) = std::fs::write(folder.join(&file.name), &file.bytes) {
+            for file in &files[..=index] {
+                let _ = std::fs::remove_file(folder.join(&file.name));
+            }
+            let _ = std::fs::remove_dir(&folder);
+            return Err(error);
+        }
+    }
+    Ok(folder)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_go_in_a_folder_of_their_own() {
+        let parent = std::env::temp_dir().join(format!("traqueur-save-{}", std::process::id()));
+        std::fs::create_dir_all(&parent).unwrap();
+        let file = |name: &str| piste::samples::SampleFile { name: name.into(), bytes: vec![1, 2] };
+        let first = save_all(&parent, "song samples", &[file("01 a.wav"), file("02.wav")]).unwrap();
+        assert_eq!(std::fs::read(first.join("02.wav")).unwrap(), [1, 2]);
+        // A second time goes beside it, and one that fails leaves nothing.
+        let second = save_all(&parent, "song samples", &[file("01 a.wav")]).unwrap();
+        assert_eq!(second, parent.join("song samples 2"));
+        assert!(save_all(&parent, "bad", &[file("01.wav"), file("no/folder.wav")]).is_err());
+        assert!(!parent.join("bad").exists());
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
+}

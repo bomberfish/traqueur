@@ -77,7 +77,7 @@ files and copying paths are not there.
 Exports are downloads. WAV and FLAC are made by the app itself; AAC, Opus
 and the videos' H.264, HEVC, VP9 and AV1 by the browser's own encoders (WebCodecs),
 so what is offered depends on the browser, and there is no MP3 or Vorbis.
-One file per channel comes as a `.zip`.
+One file per channel comes as a `.zip`, and so do a song's samples.
 
 The page can be installed as an app from the browser's menu, and then
 opens without a connection too. A new version is fetched while the old one
@@ -120,6 +120,17 @@ where there are any (ProTracker, FastTracker 2, Scream Tracker 3, Impulse
 Tracker), and against libopenmpt for the rest. None of them is linked or
 shipped, though piste has learnt a good deal from their source: see
 [THIRD-PARTY.md](crates/piste/THIRD-PARTY.md).
+
+### Taking a song apart
+
+"Export samples" and "export MIDI" are in the info pane, the File menu and
+the song title's menu. The first writes every sample to a WAV file, with its
+loops and a rate that puts it at pitch on middle C, untouched otherwise. The
+second writes the notes as a MIDI file for a sequencer, as they are played:
+a track for each channel, with a program change for each instrument's number
+(MIDI cannot say what it sounds like, so choose the sounds yourself), slides,
+vibratos and arpeggios as pitch bends over two octaves either way, and volume
+as expression.
 
 ### Tracker quirks
 
@@ -370,7 +381,8 @@ sRGB).
 `piste` renders a file; `cargo run --release --example video -- song.mod
 out.mp4 [h264|hevc|vp8|vp9|av1|prores] [WxH] [fps]` exports a video without
 the app (its options are listed at the top of `examples/video.rs`),
-and `--example export -- song.mod folder [format] [split]` the sound.
+and `--example export -- song.mod folder [format] [split]` the sound, or
+with `samples` or `midi` for the format, those.
 
 ## Licence
 

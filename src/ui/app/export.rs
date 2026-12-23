@@ -25,6 +25,10 @@ pub(super) fn stem_of(track: &TrackInfo) -> String {
     track.path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_else(|| "export".into())
 }
 
+fn samples_to(count: usize, name: &str) -> String {
+    format!("{count} {} to {name}", if count == 1 { "sample" } else { "samples" })
+}
+
 impl Traqueur {
     pub(super) fn on_export_audio(&mut self, _: &ExportAudio, _: &mut Window, cx: &mut Context<Self>) {
         self.export_audio(cx);
@@ -487,6 +491,121 @@ impl Traqueur {
             this.update(cx, |this, cx| this.export_ended(result, cx)).ok();
         })
         .detach();
+    }
+
+    pub(super) fn on_export_samples(&mut self, _: &ExportSamples, _: &mut Window, cx: &mut Context<Self>) {
+        self.export_samples(cx);
+    }
+
+    pub(super) fn on_export_midi(&mut self, _: &ExportMidi, _: &mut Window, cx: &mut Context<Self>) {
+        self.export_midi(cx);
+    }
+
+    /// Says what became of an export that takes no time to speak of.
+    fn saved(&mut self, result: Result<String, String>, cx: &mut Context<Self>) {
+        match result {
+            Ok(what) => self.info(format!("exported {what}")),
+            Err(error) => self.error(format!("export failed: {error}")),
+        }
+        self.wake(cx);
+    }
+
+    /// Asks where to, then writes every sample to a new folder there.
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn export_samples(&mut self, cx: &mut Context<Self>) {
+        let Some(track) = self.track.clone() else { return };
+        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Export Here".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else { return };
+            let Some(parent) = paths.into_iter().next() else { return };
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let samples = crate::track::samples(&track.path)?;
+                    let folder = crate::export::save_all(&parent, &format!("{} samples", stem_of(&track)), &samples)
+                        .map_err(|error| error.to_string())?;
+                    let name = folder.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                    Ok(samples_to(samples.len(), &name))
+                })
+                .await;
+            this.update(cx, |this, cx| this.saved(result, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Asks where to, then writes the song there as a MIDI file.
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn export_midi(&mut self, cx: &mut Context<Self>) {
+        let Some(track) = self.track.clone() else { return };
+        let directory = track.path.parent().map(PathBuf::from).unwrap_or_default();
+        let receiver = cx.prompt_for_new_path(&directory, Some(&format!("{}.mid", stem_of(&track))));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(mut path))) = receiver.await else { return };
+            if path.extension().is_none() {
+                path.set_extension("mid");
+            }
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    std::fs::write(&path, piste::midi::export(&track.song)).map_err(|error| error.to_string())?;
+                    Ok(path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default())
+                })
+                .await;
+            this.update(cx, |this, cx| this.saved(result, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Downloads every sample, in an archive.
+    #[cfg(target_family = "wasm")]
+    pub(super) fn export_samples(&mut self, cx: &mut Context<Self>) {
+        let Some(track) = self.track.clone() else { return };
+        cx.spawn(async move |this, cx| {
+            let _bytes = crate::web::fetch(&track.path).await;
+            let name = format!("{} samples.zip", stem_of(&track));
+            let result = crate::track::samples(&track.path).and_then(|samples| {
+                crate::export::web::save_all(&name, &samples).map(|()| samples_to(samples.len(), &name))
+            });
+            this.update(cx, |this, cx| this.saved(result, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Downloads the song as a MIDI file.
+    #[cfg(target_family = "wasm")]
+    pub(super) fn export_midi(&mut self, cx: &mut Context<Self>) {
+        use crate::export::web::{blob, download};
+        let Some(track) = self.track.clone() else { return };
+        let name = format!("{}.mid", stem_of(&track));
+        let made = blob(&piste::midi::export(&track.song)).and_then(|file| download(&name, &[file]));
+        self.saved(made.map(|()| name), cx);
+    }
+
+    /// The buttons for what a song is made of, beside those for its sound.
+    pub(super) fn parts_chips(&self, t: &Theme, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        let samples = if cfg!(target_family = "wasm") {
+            "every sample as a .wav file with its loop and tuning, in a .zip archive"
+        } else {
+            "every sample as a .wav file with its loop and tuning, in a new folder"
+        };
+        let midi = "the notes as a .mid file for a sequencer: a track for each channel, slides as pitch bends";
+        vec![
+            self.chip("export samples", false, t)
+                .id("export samples")
+                .tooltip(tip("export samples", None, Some(samples)))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.export_samples(cx)))
+                .into_any_element(),
+            self.chip("export midi", false, t)
+                .id("export midi")
+                .tooltip(tip("export midi", None, Some(midi)))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.export_midi(cx)))
+                .into_any_element(),
+        ]
     }
 
     /// Finds out what the browser can encode.

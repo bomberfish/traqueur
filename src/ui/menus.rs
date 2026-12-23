@@ -30,6 +30,8 @@ fn set(cx: &mut App) {
         MenuItem::separator(),
         MenuItem::action("Export Audio...", ExportAudio),
         MenuItem::action("Export Video...", ExportVideo),
+        MenuItem::action("Export Samples...", ExportSamples),
+        MenuItem::action("Export MIDI...", ExportMidi),
         MenuItem::action("Reveal Module", RevealFile),
     ];
 

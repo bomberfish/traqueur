@@ -362,6 +362,20 @@ pub(crate) async fn render(
     Ok((name, longest))
 }
 
+/// Downloads files as one archive.
+pub(crate) fn save_all(name: &str, files: &[piste::samples::SampleFile]) -> Result<(), String> {
+    let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored)
+        .last_modified_time(today());
+    for file in files {
+        archive.start_file(file.name.as_str(), options).map_err(|error| error.to_string())?;
+        archive.write_all(&file.bytes).map_err(|error| error.to_string())?;
+    }
+    let made = archive.finish().map_err(|error| error.to_string())?;
+    download(name, &[blob(made.get_ref())?])
+}
+
 fn today() -> zip::DateTime {
     let date = js_sys::Date::new_0();
     zip::DateTime::from_date_and_time(

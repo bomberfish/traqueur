@@ -270,6 +270,15 @@ fn song(path: &Path, data: &[u8]) -> Result<Arc<Song>, piste::LoadError> {
     Ok(Song::new(module))
 }
 
+/// The samples of the module at `path`, as files. (Read again, as a song that
+/// is loaded keeps only what it plays of them.)
+pub fn samples(path: &Path) -> Result<Vec<piste::samples::SampleFile>, String> {
+    let data = read(path).map_err(|error| format!("could not read file: {error}"))?;
+    let module = piste::load::load(&data).map_err(|error| error.to_string())?;
+    let samples = piste::samples::export(&module);
+    if samples.is_empty() { Err("the module has no samples".into()) } else { Ok(samples) }
+}
+
 /// Loads a module from disk.
 pub fn load(path: &Path, generation: u64) -> Result<Loaded, String> {
     let data = read(path).map_err(|error| format!("could not read file: {error}"))?;

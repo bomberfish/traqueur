@@ -12,7 +12,7 @@ use crate::audio::RenderSettings;
 #[cfg(not(target_family = "wasm"))]
 mod native;
 #[cfg(not(target_family = "wasm"))]
-pub use native::{new_folder, render, render_all};
+pub use native::{new_folder, render, render_all, save_all};
 #[cfg(target_family = "wasm")]
 pub(crate) mod web;
 

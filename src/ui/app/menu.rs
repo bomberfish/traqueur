@@ -48,6 +48,8 @@ pub(super) enum MenuCmd {
     PlayFrom { order: i32, row: i32 },
     ExportAudio,
     ExportVideo,
+    ExportSamples,
+    ExportMidi,
     /// Open an entry of the recent list, or take it (or all) off it.
     OpenRecent(PathBuf),
     ForgetRecent(Option<PathBuf>),
@@ -210,6 +212,8 @@ impl Traqueur {
             }
             MenuCmd::ExportAudio => self.export_audio(cx),
             MenuCmd::ExportVideo => self.export_video(cx),
+            MenuCmd::ExportSamples => self.export_samples(cx),
+            MenuCmd::ExportMidi => self.export_midi(cx),
             MenuCmd::OpenRecent(path) => self.add_paths(vec![path], true, cx),
             MenuCmd::ForgetRecent(path) => {
                 self.recent.retain(|recent| path.as_ref().is_some_and(|path| recent != path));
@@ -339,6 +343,8 @@ impl Traqueur {
         if self.can_export_video() {
             items.push(MenuItem::new("Export Video...", MenuCmd::ExportVideo).key(mod_key!("-shift-e")));
         }
+        items.push(MenuItem::new("Export Samples...", MenuCmd::ExportSamples));
+        items.push(MenuItem::new("Export MIDI...", MenuCmd::ExportMidi));
         items
     }
 

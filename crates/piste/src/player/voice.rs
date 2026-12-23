@@ -151,6 +151,8 @@ pub(super) struct Voice {
     pub stopping: bool,
     /// Just started: its first ramp is the short one.
     pub fresh: bool,
+    /// It was, as this tick began.
+    pub started: bool,
     /// In FastTracker 2, the gains of the note it took over from.
     pub outgoing: Gains,
     /// On a Gravis Ultrasound, the balance the note started with.

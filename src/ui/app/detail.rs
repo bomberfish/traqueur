@@ -257,7 +257,8 @@ impl Traqueur {
                         ))
                         .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.export_audio(cx)))
                 })
-                .children(self.video_chip(t, cx)),
+                .children(self.video_chip(t, cx))
+                .children(self.parts_chips(t, cx)),
         );
 
         if !track.warnings.is_empty() {

@@ -377,6 +377,8 @@ pub struct Sounding {
     /// The pattern still controls it: false for a note left ringing by a
     /// new-note action.
     pub foreground: bool,
+    /// The note began, or was started over, on this tick.
+    pub started: bool,
 }
 
 /// Plays a [`Song`].
@@ -1000,6 +1002,7 @@ impl Player {
                 volume: (voice.volume as f32 / 64.0).clamp(0.0, 1.0),
                 pan: ((voice.pan as f32 - 128.0) / 128.0).clamp(-1.0, 1.0),
                 foreground: voice.foreground,
+                started: voice.started,
             })
         })
     }
@@ -3734,6 +3737,7 @@ impl Player {
             }
             let started = voice.fresh;
             voice.fresh = false;
+            voice.started = started;
             if voice.dying && voice.gains.is_silent() {
                 voice.stopping = true;
             }
