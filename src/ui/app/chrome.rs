@@ -289,22 +289,27 @@ impl Traqueur {
         bar
     }
 
-    /// Speaker icon, a segmented level bar that drags and scrolls, and the
-    /// level in percent.
-    fn render_volume(&self, volume: f32, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    /// A bar in segments, lit as far as `level` (0 to 1), which leaves where
+    /// it is in `place` for dragging.
+    pub(super) fn level_bar(
+        &self,
+        level: f32,
+        segments: usize,
+        place: fn(&mut Visuals) -> &mut Bounds<Pixels>,
+        t: &Theme,
+    ) -> gpui::Canvas<()> {
         let visuals = self.visuals.clone();
         let (lit, unlit) = (t.fg, t.border);
-        let bar = canvas(
+        canvas(
             |_, _, _| (),
             move |bounds: Bounds<Pixels>, _, window, _| {
-                visuals.borrow_mut().volume_bounds = bounds;
+                *place(&mut visuals.borrow_mut()) = bounds;
                 let scale = window.scale_factor();
-                let segments = 16;
                 let pitch = snap(bounds.size.width / segments as f32, scale);
                 let width = (pitch - px(1.)).max(px(1.));
                 let height = snap(bounds.size.height * 0.5, scale);
                 let top = snap(bounds.top() + (bounds.size.height - height) / 2.0, scale);
-                let lit_segments = (volume * segments as f32).round() as usize;
+                let lit_segments = (level * segments as f32).round() as usize;
                 for segment in 0..segments {
                     let origin = point(snap(bounds.left(), scale) + pitch * segment as f32, top);
                     let color = if segment < lit_segments { lit } else { unlit };
@@ -312,8 +317,13 @@ impl Traqueur {
                 }
             },
         )
-        .w(t.ch * 10.)
-        .h(t.row);
+        .h(t.row)
+    }
+
+    /// Speaker icon, a segmented level bar that drags and scrolls, and the
+    /// level in percent.
+    fn render_volume(&self, volume: f32, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let bar = self.level_bar(volume, 16, |visuals| &mut visuals.volume_bounds, t).w(t.ch * 10.);
 
         div()
             .id("volume")
@@ -491,6 +501,10 @@ impl Traqueur {
             Some(Drag::Volume) => {
                 let bounds = self.visuals.borrow().volume_bounds;
                 self.set_volume(fraction(bounds), cx);
+            }
+            Some(Drag::VideoRate) => {
+                let bounds = self.visuals.borrow().rate_bounds;
+                self.set_video_rate(fraction(bounds), cx);
             }
             None => {}
         }

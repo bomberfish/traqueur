@@ -202,6 +202,8 @@ pub(super) struct Voice {
     pub paula: crate::paula::Channel,
     /// Its place in the stereo field, kept while its level is zero.
     pub paula_pan: (f32, f32),
+    /// Its place in the volume table of a tracker mixing in eight bits.
+    pub quiet: super::soundblaster::Quiet,
     /// ProTracker's own songs: the block of sample the chip is on, and the
     /// one it goes on to at its end, over and over.
     pub block: Option<super::protracker::Block>,

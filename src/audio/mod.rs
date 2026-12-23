@@ -136,6 +136,8 @@ pub struct RenderSettings {
     pub quirks: bool,
     /// The Amiga to play MOD files as.
     pub amiga: Amiga,
+    /// Mix in a Sound Blaster's eight bits what was made on one.
+    pub sound_blaster: bool,
     /// Loop the current song forever.
     pub repeat_track: bool,
     pub tempo: f64,
@@ -150,6 +152,7 @@ impl Default for RenderSettings {
             ramping: true,
             quirks: true,
             amiga: Amiga::default(),
+            sound_blaster: true,
             repeat_track: false,
             tempo: 1.0,
             pitch: 1.0,
@@ -169,6 +172,7 @@ impl RenderSettings {
         player.set_ramping(self.ramping);
         player.set_quirks(self.quirks);
         player.set_amiga(self.amiga.to_piste());
+        player.set_eight_bit(self.sound_blaster);
         player.set_repeat(self.repeat_track);
         player.set_tempo_factor(self.tempo);
         player.set_pitch_factor(self.pitch);

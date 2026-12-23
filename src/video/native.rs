@@ -78,7 +78,8 @@ pub fn export(job: &Job, path: &Path, progress: &AtomicU32, cancel: &AtomicBool)
     if listed.is_empty() {
         return Err(format!("could not run {}", job.ffmpeg.display()));
     }
-    let encoders = ffmpeg::candidates(options.codec, options.fast, &listed);
+    let working = if options.hardware { ffmpeg::hardware(&job.ffmpeg) } else { Vec::new() };
+    let encoders = ffmpeg::candidates(options.codec, options.hardware, &listed, &working);
     if encoders.is_empty() {
         return Err(format!("this ffmpeg has no {} encoder", options.codec.label()));
     }
@@ -137,7 +138,7 @@ fn encode(
         .arg(wav)
         .args(["-map", "0:v:0", "-map", "1:a:0", "-vf", &ffmpeg::filter(encoder)])
         .args(ffmpeg::encoder_args(encoder, options))
-        .args(["-c:a", ffmpeg::audio_encoder(listed), "-b:a", "256k"])
+        .args(["-c:a", ffmpeg::audio_encoder(options.container(), listed), "-b:a", "256k"])
         .args(["-map_metadata", "-1"]);
     let tags = &job.metadata;
     for (key, value) in [
@@ -156,8 +157,9 @@ fn encode(
         VideoFormat::Mp4 => "mp4",
         VideoFormat::Mov => "mov",
         VideoFormat::Mkv => "matroska",
+        VideoFormat::WebM => "webm",
     };
-    if options.container() != VideoFormat::Mkv {
+    if matches!(options.container(), VideoFormat::Mp4 | VideoFormat::Mov) {
         command.args(["-movflags", "+faststart"]);
     }
     command.args(["-f", muxer]).arg(path);

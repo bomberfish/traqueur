@@ -18,6 +18,7 @@ mod digitrakker;
 mod polytracker;
 mod protracker;
 mod screamtracker;
+mod soundblaster;
 mod screamtracker2;
 mod oktalyzer;
 mod soundfx;
@@ -383,6 +384,10 @@ pub struct Player {
     output_rate: u32,
     /// Whether to mix at the tracker's own rate, where it is known...
     native_rate: bool,
+    /// Whether to mix in a Sound Blaster's eight bits, where that is so too...
+    eight_bit: bool,
+    /// ...and how, for a song it applies to.
+    sound_blaster: Option<soundblaster::SoundBlaster>,
     /// ...and from there to the output's.
     upsampler: Option<Box<Upsampler>>,
     interpolation: Interpolation,
@@ -687,6 +692,8 @@ impl Player {
             rate: rate.max(1000),
             output_rate: rate.max(1000),
             native_rate: false,
+            eight_bit: false,
+            sound_blaster: None,
             upsampler: None,
             interpolation: Interpolation::default(),
             ramping: true,
@@ -792,6 +799,18 @@ impl Player {
         self.settle_rate();
     }
 
+    /// Whether to mix in the eight bits a Sound Blaster took, as the
+    /// trackers written for one did (Scream Tracker 2 and 3, MultiTracker,
+    /// Composer 669), with the rough hiss that brings. It goes with their
+    /// own rate and a sample held until the next, so it does nothing without
+    /// [`set_native_rate`](Self::set_native_rate) and
+    /// [`Interpolation::Nearest`]; nor for songs with AdLib instruments. Off
+    /// by default.
+    pub fn set_eight_bit(&mut self, eight_bit: bool) {
+        self.eight_bit = eight_bit;
+        self.settle_rate();
+    }
+
     fn settle_rate(&mut self) {
         // (The AdLib chip has an output of its own, which this would dull.)
         let native = if self.native_rate && self.adlib.is_none() { native_rate(&self.song.module) } else { None };
@@ -801,6 +820,13 @@ impl Player {
             self.upsampler = None;
         } else if self.upsampler.is_none() || rate != self.rate || !self.upsampler.as_ref().is_some_and(|up| up.leads_to(self.output_rate)) {
             self.upsampler = Some(Box::new(Upsampler::new(rate, self.output_rate)));
+        }
+        let eight_bit = self.eight_bit && native.is_some() && self.interpolation == Interpolation::Nearest;
+        let sound_blaster = if eight_bit { soundblaster::SoundBlaster::of(&self.song.module) } else { None };
+        if sound_blaster != self.sound_blaster {
+            // (The voices kept there have no places in the tables.)
+            self.forget_checkpoints();
+            self.sound_blaster = sound_blaster;
         }
         if rate == self.rate {
             return;
@@ -814,6 +840,7 @@ impl Player {
 
     pub fn set_interpolation(&mut self, interpolation: Interpolation) {
         self.interpolation = interpolation;
+        self.settle_rate();
     }
 
     /// Smooths volume changes over a millisecond or so, which removes the
@@ -1043,6 +1070,7 @@ impl Player {
         state.amiga_output = self.amiga_output;
         state.output_rate = self.output_rate;
         state.native_rate = self.native_rate;
+        (state.eight_bit, state.sound_blaster) = (self.eight_bit, self.sound_blaster);
         state.upsampler = self.upsampler.take();
         if let Some(upsampler) = &mut state.upsampler {
             upsampler.clear();
@@ -1084,6 +1112,8 @@ impl Player {
             rate: self.rate,
             output_rate: self.output_rate,
             native_rate: self.native_rate,
+            eight_bit: self.eight_bit,
+            sound_blaster: self.sound_blaster,
             upsampler: None,
             interpolation: self.interpolation,
             ramping: self.ramping,
@@ -1455,6 +1485,7 @@ impl Player {
         let count = left.len();
         let channels = song.module.channels;
         let paula = self.amiga != Amiga::Off && song.module.amiga;
+        let separation = self.separation * song.module.pan_separation as f32 / 128.0;
         let scratch = &mut self.scratch[..count];
         for voice in self.voices.iter_mut().filter(|voice| voice.active) {
             voice.turn_for(count);
@@ -1480,6 +1511,12 @@ impl Player {
             let blocks = voice.block.filter(|_| paula);
             // A silent voice still moves, but need not be mixed.
             if voice.gains.is_silent() && blocks.is_none() {
+                let heard = voice.foreground && !voice.dying && self.muted.get(voice.channel) != Some(&true);
+                let pan = song.module.channel_settings.get(voice.channel).map_or(128, |setting| setting.pan);
+                if let Some(pushed) = self.sound_blaster.filter(|_| heard).and_then(|mixing| mixing.at_rest(pan, separation)) {
+                    left[wait..].iter_mut().for_each(|value| *value += pushed.0);
+                    right[wait..].iter_mut().for_each(|value| *value += pushed.1);
+                }
                 // Impulse Tracker's foreground notes run on to the end of
                 // the tick, where the next tick finds them (the position
                 // matters if the channel takes the sample up again).
@@ -1565,6 +1602,9 @@ impl Player {
                 if voice.filter.enabled {
                     voice.filter.process(scratch);
                 }
+                if let Some(mixing) = &self.sound_blaster {
+                    mixing.look_up(voice.quiet, &mut scratch[..produced]);
+                }
                 mixer::accumulate(scratch, &mut voice.gains, left, right, tap);
                 produced
             };
@@ -1575,6 +1615,9 @@ impl Player {
         }
         if let Some(echo) = self.echo.as_mut() {
             echo.process(self.rate, left, right);
+        }
+        if let Some(mixing) = &self.sound_blaster {
+            mixing.bring_down(separation, left, right);
         }
     }
 
@@ -3490,6 +3533,10 @@ impl Player {
                 && self.quirks.has(Quirk::St3PeriodLimits)
                 && (voice.period == 0 || voice.halted.is_some());
             let level = if silenced || stopped { 0.0 } else { level };
+
+            if let Some(quiet) = self.sound_blaster.and_then(|mixing| mixing.quiet(level)) {
+                voice.quiet = quiet;
+            }
 
             // Panning, with the envelope pulling towards either side.
             let mut pan = (voice.pan + voice.pan_offset).clamp(0, if impulse { 256 } else { 255 });

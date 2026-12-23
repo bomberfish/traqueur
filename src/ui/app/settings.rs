@@ -164,53 +164,6 @@ impl Traqueur {
             );
         }
 
-        // Video export, and the ffmpeg that does it outside a browser.
-        let video = {
-            #[cfg(not(target_family = "wasm"))]
-            use super::video::Ffmpeg;
-
-            #[cfg(not(target_family = "wasm"))]
-            let ffmpeg = {
-                let video = &config.video;
-                let automatic = video.ffmpeg.is_empty();
-                let (found, found_color): (String, _) = match &self.ffmpeg {
-                    Ffmpeg::Looking => ("looking...".into(), t.fg_faint),
-                    Ffmpeg::Found(path, version) => (
-                        format!("{} at {}", version.as_deref().unwrap_or("ffmpeg"), path.display()),
-                        t.fg_dim,
-                    ),
-                    Ffmpeg::Missing if automatic => ("not found: install FFmpeg, or choose its executable".into(), t.red),
-                    Ffmpeg::Missing => (format!("not usable: {}", video.ffmpeg), t.red),
-                };
-                let ffmpeg = chips()
-                    .child(
-                        self.chip("automatic", automatic, t)
-                            .id("ffmpeg automatic")
-                            .tooltip(tip("ffmpeg", None, Some("use the ffmpeg next to traqueur, else the first on the PATH")))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.set_ffmpeg(String::new(), cx)),
-                            ),
-                    )
-                    .child(
-                        self.chip("choose...", !automatic, t)
-                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.choose_ffmpeg(cx))),
-                    );
-                vec![
-                    line("ffmpeg", t).child(ffmpeg),
-                    line("", t).child(
-                        div().flex_1().min_w_0().truncate().whitespace_nowrap().text_color(found_color).child(found),
-                    ),
-                ]
-            };
-            #[cfg(target_family = "wasm")]
-            let ffmpeg: Vec<Div> = Vec::new();
-
-            let mut lines = vec![section("video", t)];
-            lines.extend(ffmpeg);
-            lines.extend(self.video_options(t, cx).into_iter().map(|(label, choices)| line(label, t).child(choices)));
-            lines
-        };
         let panel = div()
             .flex()
             .flex_col()
@@ -324,6 +277,14 @@ impl Traqueur {
             .child(section("sound", t))
             .child(line("interpolation", t).child(interpolation))
             .child(line("amiga", t).child(amiga))
+            .child(line("sound blaster", t).child(toggle(
+                "8-bit mixing",
+                config.audio.sound_blaster,
+                Some("mix Scream Tracker, MultiTracker and Composer 669 songs in the eight bits a Sound Blaster took, as those trackers did, with the slight roughness that gives; goes with authentic interpolation"),
+                t,
+                cx,
+                |config| config.audio.sound_blaster = !config.audio.sound_blaster,
+            )))
             .child(line("stereo", t).child(stepper(
                 "separation",
                 format!("{}%", config.audio.separation),
@@ -380,8 +341,7 @@ impl Traqueur {
         let panel = panel
             .child(section("export", t))
             .child(line("format", t).child(self.export_formats(t, cx)))
-            .child(line("quality", t).child(self.export_quality(t, cx)))
-            .children(video);
+            .child(line("quality", t).child(self.export_quality(t, cx)));
         // A browser page's files do not outlive it, and it has no
         // config.toml to open.
         let panel = if cfg!(target_family = "wasm") {

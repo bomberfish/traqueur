@@ -20,7 +20,7 @@ use crate::theme::Theme;
 /// A frame is laid out this many logical pixels along its shorter side and
 /// drawn scaled up to the video's size, as the window is on a high-density
 /// display: at 1080p every line is twice as thick as one logical pixel.
-const LOGICAL_HEIGHT: f32 = 540.0;
+const LOGICAL_SIDE: f32 = 540.0;
 
 /// How the frames look.
 #[derive(Clone)]
@@ -84,7 +84,7 @@ impl Frames {
     /// instead), with the channels in `mutes` shown muted. `font_size`
     /// is the interface's text size, for the labels.
     pub fn new(width: u32, height: u32, look: Look, font_size: f32, rate: u32, used: &[bool], mutes: &[bool]) -> Frames {
-        let scale = width.min(height).max(1) as f32 / LOGICAL_HEIGHT;
+        let scale = width.min(height).max(1) as f32 / LOGICAL_SIDE;
         Frames {
             format: Format { width, height, scale, labels: Labels::new(font_size) },
             look,
@@ -410,7 +410,7 @@ mod tests {
     #[test]
     fn frames_of_any_shape_are_filled() {
         let store = store(4, 8192);
-        for (width, height) in [(1080, 1920), (640, 480), (3840, 2160)] {
+        for (width, height) in [(1080, 1920), (480, 854), (640, 480), (3840, 2160)] {
             let mut frames = Frames::new(width, height, look(false), 12.0, 48_000, &[true; 4], &[]);
             let shapes = frames.plan(&store, 4096, &[0.5; 4], 1.0 / 60.0);
             let Some(picture) = picture(&frames, &shapes) else { return };

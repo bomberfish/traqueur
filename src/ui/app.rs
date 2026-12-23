@@ -369,6 +369,8 @@ impl Notice {
 pub(crate) enum Drag {
     Seek,
     Volume,
+    /// A video's own bit rate, or rate factor.
+    VideoRate,
 }
 
 /// Per-frame visual state shared with the paint closures.
@@ -401,6 +403,7 @@ pub(crate) struct Visuals {
     /// Where the seek bar and volume slider were last painted.
     pub seek_bounds: Bounds<Pixels>,
     pub volume_bounds: Bounds<Pixels>,
+    pub rate_bounds: Bounds<Pixels>,
 }
 
 pub struct Traqueur {
@@ -679,6 +682,7 @@ impl Traqueur {
                 samples_right: Vec::new(),
                 seek_bounds: Bounds::default(),
                 volume_bounds: Bounds::default(),
+                rate_bounds: Bounds::default(),
             })),
             tab: DetailTab::Info,
             show_settings: false,

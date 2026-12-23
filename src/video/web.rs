@@ -40,7 +40,14 @@ async fn video_config(options: &VideoConfig) -> Option<VideoEncoderConfig> {
             let level = if level == 42 { 41 } else { level };
             vec![format!("hvc1.1.6.L{}.B0", level * 3)]
         }
-        VideoCodec::Prores => return None,
+        VideoCodec::Vp9 => vec![format!("vp09.00.{}.08", if level == 42 { 41 } else { level })],
+        VideoCodec::Av1 => {
+            // Levels are numbered from 2.0 up, four to a whole one.
+            let level = if level == 42 { 41 } else { level };
+            vec![format!("av01.0.{:02}M.08", (level / 10 - 2) * 4 + level % 10)]
+        }
+        // (An MP4 takes neither.)
+        VideoCodec::Vp8 | VideoCodec::Prores => return None,
     };
     for name in names {
         let mut config = VideoEncoderConfig::new(name, Dimensions::new(options.width, options.height));
@@ -84,7 +91,9 @@ impl Packer {
     fn picture(&mut self, frame: &EncodedFrame, encoded: &VideoEncoded) -> Result<(), String> {
         let failed = |error: muxide::api::MuxerError| error.to_string();
         let mut data = Vec::with_capacity(frame.payload.len() + 256);
-        if frame.keyframe {
+        // (The others have all they need in the pictures themselves.)
+        let described = matches!(self.codec, VideoCodec::H264 | VideoCodec::Hevc);
+        if frame.keyframe && described {
             if let Some(record) = encoded.config().and_then(|config| config.description) {
                 self.parameters = match self.codec {
                     VideoCodec::Hevc => annexb::parameters_of_hvcc(&record),
@@ -122,6 +131,18 @@ impl Packer {
     }
 }
 
+/// Says in a VP9 file's header that its colours are BT.709's: muxide leaves
+/// numbers there that stand for RGB.
+fn name_vp9_colours(file: &mut [u8]) {
+    // The header comes first. The three bytes, for primaries, transfer and
+    // matrix, are after the box's version, the profile, level and depth.
+    const NAME: &[u8] = b"vpcC";
+    let Some(at) = file.windows(NAME.len()).position(|bytes| bytes == NAME) else { return };
+    if let Some(colours) = file.get_mut(at + NAME.len() + 7..at + NAME.len() + 10) {
+        colours.fill(1);
+    }
+}
+
 /// Encodes the job and downloads it as `name`. Returns its length in
 /// seconds.
 pub(crate) async fn export(job: Job, name: String, progress: Arc<Progress>) -> Result<f64, String> {
@@ -154,7 +175,12 @@ pub(crate) async fn export(job: Job, name: String, progress: Arc<Progress>) -> R
     let wanted = (sound.frames + sound.delay as u64).div_ceil(packet).saturating_sub(early);
     let packets: Vec<_> = sound.packets.into_iter().skip(early as usize).take(wanted as usize).collect();
 
-    let video = if options.codec == VideoCodec::Hevc { muxide::api::VideoCodec::H265 } else { muxide::api::VideoCodec::H264 };
+    let video = match options.codec {
+        VideoCodec::Hevc => muxide::api::VideoCodec::H265,
+        VideoCodec::Vp9 => muxide::api::VideoCodec::Vp9,
+        VideoCodec::Av1 => muxide::api::VideoCodec::Av1,
+        _ => muxide::api::VideoCodec::H264,
+    };
     let mut tags = muxide::api::Metadata::new();
     if !job.metadata.title.is_empty() {
         tags = tags.with_title(job.metadata.title.clone());
@@ -214,7 +240,10 @@ pub(crate) async fn export(job: Job, name: String, progress: Arc<Progress>) -> R
     }
     packer.sound_until(f64::MAX)?;
     packer.muxer.finish_in_place().map_err(|error| error.to_string())?;
-    let file = packer.muxer.into_writer().into_inner();
+    let mut file = packer.muxer.into_writer().into_inner();
+    if options.codec == VideoCodec::Vp9 {
+        name_vp9_colours(&mut file);
+    }
     download(&name, &[crate::export::web::blob(&file)?])?;
     Ok(seconds)
 }

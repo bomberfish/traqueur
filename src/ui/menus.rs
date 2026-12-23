@@ -20,24 +20,18 @@ pub fn install(cx: &mut App) {
         KeyBinding::new("cmd-m", Minimize, None),
         KeyBinding::new("ctrl-cmd-f", ToggleFullscreen, None),
     ]);
-    set(cx, false);
+    set(cx);
 }
 
-/// Sets the menus, with "Export Video..." when there is an `ffmpeg` to
-/// export with.
-pub fn set(cx: &mut App, video: bool) {
-    let mut file = vec![
+fn set(cx: &mut App) {
+    let file = vec![
         MenuItem::action("Add Modules...", OpenFiles),
         MenuItem::action("Add Folder...", OpenFolder),
         MenuItem::separator(),
         MenuItem::action("Export Audio...", ExportAudio),
-    ];
-    if video {
-        file.push(MenuItem::action("Export Video...", ExportVideo));
-    }
-    file.extend([
+        MenuItem::action("Export Video...", ExportVideo),
         MenuItem::action("Reveal Module", RevealFile),
-    ]);
+    ];
 
     cx.set_menus([
         Menu::new("traqueur").items([

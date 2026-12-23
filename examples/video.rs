@@ -1,25 +1,29 @@
 //! Development tool: exports a module's oscilloscopes as a video without
 //! the app, with the default look and the `[video]` options of the config.
 //!
-//! `cargo run --release --example video -- <module> <out.mp4> [h264|hevc|prores] [WxH] [fps]`
-//! (`FAST=1` for the quick settings)
+//! `cargo run --release --example video -- <module> <out.mp4> [h264|hevc|vp8|vp9|av1|prores] [WxH] [fps]`
+//! (`SOFTWARE=1` to keep off the graphics chip, `PRESET=superfast`,
+//! `QUALITY=low`, or `RATE=cbr` with `KBPS=` or `CRF=` for a custom one)
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
-use traqueur::config::{Config, VideoCodec, VideoFormat};
+use traqueur::config::{Config, VideoCodec, VideoFormat, VideoPreset, VideoQuality, VideoRate};
 use traqueur::video::{self, Job};
 
 fn main() {
     let mut args = std::env::args().skip(1);
     let (Some(module), Some(out)) = (args.next(), args.next()) else {
-        eprintln!("usage: video <module> <out> [h264|hevc|prores] [WxH] [fps]");
+        eprintln!("usage: video <module> <out> [h264|hevc|vp8|vp9|av1|prores] [WxH] [fps]");
         std::process::exit(2);
     };
     let mut config = Config::default();
     if let Some(codec) = args.next() {
         config.video.codec = match codec.as_str() {
             "hevc" => VideoCodec::Hevc,
+            "vp8" => VideoCodec::Vp8,
+            "vp9" => VideoCodec::Vp9,
+            "av1" => VideoCodec::Av1,
             "prores" => VideoCodec::Prores,
             _ => VideoCodec::H264,
         };
@@ -31,7 +35,26 @@ fn main() {
     if let Some(fps) = args.next() {
         config.video.fps = fps.parse().expect("fps");
     }
-    config.video.fast = std::env::var_os("FAST").is_some();
+    config.video.hardware = std::env::var_os("SOFTWARE").is_none();
+    let set = |name: &str| std::env::var(name).ok();
+    if let Some(preset) = set("PRESET") {
+        config.video.preset =
+            VideoPreset::ALL.into_iter().find(|known| known.label() == preset).expect("preset");
+    }
+    if let Some(quality) = set("QUALITY") {
+        config.video.quality =
+            VideoQuality::ALL.into_iter().find(|known| known.label() == quality).expect("quality");
+    }
+    if let Some(rate) = set("RATE") {
+        config.video.quality = VideoQuality::Custom;
+        config.video.rate = VideoRate::ALL.into_iter().find(|known| known.label() == rate).expect("rate");
+    }
+    if let Some(kbps) = set("KBPS") {
+        config.video.kbps = kbps.parse().expect("kbps");
+    }
+    if let Some(crf) = set("CRF") {
+        config.video.crf = crf.parse().expect("crf");
+    }
     if let Some(format) = std::path::Path::new(&out).extension().and_then(|extension| VideoFormat::of_extension(&extension.to_string_lossy())) {
         config.video.format = format;
     }

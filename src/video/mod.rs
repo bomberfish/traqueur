@@ -27,7 +27,7 @@ use piste::export::Metadata;
 use piste::{Player, Song};
 
 use crate::audio::{RenderSettings, ScopeStore};
-use crate::config::{Config, VideoConfig, VideoQuality};
+use crate::config::{Config, VIDEO_KBPS, VideoConfig, VideoQuality};
 use crate::oscilloscope::Shape;
 use crate::theme::{Theme, resolve_palette};
 use crate::track::TrackInfo;
@@ -104,14 +104,24 @@ fn new_player(job: &Job) -> Player {
     player
 }
 
-/// Bit rate in kbit/s for `options`: bits per pixel per frame by quality.
+/// Bit rate in kbit/s for `options`: a custom one, or bits per pixel per
+/// frame by quality.
 pub fn bit_rate(options: &VideoConfig) -> u64 {
-    let bits_per_pixel = match options.quality {
+    let bits_per_pixel = match options.quality() {
         VideoQuality::Low => 0.04,
         VideoQuality::Standard => 0.08,
         VideoQuality::High => 0.16,
+        VideoQuality::Custom => return options.kbps.clamp(VIDEO_KBPS.0, VIDEO_KBPS.1) as u64,
     };
     (options.width as f64 * options.height as f64 * options.fps as f64 * bits_per_pixel / 1000.0) as u64
+}
+
+/// More kbit/s than `options` should ever need, for an encoder that is held
+/// to a quality but wants a bit rate too.
+#[cfg(not(target_family = "wasm"))]
+fn roomy_rate(options: &VideoConfig) -> u64 {
+    let quality = VideoQuality::High;
+    bit_rate(&VideoConfig { quality, ..options.clone() }) * 4
 }
 
 /// The pictures of a job, worked out one after another.
