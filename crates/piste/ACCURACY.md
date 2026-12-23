@@ -1009,6 +1009,14 @@ those, unless it says otherwise:
   the same turn, so arpeggios on short loops stay in step: of eight songs
   recorded again, one went from 0.924 to 0.946 for it, and none got worse.
 
+One of the 53, `07e418f4`, scored 0.93 with passages far lower, and was gone
+into. Four recordings of it in 3.2 and one in 3.1 match one another from 0.89 to
+0.97, and piste 0.85 to 0.93; given the start of the timer that suits each of
+the four in 3.2, 0.94 to 0.95. What is left is mostly three and a half seconds
+of bright percussion with nothing beside it, where two recordings with the same
+start fall to 0.62 as well. Below 2 kHz piste has 0.99 there, and is never more
+than three frames off: the emulator makes the card's sound two frames at a time.
+
 Version 2.3 plays only whole ticks a second: 146 beats a minute are 58, not
 58.4. Files say whether they are from before 2.99, and those get this. In 2.3
 itself its three songs score 0.991, 0.738 and 0.590, from 0.457, 0.186 and 0.147,
