@@ -462,6 +462,9 @@ pub enum Arpeggio {
     /// fourth tick on the order runs back: base, first, second, base,
     /// first, base (SoundFX).
     HeldSoundFx,
+    /// Passing transpositions, as the family's, but second, first, base,
+    /// and from the first tick (MED).
+    Med,
 }
 
 /// How a vibrato moves under Impulse Tracker's effects, in a format that
@@ -823,6 +826,10 @@ pub struct OrpheusEnvelope {
 /// and then lose the high digit of volume a tick.
 pub const EFFECT_HOLD: u8 = 52;
 
+/// MED's old vibrato, command `3` before MED 3 and `5` since: on a row's
+/// first three ticks the period is the parameter less, then the note's own.
+pub const EFFECT_MED_VIBRATO: u8 = 53;
+
 /// What OctaMED's tempo counts, which says how its player times a tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MedClock {
@@ -834,6 +841,9 @@ pub enum MedClock {
     /// The five to eight channel mode: ten tempos, a tick being one buffer of
     /// the mix.
     EightChannel,
+    /// MED 1.12's: a tick is 625000 / tempo microseconds, and the module's
+    /// tempo is four times the song's.
+    Microseconds,
 }
 
 #[derive(Clone, Debug)]

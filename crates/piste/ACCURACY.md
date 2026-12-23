@@ -444,6 +444,28 @@ Where the two still differ, and piste is left as it is:
 - Oktalyzer's and OctaMED's 5-8 channel ticks differ by 0.01% and 0.15%, the
   latter because UADE mixes at the higher of the player's two rates.
 
+### MED before the modules
+
+MED's own files, `MED\x02` (1.12), `MED\x03` (2.00) and `MED\x04` (2.10 to
+3.2), are read into what MED later saved as MMD0 and played by the same code,
+with the differences its players have: in 1.12 and 2.00 command `3` is the
+vibrato MED 3 renumbered `5`; arpeggios run low digit, high digit, note; and
+1.12 times a tick itself, at 625000 / tempo microseconds. The rules come from
+MED's sources (the 1.12 and 2.00 players, 3.00's `modplayer.a`) and from the
+MED 3.00 and 3.21 programs, disassembled.
+
+UADE will not play these files. It was given them as MMD0 modules made from
+them, to set against the originals in piste, period and volume on every tick
+of the first 40 seconds: fifteen songs, two of them of MIDI notes alone. Its
+player is OctaMED's, so arpeggios differ, and it cannot time MED 1.12's ticks,
+which were checked against the source alone. With those two things set as
+OctaMED has them, every period and volume agrees. The old vibrato is in none
+of what was compared, and rests on the sources alone, as do some rarer
+commands.
+
+In MMD files piste plays an arpeggio as ProTracker does, note first, where
+OctaMED's player (and so UADE) goes high digit, low digit, note.
+
 ### StarTrekker
 
 StarTrekker 1.2 and 1.3 have synthetic instruments, which they save beside the

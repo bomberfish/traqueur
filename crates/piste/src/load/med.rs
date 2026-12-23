@@ -1942,6 +1942,8 @@ fn volume_command(entry: &Entry) -> (VolCmd, u8) {
 pub fn load(data: &[u8]) -> Result<Module> {
     let version = match data.get(..4) {
         Some([b'M', b'M', b'D', version @ b'0'..=b'3']) => version - b'0',
+        // MED's own files, before the modules.
+        Some([b'M', b'E', b'D', 2..=4]) => return super::medold::load(data),
         _ => return Err(LoadError::NotThisFormat),
     };
     if data.len() < HEADER_SIZE {
@@ -2952,7 +2954,7 @@ mod tests {
         assert_eq!(load(&[]).unwrap_err(), LoadError::NotThisFormat);
         assert_eq!(load(&[0; 4000]).unwrap_err(), LoadError::NotThisFormat);
         assert_eq!(load(b"MMD4 and so on, for more than a header's worth of bytes...").unwrap_err(), LoadError::NotThisFormat);
-        assert_eq!(load(b"MED\x04 is an older format").unwrap_err(), LoadError::NotThisFormat);
+        assert_eq!(load(b"MED\x05 was never written").unwrap_err(), LoadError::NotThisFormat);
         let mut seed = 1u32;
         let mut noise: Vec<u8> = (0..4000)
             .map(|_| {

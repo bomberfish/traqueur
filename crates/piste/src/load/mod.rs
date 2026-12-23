@@ -34,6 +34,7 @@ pub mod j2b;
 pub mod mdl;
 pub mod mo3;
 pub mod med;
+pub mod medold;
 pub mod psm;
 pub mod reader;
 pub mod rtm;

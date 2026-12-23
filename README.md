@@ -95,7 +95,7 @@ module several hundred to a few thousand times faster than real time.
 | Scream Tracker | S3M, STM, STX |
 | FastTracker 2 | XM (1.02 to 1.04) |
 | Impulse Tracker | IT (compressed samples, instruments, filters), MO3 (lossless samples) |
-| Amiga | Future Composer 1.0 to 1.4, OctaMED (MMD0 to MMD3), Oktalyzer, DigiBooster Pro, Digi Booster, Digital Tracker, SoundFX, Digital Symphony, IMS |
+| Amiga | Future Composer 1.0 to 1.4, OctaMED (MMD0 to MMD3), MED 1.12 to 3.2 (MED2 to MED4), Oktalyzer, DigiBooster Pro, Digi Booster, Digital Tracker, SoundFX, Digital Symphony, IMS |
 | PC | Composer 669, ASYLUM and DSMI AMF, DSIK, Farandole, General Digital Music, Imago Orpheus, J2B, DigiTrakker, MultiTracker, Epic MASI, PolyTracker, Real Tracker, UltraTracker, X-Tracker |
 
 Every format is translated on loading into the rules of one of four

@@ -3779,6 +3779,10 @@ fn med_counts(clock: MedClock, tempo: f64) -> f64 {
             // The player runs on every fourth interrupt.
             4.0 * ((1_773_447 / (number * lines).max(1)) as f64 + 1.0)
         }
+        MedClock::Microseconds => {
+            let number = (tempo / 4.0).round().max(1.0) as u32;
+            (625_000 / number) as f64 * 0.709379
+        }
         MedClock::EightChannel => {
             // The tempos the loader names them by, and the mix buffer of each
             // in bytes, played at period 227.

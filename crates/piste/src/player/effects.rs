@@ -88,6 +88,8 @@ pub(super) enum Fx {
     /// His Master's NoiseTracker's mega arpeggio: see
     /// [`EFFECT_MEGA_ARPEGGIO`](crate::module::EFFECT_MEGA_ARPEGGIO).
     MegaArpeggio(u8),
+    /// MED's old vibrato: see [`crate::module::EFFECT_MED_VIBRATO`].
+    MedVibrato(u8),
     /// A tempo of any size: see [`EFFECT_TEMPO`](crate::module::EFFECT_TEMPO).
     WideTempo(u8),
     /// A slide by whole semitones, up or down, starting the sample over
@@ -160,6 +162,7 @@ pub(super) fn decode(format: Format, effect: u8, parameter: u8) -> Fx {
         }
         match effect {
             crate::module::EFFECT_KEY_OFF => return Fx::KeyOff(0),
+            crate::module::EFFECT_MED_VIBRATO if format == Format::Mod => return Fx::MedVibrato(parameter),
             crate::module::EFFECT_PLAY_BACKWARDS => return Fx::PlayBackwards(parameter != 0),
             crate::module::EFFECT_REVERSE_OFFSET => return Fx::ReverseOffset(parameter),
             crate::module::EFFECT_REVERSE_SAMPLE => return Fx::ReverseSample(parameter),
@@ -981,10 +984,16 @@ impl Player {
             self.panbrello_offset(channel);
             self.aim_glide(channel, super::impulse::exactly(module));
         }
-        if let Fx::Arpeggio(parameter) = fx {
-            if module.arpeggio != Arpeggio::Family {
+        match fx {
+            // MED plays its effects from the first tick.
+            Fx::Arpeggio(parameter) if module.arpeggio == Arpeggio::Med => {
+                self.channels[channel].arpeggio_semitones = (parameter & 15) as i32;
+            }
+            Fx::Arpeggio(parameter) if module.arpeggio != Arpeggio::Family => {
                 self.held_arpeggio(song, channel, parameter);
             }
+            Fx::MedVibrato(parameter) => self.channels[channel].med_vibrato(parameter, 0),
+            _ => {}
         }
         if let Fx::NoteSlide { parameter, up, retrigger } = fx {
             let state = &mut self.channels[channel];
@@ -1326,6 +1335,14 @@ impl Player {
                 state.pan = (if format == Format::It { super::impulse::whole_pan(state.pan) } else { state.pan } + step).clamp(0, 255);
             }
             Fx::MegaArpeggio(p) => state.mega_arpeggio(p),
+            Fx::Arpeggio(p) if module.arpeggio == Arpeggio::Med => {
+                state.arpeggio_semitones = match tick % 3 {
+                    0 => (p & 15) as i32,
+                    1 => (p >> 4) as i32,
+                    _ => 0,
+                };
+            }
+            Fx::MedVibrato(p) => state.med_vibrato(p, tick),
             Fx::Arpeggio(p) if module.arpeggio != Arpeggio::Family => self.held_arpeggio(song, channel, p),
             Fx::Arpeggio(p) => {
                 state.mega_position = p;
@@ -1680,6 +1697,11 @@ pub(super) fn bend(period: i32, amount: i32, rule: Slides) -> i32 {
 }
 
 impl super::Channel {
+    /// A tick of MED's old vibrato. (Periods here are four to Paula's one.)
+    fn med_vibrato(&mut self, depth: u8, tick: u32) {
+        self.vibrato_delta = if tick < 3 { depth as i32 * -4 } else { 0 };
+    }
+
     /// One tick of His Master's NoiseTracker's mega arpeggio. Its place in
     /// the pattern is shared with the plain arpeggio's last parameter, as
     /// it was in the tracker.
