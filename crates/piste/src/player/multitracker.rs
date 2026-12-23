@@ -23,9 +23,9 @@ const TIMER_LEAD: u32 = 156;
 /// The Ultrasound's rate with all its 32 voices.
 const CARD_RATE: f64 = 19_293.75;
 /// How long the program takes to set a note going there, in seconds, before it
-/// comes to the next channel: 24 millionths for the card and the rest for a
-/// 486 to work it out.
-const START: f64 = 30e-6;
+/// comes to the next channel: 29 millionths for the card and the rest for a
+/// fast PC to work it out.
+const START: f64 = 41e-6;
 
 /// The bottom octave: how far through a sample a frame goes, in 65536ths.
 const SPEEDS: [u32; 13] = [
@@ -696,8 +696,8 @@ mod tests {
         assert!(player.multi.ultrasound);
         player.next_tick();
         let late = |channel: usize| player.voices[channel].late;
-        // 30 millionths of a second for each before it, silent ones aside.
-        assert_eq!((late(0), late(1), late(7)), (0, 1, 2));
+        // 41 millionths of a second for each before it, silent ones aside.
+        assert_eq!((late(0), late(1), late(7)), (0, 1, 3));
     }
 
     #[test]

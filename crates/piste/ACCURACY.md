@@ -188,7 +188,7 @@ windows over about the first half minute.
 | Scream Tracker 3.01, Sound Blaster Pro | 6 | 0.972 to 0.994 |
 | Scream Tracker 3.03, Gravis Ultrasound | 2 | 0.976 and 0.997 |
 | MultiTracker 1.01b, Sound Blaster Pro at 20,000 Hz | 19 | 0.793 to 0.982 |
-| MultiTracker 1.01b, Gravis Ultrasound | 68 | 0.766 to 0.997 |
+| MultiTracker 1.01b, Gravis Ultrasound | 68 | 0.829 to 0.997 |
 | Scream Tracker 2.3, Sound Blaster at 15,909 Hz | 24 | 0.695 to 0.976 |
 | X-Tracker 1.03, Gravis Ultrasound | 23 | 0.837 to 0.998 |
 | PolyTracker 2.03, Gravis Ultrasound | 25 | 0.854 to 0.997 |
@@ -668,10 +668,11 @@ Its own ways, all heard:
   row. An instrument the song lacks is silent, and a pattern it lacks is empty.
 - An Ultrasound has slightly slower rounds and coarser pitches, a logarithmic
   volume curve, and plays samples past their first 65,535 frames.
-- On an Ultrasound a row's notes start one after another, 30 millionths of a
+- On an Ultrasound a row's notes start one after another, 41 millionths of a
   second apart. A sound on two channels at once is coloured by that. Measured
-  with the two on opposite sides: four frames of the card between the first and
-  the eighth of eight. 24 of the 30 are the card's, the rest the PC's.
+  from four channels playing one sound, two on each side, at three speeds of
+  PC: 52, 41 and 35, so that 29 are the card's and the rest the PC's. A 486 at
+  66 MHz would be nearer 50; the recordings are of a faster one.
 - There, a new tempo is heard after two of its row's sixteen parts: the card has
   taken up the old one again before the program writes the new. A song that
   goes up by one on each row was 12 ms out before.
@@ -693,13 +694,18 @@ After the last sample is whatever the card's memory had before, which piste
 takes for nothing. All 68 songs tried on the card were recorded again: the mean
 went from 0.954 to 0.965, and none is worse.
 
+Two of the 68 songs score lower than the rest, 0.829 and 0.869, and that is the
+emulator's doing. DOSBox-X works out the card's output two frames at a time,
+so a note starts up to two of them early or late, a tenth of a millisecond. One
+song is of short bright clicks, each of which matches by itself at 0.94 to 1.00
+where it is; the other has four channels play one sound at once, and what comes
+of that hangs on single frames.
+
 What remains:
 
 - on an Ultrasound, where in a row its first round of effects falls. It
   depends on how fast the PC answered an interrupt, and can move a slide by one
   round;
-- why two of the 68 songs score 0.766 and 0.858, when the rest are above 0.91.
-  Both keep time with the recording to within a few frames throughout;
 - how far apart a real Ultrasound put the sides.
 
 ### The Sound Blaster's eight bits
