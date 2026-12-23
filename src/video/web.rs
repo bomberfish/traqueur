@@ -9,12 +9,9 @@ use futures::FutureExt;
 use muxide::api::{AacProfile, AudioCodec, Muxer, MuxerBuilder};
 use piste::export::{AAC_FRAME, Kind, OPUS_FRAME, adts_header};
 use web_codecs::{Dimensions, EncodedFrame, VideoEncodeOptions, VideoEncoded, VideoEncoderConfig};
-use web_sys::{
-    VideoColorPrimaries, VideoColorSpaceInit, VideoFrame, VideoFrameBufferInit, VideoMatrixCoefficients,
-    VideoPixelFormat, VideoTransferCharacteristics,
-};
+use web_sys::{VideoFrame, VideoFrameInit};
 
-use super::{AUDIO_SHARE, Job, RATE, Reel, annexb, bit_rate, frame, new_player};
+use super::{AUDIO_SHARE, Job, Painter, RATE, Reel, annexb, bit_rate, new_player};
 use crate::config::{VideoCodec, VideoConfig};
 use crate::export::Progress;
 use crate::export::web::{Turns, audio_config, download, encode, has, said};
@@ -181,23 +178,16 @@ pub(crate) async fn export(job: Job, name: String, progress: Arc<Progress>) -> R
 
     let (mut encoder, mut encoded) = config.init().map_err(said)?;
     let mut reel = Reel::new(&job);
-    let mut painter = reel.painter().ok_or("could not allocate a frame")?;
-    let mut picture = Vec::new();
-    let color = VideoColorSpaceInit::new();
-    color.set_matrix(Some(VideoMatrixCoefficients::Bt709));
-    color.set_primaries(Some(VideoColorPrimaries::Bt709));
-    color.set_transfer(Some(VideoTransferCharacteristics::Bt709));
-    color.set_full_range(Some(false));
+    let mut painter = Painter::new(reel.format()).await?;
     for index in 0..frames {
-        frame::to_yuv(painter.paint(&reel.scene(index)), frame::Chroma::Quarter, &mut picture);
+        let canvas = painter.paint(&reel.shapes(index))?;
         let at = |index: u64| (index * 1_000_000 / options.fps as u64) as f64;
         // (web-sys has the time as 32 bits, which run out after half an hour.)
-        let init = VideoFrameBufferInit::new(options.height, options.width, VideoPixelFormat::I420, 0);
+        let init = VideoFrameInit::new();
         for (name, value) in [("timestamp", at(index)), ("duration", at(index + 1) - at(index))] {
             let _ = js_sys::Reflect::set(&init, &name.into(), &value.into());
         }
-        init.set_color_space(&color);
-        let raw = VideoFrame::new_with_u8_slice_and_video_frame_buffer_init(&mut picture, &init)
+        let raw = VideoFrame::new_with_html_canvas_element_and_video_frame_init(canvas, &init)
             .map_err(|error| said(error.into()))?;
         // A key frame every four seconds, for seeking.
         let key = index % (options.fps as u64 * 4) == 0;

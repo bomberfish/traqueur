@@ -27,9 +27,9 @@ serde_json = "1"
 log = "0.4"
 toml = "0.9"
 raw-window-handle = "0.6"
-# Video export: frames drawn with tiny-skia, the channel labels with
-# ab_glyph.
-tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+# Video export: frames drawn by GPUI's own renderer for wgpu, which it uses
+# on Linux and in browsers, with the channel labels' outlines from ab_glyph.
+gpui_renderer_wgpu = "=0.3.0"
 ab_glyph = "0.2"
 rtrb = "0.3"
 futures = "0.3"
@@ -82,8 +82,8 @@ js-sys = "0.3"
 web-time = "1"
 web-sys = { version = "0.3", features = [
     "Blob", "BlobPropertyBag", "HtmlAnchorElement", "HtmlAudioElement", "HtmlMediaElement", "MessageChannel",
-    "MessagePort", "Url", "VideoColorPrimaries", "VideoColorSpaceInit", "VideoFrame", "VideoFrameBufferInit",
-    "VideoMatrixCoefficients", "VideoPixelFormat", "VideoTransferCharacteristics",
+    "MessagePort", "Url", "VideoFrame", "VideoFrameInit",
+    "HtmlCanvasElement",
     "DataTransfer", "DataTransferItem", "DataTransferItemList", "Document", "DragEvent", "Element", "Event",
     "EventTarget", "File", "FileList", "FileSystemDirectoryEntry", "FileSystemDirectoryHandle",
     "FileSystemDirectoryReader", "FileSystemEntry", "FileSystemFileEntry", "FileSystemFileHandle", "FileSystemHandle", "FileSystemHandleKind",
@@ -97,3 +97,6 @@ gpui_platform_macos = { path = "vendor/gpui_platform_macos" }
 # GPUI's web backend with one change: a call that also compiles with web-sys's
 # unstable APIs on (see `get_image_data` in its canvas_text.rs), for WebCodecs.
 gpui_platform_web = { path = "vendor/gpui_platform_web" }
+# GPUI's wgpu renderer with one change: it can draw into an image without a
+# window (see `render_to_image` in its wgpu_renderer.rs), for video export.
+gpui_renderer_wgpu = { path = "vendor/gpui_renderer_wgpu" }

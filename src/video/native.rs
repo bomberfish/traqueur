@@ -14,8 +14,13 @@ use ffmpeg_sidecar::command::FfmpegCommand;
 use ffmpeg_sidecar::event::{FfmpegEvent, LogLevel};
 use piste::export::{Depth, Encoding, Metadata, Wav};
 
-use super::{AUDIO_SHARE, Job, RATE, Reel, Scene, ffmpeg, frame, new_player};
+use super::yuv::{Chroma, to_yuv};
+use super::{AUDIO_SHARE, Job, Painter, RATE, Reel, ffmpeg, new_player};
 use crate::config::{VideoCodec, VideoFormat};
+use crate::oscilloscope::Shape;
+
+/// Threads painting frames, at most.
+const PAINTERS: usize = 8;
 
 /// What an export made.
 #[derive(Debug)]
@@ -120,7 +125,7 @@ fn encode(
 ) -> Result<(), Failure> {
     let options = &job.options;
     let (width, height, fps) = (options.width, options.height, options.fps);
-    let chroma = if options.codec == VideoCodec::Prores { frame::Chroma::Full } else { frame::Chroma::Quarter };
+    let chroma = if options.codec == VideoCodec::Prores { Chroma::Full } else { Chroma::Quarter };
     let mut command = FfmpegCommand::new_with_path(&job.ffmpeg);
     command.hide_banner().arg("-nostats").arg("-y").args(ffmpeg::input_args(encoder));
     command
@@ -157,6 +162,15 @@ fn encode(
     }
     command.args(["-f", muxer]).arg(path);
 
+    let mut reel = Reel::new(job);
+    // Frames are worked out in order here and painted in parallel: leave
+    // a core or two for ffmpeg. The first painter is made now, to find out
+    // whether there is anything to paint with before ffmpeg is started.
+    let cores = std::thread::available_parallelism().map_or(4, |cores| cores.get());
+    let painters = cores.saturating_sub(2).clamp(1, PAINTERS);
+    let format = reel.format();
+    drop(Painter::new(format.clone()).map_err(Failure::Fatal)?);
+
     let mut child = command.spawn().map_err(|error| Failure::Fatal(format!("could not run ffmpeg: {error}")))?;
     let mut stdin = child.take_stdin().ok_or_else(|| Failure::Fatal("ffmpeg gave no input pipe".into()))?;
     // Keep what ffmpeg says, for when it fails.
@@ -189,32 +203,38 @@ fn encode(
         if said.is_empty() { "ffmpeg stopped".to_string() } else { said }
     };
 
-    let mut reel = Reel::new(job);
-    // Frames are worked out in order here and painted in parallel: leave
-    // a core or two for ffmpeg.
-    let cores = std::thread::available_parallelism().map_or(4, |cores| cores.get());
-    let painters: Option<Vec<_>> = (0..cores.saturating_sub(2).clamp(1, 8)).map(|_| reel.painter()).collect();
-    let Some(painters) = painters else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(Failure::Fatal("could not allocate a frame".into()));
-    };
-    let queue = painters.len() * 2;
-    let (scenes, scene_queue) = sync_channel::<(u64, Scene)>(queue);
+    let queue = painters * 2;
+    let (scenes, scene_queue) = sync_channel::<(u64, Vec<Shape>)>(queue);
     let scene_queue = Arc::new(Mutex::new(scene_queue));
     let (painted, painted_queue) = sync_channel::<(u64, Vec<u8>)>(queue);
     // Frames written, to paint into again.
     let spare = Mutex::new(Vec::<Vec<u8>>::new());
     let spare = &spare;
+    // Why a painter gave up, should one.
+    let broken = Mutex::new(None::<String>);
+    let broken = &broken;
     let piped = std::thread::scope(|scope| {
-        for mut painter in painters {
-            let (scene_queue, painted) = (scene_queue.clone(), painted.clone());
+        for _ in 0..painters {
+            let (scene_queue, painted, format) = (scene_queue.clone(), painted.clone(), format.clone());
             scope.spawn(move || {
-                loop {
+                let width = format.width as usize;
+                let failed = |error: String| {
+                    if let Ok(mut broken) = broken.lock() {
+                        broken.get_or_insert(error);
+                    }
+                };
+                let mut painter = match Painter::new(format) {
+                    Ok(painter) => painter,
+                    Err(error) => return failed(error),
+                };
+                while broken.lock().is_ok_and(|broken| broken.is_none()) {
                     let next = scene_queue.lock().map(|queue| queue.recv());
                     let Ok(Ok((index, scene))) = next else { break };
                     let mut bytes = spare.lock().ok().and_then(|mut spare| spare.pop()).unwrap_or_default();
-                    frame::to_yuv(painter.paint(&scene), chroma, &mut bytes);
+                    match painter.paint(&scene) {
+                        Ok(rgba) => to_yuv(&rgba, width, chroma, &mut bytes),
+                        Err(error) => return failed(error),
+                    }
                     if painted.send((index, bytes)).is_err() {
                         break;
                     }
@@ -246,7 +266,7 @@ fn encode(
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let scene = reel.scene(index);
+            let scene = reel.shapes(index);
             if scenes.send((index, scene)).is_err() {
                 break;
             }
@@ -259,6 +279,11 @@ fn encode(
         let _ = child.kill();
         let _ = child.wait();
         return Err(Failure::Fatal("cancelled".into()));
+    }
+    if let Some(error) = broken.lock().ok().and_then(|mut broken| broken.take()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(Failure::Fatal(error));
     }
     // A second's worth of frames in, the encoder is working.
     let early = |frames: u64| frames < fps as u64;

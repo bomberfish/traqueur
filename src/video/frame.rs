@@ -1,27 +1,25 @@
 //! The channel oscilloscopes drawn without a window, one video frame at a
-//! time, with tiny-skia: the same grid, triggered traces, auto-gain,
-//! colours and labels as the window's scopes (`ui::app::scopes`),
-//! from the same [`crate::oscilloscope`] logic.
+//! time: [`crate::oscilloscope`]'s drawing, as in the window, on a canvas
+//! that GPUI's wgpu renderer turns into pixels.
 //!
-//! Drawing comes in two steps so frames can be rasterised in parallel:
+//! Drawing comes in two steps so frames can be painted in parallel:
 //! [`Frames::plan`] works out a frame in order, carrying each scope's
-//! trigger and gain from frame to frame, and gives a [`Scene`]; any
-//! [`Painter`] can then paint that.
+//! trigger and gain from frame to frame; any [`Painter`] can then paint what
+//! it gives.
 
-use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
-use gpui::{Hsla, Rgba};
-use tiny_skia::{Color, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
+use ab_glyph::{Font, FontRef, OutlineCurve, ScaleFont};
+use gpui::{
+    Bounds, ContentMask, DevicePixels, FillOptions, FillRule, Hsla, PaintedPath, Path, PathBuilder,
+    PathStyle, Pixels, Quad, ScaledPixels, point, px, size,
+};
 
 use crate::audio::ScopeStore;
-use crate::oscilloscope::{
-    ChannelView, Style, TRACE_WIDTH, cell_edges, channel_window, faded, grid, label_color,
-    master_window, smooth_level, trace_points,
-};
+use crate::oscilloscope::{Canvas, LabelGrid, Scopes, Shape, View, paint, smooth_level};
 use crate::theme::Theme;
 
-/// A frame is laid out this many logical pixels tall and drawn scaled up
-/// to the video's height, as the window is on a high-density display: at
-/// 1080p every line is twice as thick as one logical pixel.
+/// A frame is laid out this many logical pixels along its shorter side and
+/// drawn scaled up to the video's size, as the window is on a high-density
+/// display: at 1080p every line is twice as thick as one logical pixel.
 const LOGICAL_HEIGHT: f32 = 540.0;
 
 /// How the frames look.
@@ -37,69 +35,47 @@ pub struct Look {
 #[derive(Clone)]
 struct Labels {
     font: FontRef<'static>,
-    scale: PxScale,
-    /// Distance from a cell's top to the baseline, and one character's
-    /// advance, in logical pixels.
-    baseline: f32,
-    advance: f32,
+    /// Logical pixels per unit of the font's outlines.
+    unit: f32,
+    grid: LabelGrid,
 }
 
 impl Labels {
-    fn new(font_size: f32, ui_scale: f32) -> Option<Labels> {
+    fn new(font_size: f32) -> Option<Labels> {
         let font = FontRef::try_from_slice(crate::launch::BUNDLED_FONT_BYTES).ok()?;
         // As the window's scope labels: a little under the text size, on a
         // line half as tall again.
         let small = (font_size * 0.85).round();
-        let em = small * ui_scale;
-        let scale = PxScale::from(em * font.height_unscaled() / font.units_per_em()?);
-        let scaled = font.as_scaled(scale);
-        let (ascent, descent) = (scaled.ascent() / ui_scale, scaled.descent().abs() / ui_scale);
+        let unit = small / font.units_per_em()?;
+        let scaled = font.as_scaled(unit * font.height_unscaled());
+        let (ascent, descent) = (scaled.ascent(), scaled.descent().abs());
         let baseline = (small * 1.5 - ascent - descent) / 2.0 + ascent;
-        let advance = scaled.h_advance(font.glyph_id('0')) / ui_scale;
-        Some(Labels { font, scale, baseline, advance })
+        let advance = scaled.h_advance(font.glyph_id('0'));
+        Some(Labels { font, unit, grid: LabelGrid { baseline, advance } })
     }
 }
 
-/// One thing to draw, in logical pixels.
-enum Shape {
-    Quad { rect: [f32; 4], color: Hsla },
-    Trace { points: Vec<[f32; 2]>, color: Hsla },
-    /// Text with its baseline at `origin`, one advance per character.
-    Text { text: String, origin: [f32; 2], color: Hsla },
-}
-
-/// A frame worked out, ready to paint.
-pub struct Scene {
-    background: Hsla,
-    shapes: Vec<Shape>,
+/// The size of the frames and their labels: what a [`Painter`] needs to know.
+#[derive(Clone)]
+pub struct Format {
+    pub width: u32,
+    pub height: u32,
+    /// Device pixels per logical pixel.
+    scale: f32,
+    labels: Option<Labels>,
 }
 
 /// Works out successive frames, carrying each channel's trigger memory,
 /// peak follower and VU level from one to the next as the window does.
 pub struct Frames {
-    /// Logical size of a frame.
-    size: [f32; 2],
-    /// Device pixels per logical pixel.
-    scale: f32,
+    pub format: Format,
     look: Look,
     rate: u32,
     /// The channels that get a scope: those that play any notes.
     channels: Vec<usize>,
     mutes: Vec<bool>,
-    memory: Vec<Vec<f32>>,
-    peaks: Vec<f32>,
     levels: Vec<f32>,
-    master_memory: Vec<f32>,
-    samples: Vec<f32>,
-    samples_right: Vec<f32>,
-    scratch: Vec<f32>,
-    labels: Option<Labels>,
-}
-
-fn color(color: Hsla) -> Color {
-    let Rgba { r, g, b, a } = color.into();
-    Color::from_rgba(r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0), a.clamp(0.0, 1.0))
-        .unwrap_or(Color::BLACK)
+    scopes: Scopes,
 }
 
 impl Frames {
@@ -108,286 +84,195 @@ impl Frames {
     /// instead), with the channels in `mutes` shown muted. `font_size`
     /// is the interface's text size, for the labels.
     pub fn new(width: u32, height: u32, look: Look, font_size: f32, rate: u32, used: &[bool], mutes: &[bool]) -> Frames {
-        let scale = height.max(1) as f32 / LOGICAL_HEIGHT;
-        let count = used.len();
+        let scale = width.min(height).max(1) as f32 / LOGICAL_HEIGHT;
         Frames {
-            size: [width as f32 / scale, LOGICAL_HEIGHT],
-            scale,
+            format: Format { width, height, scale, labels: Labels::new(font_size) },
             look,
             rate,
-            channels: (0..count).filter(|channel| used[*channel]).collect(),
-            mutes: (0..count).map(|channel| mutes.get(channel).copied().unwrap_or(false)).collect(),
-            memory: vec![Vec::new(); count],
-            peaks: vec![0.0; count],
-            levels: vec![0.0; count],
-            master_memory: Vec::new(),
-            samples: Vec::new(),
-            samples_right: Vec::new(),
-            scratch: Vec::new(),
-            labels: Labels::new(font_size, scale),
+            channels: (0..used.len()).filter(|channel| used[*channel]).collect(),
+            mutes: mutes.to_vec(),
+            levels: vec![0.0; used.len()],
+            scopes: Scopes::default(),
         }
-    }
-
-    fn snap(&self, value: f32) -> f32 {
-        (value * self.scale).round() / self.scale
     }
 
     /// Works out the frame heard at output frame `playhead`, from the
     /// signal in `store`. `vu` holds each channel's level from the engine
     /// at that moment and `dt` is the time since the previous frame, in
     /// seconds.
-    pub fn plan(&mut self, store: &ScopeStore, playhead: u64, vu: &[f32], dt: f32) -> Scene {
-        let t = &self.look.theme;
-        let mut shapes = Vec::new();
-        let [width, height] = self.size;
-
-        if self.channels.is_empty() {
-            // One wide scope of the mix.
-            let window_len = master_window(self.rate);
-            let total = window_len * 2;
-            let end = (playhead + (total / 2) as u64).min(store.end);
-            self.samples.resize(total, 0.0);
-            self.samples_right.resize(total, 0.0);
-            store.read_master(0, end, &mut self.samples);
-            store.read_master(1, end, &mut self.samples_right);
-            for (left, right) in self.samples.iter_mut().zip(&self.samples_right) {
-                *left = (*left + *right) * 0.5;
-            }
-            let (offset, phase) =
-                crate::dsp::trigger(&self.samples, window_len, &mut self.scratch, &mut self.master_memory);
-            let middle = self.snap(height / 2.0);
-            shapes.push(Shape::Quad { rect: [0.0, middle, width, 1.0], color: faded(t.border, 0.7) });
-            let mut points = Vec::new();
-            let view = &self.samples[offset..offset + window_len];
-            trace_points([0.0, 0.0], [width, height], view, phase, 0.9, &mut points);
-            shapes.push(Shape::Trace { points, color: t.accent });
-            return Scene { background: t.bg, shapes };
+    pub fn plan(&mut self, store: &ScopeStore, playhead: u64, vu: &[f32], dt: f32) -> Vec<Shape> {
+        for (channel, level) in self.levels.iter_mut().enumerate() {
+            smooth_level(level, vu.get(channel).copied().unwrap_or(0.0).min(1.0), dt);
         }
-
-        let count = self.channels.len();
-        let (columns, rows) = grid(count, width, height);
-        let window_len = channel_window(self.rate);
-        let total = window_len * 2;
-        // Centre the window on what is being heard.
-        let end = (playhead + (total / 2) as u64).min(store.end);
-        let scale = self.scale;
-        let snap = |value: f32| (value * scale).round() / scale;
-        for (index, channel) in self.channels.iter().copied().enumerate() {
-            let [left, top, right, bottom] = cell_edges(index, columns, rows, [0.0, 0.0], [width, height], snap);
-            let (cell_width, cell_height) = (right - left, bottom - top);
-            let muted = self.mutes[channel];
-            smooth_level(&mut self.levels[channel], vu.get(channel).copied().unwrap_or(0.0).min(1.0), dt);
-            let level = self.levels[channel];
-
-            // Grid lines along the right and bottom edges.
-            shapes.push(Shape::Quad { rect: [right - 1.0, top, 1.0, cell_height], color: t.border });
-            shapes.push(Shape::Quad { rect: [left, bottom - 1.0, cell_width, 1.0], color: t.border });
-
-            self.samples.resize(total, 0.0);
-            store.read_channel(channel, end, &mut self.samples);
-            let view = ChannelView::analyse(
-                &self.samples,
-                window_len,
-                &mut self.scratch,
-                &mut self.memory[channel],
-                &mut self.peaks[channel],
-                true,
-                dt,
-            );
-            let inner = ([left + 1.0, top + 1.0], [cell_width - 3.0, cell_height - 3.0]);
-            match Style::channel(t, channel, self.look.coloured, muted, view.silent(), level) {
-                Style::Hairline(color) => {
-                    let middle = snap(inner.0[1] + inner.1[1] / 2.0);
-                    shapes.push(Shape::Quad { rect: [inner.0[0], middle, inner.1[0], 1.0], color });
-                }
-                Style::Trace(color) => {
-                    let mut points = Vec::new();
-                    let samples = &self.samples[view.offset..view.offset + window_len];
-                    trace_points(inner.0, inner.1, samples, view.phase, view.gain, &mut points);
-                    shapes.push(Shape::Trace { points, color });
-                }
-            }
-
-            if let Some(labels) = &self.labels {
-                let origin = [left + labels.advance * 0.6, top + labels.baseline];
-                let text = format!("{:02}", channel + 1);
-                let after = origin[0] + labels.advance * text.chars().count() as f32;
-                shapes.push(Shape::Text { text, origin, color: label_color(t, muted, level) });
-                if muted {
-                    let origin = [after + labels.advance, origin[1]];
-                    shapes.push(Shape::Text { text: "mute".into(), origin, color: t.fg_faint });
-                }
-            }
-        }
-        Scene { background: t.bg, shapes }
-    }
-
-    /// A painter for these frames.
-    pub fn painter(&self) -> Option<Painter> {
-        let (width, height) = ((self.size[0] * self.scale).round() as u32, (self.size[1] * self.scale).round() as u32);
-        Some(Painter { pixmap: Pixmap::new(width, height)?, scale: self.scale, labels: self.labels.clone() })
-    }
-}
-
-/// Paints [`Scene`]s into a frame of its own.
-pub struct Painter {
-    pixmap: Pixmap,
-    /// Device pixels per logical pixel.
-    scale: f32,
-    labels: Option<Labels>,
-}
-
-impl Painter {
-    /// Paints `scene`, returning the frame as premultiplied RGBA (opaque
-    /// throughout).
-    pub fn paint(&mut self, scene: &Scene) -> &Pixmap {
-        self.pixmap.fill(color(scene.background));
-        for shape in &scene.shapes {
-            match shape {
-                Shape::Quad { rect, color } => self.quad(*rect, *color),
-                Shape::Trace { points, color } => self.trace(points, *color),
-                Shape::Text { text, origin, color } => self.text(text, *origin, *color),
-            }
-        }
-        &self.pixmap
-    }
-
-    fn quad(&mut self, [left, top, width, height]: [f32; 4], fill: Hsla) {
-        let Some(rect) = Rect::from_xywh(left, top, width, height) else { return };
-        let mut paint = Paint::default();
-        paint.set_color(color(fill));
-        // Edges are snapped to whole device pixels already.
-        paint.anti_alias = false;
-        self.pixmap.fill_rect(rect, &paint, Transform::from_scale(self.scale, self.scale), None);
-    }
-
-    /// Strokes a polyline as GPUI strokes paths in the window.
-    fn trace(&mut self, points: &[[f32; 2]], line: Hsla) {
-        let Some((first, rest)) = points.split_first() else { return };
-        let mut builder = PathBuilder::new();
-        builder.move_to(first[0], first[1]);
-        for [x, y] in rest {
-            builder.line_to(*x, *y);
-        }
-        let Some(path) = builder.finish() else { return };
-        let transform = Transform::from_scale(self.scale, self.scale);
-        let stroke = Stroke {
-            width: TRACE_WIDTH,
-            miter_limit: 4.0,
-            line_cap: LineCap::Butt,
-            line_join: LineJoin::Miter,
-            ..Stroke::default()
+        let Format { width, height, scale, labels } = &self.format;
+        let size = [*width as f32 / scale, *height as f32 / scale];
+        let view = View {
+            theme: &self.look.theme,
+            coloured: self.look.coloured,
+            origin: [0.0, 0.0],
+            size,
+            scale: *scale,
+            label: labels.as_ref().map_or(LabelGrid { baseline: 0.0, advance: 0.0 }, |labels| labels.grid),
+            channels: &self.channels,
+            mutes: &self.mutes,
+            levels: &self.levels,
+            rate: self.rate,
+            playhead,
+            playing: true,
+            dt,
         };
-        let mut paint = Paint { anti_alias: true, ..Paint::default() };
-        paint.set_color(color(line));
-        self.pixmap.stroke_path(&path, &paint, &stroke, transform, None);
-    }
-
-    fn text(&mut self, text: &str, origin: [f32; 2], fill: Hsla) {
-        let Some(labels) = &self.labels else { return };
-        let Rgba { r, g, b, a } = fill.into();
-        let (width, height) = (self.pixmap.width() as i32, self.pixmap.height() as i32);
-        let data = self.pixmap.data_mut();
-        let mut x = origin[0];
-        for character in text.chars() {
-            let mut glyph = labels.font.glyph_id(character).with_scale(labels.scale);
-            // Whole device pixels, as text is placed in the window.
-            glyph.position = point((x * self.scale).round(), (origin[1] * self.scale).round());
-            if let Some(outline) = labels.font.outline_glyph(glyph) {
-                let bounds = outline.px_bounds();
-                outline.draw(|gx, gy, coverage| {
-                    let (px, py) = (bounds.min.x as i32 + gx as i32, bounds.min.y as i32 + gy as i32);
-                    if px < 0 || py < 0 || px >= width || py >= height {
-                        return;
-                    }
-                    let alpha = (coverage * a).clamp(0.0, 1.0);
-                    let index = (py * width + px) as usize * 4;
-                    for (channel, value) in [r, g, b, 1.0].into_iter().enumerate() {
-                        let under = data[index + channel] as f32;
-                        data[index + channel] = (value * 255.0 * alpha + under * (1.0 - alpha)).round() as u8;
-                    }
-                });
-            }
-            x += labels.advance;
-        }
+        let mut shapes = vec![Shape::Quad { rect: [0.0, 0.0, size[0], size[1]], color: self.look.theme.bg }];
+        shapes.extend(self.scopes.plan(store, &view));
+        shapes
     }
 }
 
-/// How colour is subsampled in [`to_yuv`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Chroma {
-    /// Half the width and height: `yuv420p`, for H.264 and HEVC.
-    Quarter,
-    /// Full resolution: `yuv444p`, for ProRes, which keeps more than 4:2:0.
-    Full,
+/// A frame being put together for GPUI's renderer.
+struct Sheet<'a> {
+    scene: &'a mut gpui::Scene,
+    format: &'a Format,
 }
 
-impl Chroma {
-    /// FFmpeg's name for the planar layout [`to_yuv`] writes.
-    pub fn pix_fmt(self) -> &'static str {
-        match self {
-            Chroma::Quarter => "yuv420p",
-            Chroma::Full => "yuv444p",
-        }
+impl Sheet<'_> {
+    /// All of the frame.
+    fn mask(&self) -> ContentMask<Pixels> {
+        let Format { width, height, scale, .. } = *self.format;
+        let size = size(px(width as f32 / scale), px(height as f32 / scale));
+        ContentMask { bounds: Bounds::new(point(px(0.0), px(0.0)), size) }
     }
 }
 
-/// BT.709's matrix in limited range, for components in 0..=255, in
-/// fractions of 65536: whole numbers, which the compiler makes into vector
-/// instructions.
-const LUMA: [i32; 3] = [11_966, 40_254, 4_064];
-const BLUE: [i32; 3] = [-6_596, -22_188, 28_784];
-const RED: [i32; 3] = [28_784, -26_145, -2_639];
-
-/// One component of the pixels in `sum`, that many of them added up as a
-/// power of two.
-fn component([r, g, b]: [i32; 3], matrix: [i32; 3], zero: i32, power: u32) -> u8 {
-    let shift = 16 + power;
-    ((matrix[0] * r + matrix[1] * g + matrix[2] * b + (zero << shift) + (1 << (shift - 1))) >> shift) as u8
-}
-
-/// Converts an opaque frame to 8-bit planar Y'CbCr with BT.709's matrix in
-/// limited range, as video wants, into `out`. Doing this here, on the
-/// painters' threads, keeps the pipe to ffmpeg narrow: 4:2:0 is three
-/// eighths the size of RGBA.
-pub fn to_yuv(pixmap: &Pixmap, chroma: Chroma, out: &mut Vec<u8>) {
-    let (width, height) = (pixmap.width() as usize, pixmap.height() as usize);
-    let pixels = pixmap.data().as_chunks::<4>().0;
-    let one = |[r, g, b, _]: [u8; 4]| [r as i32, g as i32, b as i32];
-    let (across, down) = match chroma {
-        Chroma::Full => (width, height),
-        Chroma::Quarter => (width / 2, height / 2),
-    };
-    out.resize(width * height + across * down * 2, 0);
-    let (luma, rest) = out.split_at_mut(width * height);
-    let (blue, red) = rest.split_at_mut(across * down);
-    for (out, pixel) in luma.iter_mut().zip(pixels) {
-        *out = component(one(*pixel), LUMA, 16, 0);
+impl Canvas for Sheet<'_> {
+    fn quad(&mut self, [left, top, width, height]: [f32; 4], color: Hsla) {
+        // Edges go on whole device pixels, as the window puts them.
+        let snap = |value: f32| ScaledPixels::from((value * self.format.scale).round());
+        self.scene.insert_primitive(Quad {
+            bounds: Bounds::from_corners(point(snap(left), snap(top)), point(snap(left + width), snap(top + height))),
+            content_mask: self.mask().scale(self.format.scale),
+            background: color.into(),
+            ..Quad::default()
+        });
     }
-    match chroma {
-        Chroma::Full => {
-            for ((blue, red), pixel) in blue.iter_mut().zip(red).zip(pixels) {
-                *blue = component(one(*pixel), BLUE, 128, 0);
-                *red = component(one(*pixel), RED, 128, 0);
-            }
-        }
-        Chroma::Quarter => {
-            // The average of each 2 x 2 block, at its centre (as MPEG-1
-            // sites chroma; close enough to MPEG-2's left siting for lines
-            // this fine).
-            let lines = blue.chunks_exact_mut(across).zip(red.chunks_exact_mut(across));
-            for ((blue, red), rows) in lines.zip(pixels.chunks_exact(width * 2)) {
-                let (upper, lower) = rows.split_at(width);
-                let blocks = upper.as_chunks::<2>().0.iter().zip(lower.as_chunks::<2>().0);
-                for ((blue, red), ([a, b], [c, d])) in blue.iter_mut().zip(red).zip(blocks) {
-                    let (a, b, c, d) = (one(*a), one(*b), one(*c), one(*d));
-                    let sum = [a[0] + b[0] + c[0] + d[0], a[1] + b[1] + c[1] + d[1], a[2] + b[2] + c[2] + d[2]];
-                    *blue = component(sum, BLUE, 128, 2);
-                    *red = component(sum, RED, 128, 2);
+
+    fn path(&mut self, path: Path, color: Hsla) {
+        self.scene.insert_primitive(PaintedPath::new(path, self.format.scale, self.mask(), color.into()));
+    }
+
+    fn text(&mut self, text: &str, origin: [f32; 2], color: Hsla) {
+        let Some(Labels { font, unit, grid }) = &self.format.labels else { return };
+        // Whole device pixels, as text is placed in the window.
+        let snap = |value: f32| (value * self.format.scale).round() / self.format.scale;
+        let mut builder =
+            PathBuilder::fill().with_style(PathStyle::Fill(FillOptions { fill_rule: FillRule::NonZero }));
+        for (index, character) in text.chars().enumerate() {
+            let Some(outline) = font.outline(font.glyph_id(character)) else { continue };
+            let left = snap(origin[0] + grid.advance * index as f32);
+            let place = |at: ab_glyph::Point| point(px(left + at.x * unit), px(snap(origin[1]) - at.y * unit));
+            let mut pen = None;
+            for curve in outline.curves {
+                let (from, to) = match curve {
+                    OutlineCurve::Line(from, to)
+                    | OutlineCurve::Quad(from, _, to)
+                    | OutlineCurve::Cubic(from, _, _, to) => (from, to),
+                };
+                if pen != Some(from) {
+                    builder.move_to(place(from));
                 }
+                match curve {
+                    OutlineCurve::Line(..) => builder.line_to(place(to)),
+                    OutlineCurve::Quad(_, by, _) => builder.curve_to(place(to), place(by)),
+                    OutlineCurve::Cubic(_, a, b, _) => builder.cubic_bezier_to(place(to), place(a), place(b)),
+                }
+                pen = Some(to);
             }
         }
+        if let Ok(path) = builder.build() {
+            self.path(path, color);
+        }
     }
+}
+
+/// Paints planned frames on the GPU, into images.
+#[cfg(not(target_family = "wasm"))]
+pub struct Painter {
+    renderer: gpui_renderer_wgpu::WgpuHeadlessRenderer,
+    scene: gpui::Scene,
+    format: Format,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Painter {
+    /// Fails where there is no graphics adapter at all. A software one (WARP
+    /// on Windows, Mesa's llvmpipe on Linux) will do, only slowly.
+    pub fn new(format: Format) -> Result<Painter, String> {
+        let renderer = gpui_renderer_wgpu::WgpuHeadlessRenderer::new()
+            .map_err(|error| format!("video export needs a graphics card or driver to draw with: {error:#}"))?;
+        Ok(Painter { renderer, scene: gpui::Scene::default(), format })
+    }
+
+    /// Paints `shapes`, returning the frame as opaque RGBA.
+    pub fn paint(&mut self, shapes: &[Shape]) -> Result<Vec<u8>, String> {
+        compose(&mut self.scene, &self.format, shapes);
+        let image = self.renderer.render_to_image(&self.scene, device_size(&self.format));
+        image.map(|image| image.into_raw()).map_err(|error| format!("could not draw a frame: {error:#}"))
+    }
+}
+
+/// Paints planned frames on the GPU, onto a canvas that is not on the page.
+#[cfg(target_family = "wasm")]
+pub struct Painter {
+    canvas: web_sys::HtmlCanvasElement,
+    renderer: gpui_renderer_wgpu::WgpuRenderer,
+    scene: gpui::Scene,
+    format: Format,
+}
+
+#[cfg(target_family = "wasm")]
+impl Painter {
+    pub async fn new(format: Format) -> Result<Painter, String> {
+        use gpui_renderer_wgpu::{PreparedWebGraphics, WebBackendPreference, WgpuContext, WgpuRenderer, WgpuSurfaceConfig};
+        use wasm_bindgen::JsCast;
+
+        let failed = |error: anyhow::Error| format!("this browser gave nothing to draw with: {error:#}");
+        let canvas = web_sys::window()
+            .and_then(|window| window.document())
+            .and_then(|document| document.create_element("canvas").ok())
+            .and_then(|element| element.dyn_into::<web_sys::HtmlCanvasElement>().ok())
+            .ok_or("could not make a canvas")?;
+        canvas.set_width(format.width);
+        canvas.set_height(format.height);
+        let PreparedWebGraphics { context, surface } =
+            WgpuContext::new_web(&canvas, WebBackendPreference::Auto).await.map_err(failed)?;
+        let config = WgpuSurfaceConfig {
+            size: device_size(&format),
+            transparent: false,
+            preferred_present_mode: None,
+        };
+        let renderer = WgpuRenderer::new_from_surface(&context, surface, config).map_err(failed)?;
+        Ok(Painter { canvas, renderer, scene: gpui::Scene::default(), format })
+    }
+
+    /// Paints `shapes` on the canvas, which has them until the browser gets
+    /// its turn.
+    pub fn paint(&mut self, shapes: &[Shape]) -> Result<&web_sys::HtmlCanvasElement, String> {
+        compose(&mut self.scene, &self.format, shapes);
+        // The first try only gets the surface ready where it was out of date.
+        if self.renderer.draw(&self.scene) || self.renderer.draw(&self.scene) {
+            Ok(&self.canvas)
+        } else {
+            Err("the browser stopped drawing".into())
+        }
+    }
+}
+
+fn device_size(format: &Format) -> gpui::Size<DevicePixels> {
+    size(DevicePixels(format.width as i32), DevicePixels(format.height as i32))
+}
+
+fn compose(scene: &mut gpui::Scene, format: &Format, shapes: &[Shape]) {
+    scene.clear();
+    paint(shapes, &mut Sheet { scene, format });
+    scene.finish();
 }
 
 #[cfg(test)]
@@ -422,12 +307,29 @@ mod tests {
         store
     }
 
-    fn lit(pixmap: &Pixmap, x0: u32, y0: u32, x1: u32, y1: u32) -> usize {
+    /// A painted frame, as RGBA.
+    struct Picture(Vec<u8>, u32);
+
+    impl Picture {
+        fn pixel(&self, x: u32, y: u32) -> [u8; 3] {
+            let at = (y * self.1 + x) as usize * 4;
+            [self.0[at], self.0[at + 1], self.0[at + 2]]
+        }
+    }
+
+    /// Paints with the GPU, or says so and gives nothing where there is none.
+    fn picture(frames: &Frames, shapes: &[Shape]) -> Option<Picture> {
+        let mut painter = Painter::new(frames.format.clone())
+            .inspect_err(|error| eprintln!("not tested: {error}"))
+            .ok()?;
+        Some(Picture(painter.paint(shapes).unwrap(), frames.format.width))
+    }
+
+    fn lit(picture: &Picture, x0: u32, y0: u32, x1: u32, y1: u32) -> usize {
         let mut count = 0;
         for y in y0..y1 {
             for x in x0..x1 {
-                let pixel = pixmap.pixel(x, y).unwrap();
-                if pixel.red().max(pixel.green()).max(pixel.blue()) > 128 {
+                if picture.pixel(x, y).into_iter().max() > Some(128) {
                     count += 1;
                 }
             }
@@ -440,13 +342,12 @@ mod tests {
         let (width, height) = (640, 360);
         let used = [true, true, true, true];
         let mut frames = Frames::new(width, height, look(false), 12.0, 48_000, &used, &[]);
-        let mut painter = frames.painter().unwrap();
         let store = store(4, 8192);
         let mut scene = frames.plan(&store, 4096, &[0.5, 0.0, 0.5, 0.5], 1.0 / 60.0);
         for _ in 0..2 {
             scene = frames.plan(&store, 4096, &[0.5, 0.0, 0.5, 0.5], 1.0 / 60.0);
         }
-        let pixmap = painter.paint(&scene);
+        let Some(picture) = picture(&frames, &scene) else { return };
         // Four channels in a wide area make a 2 x 2 grid.
         let (half_width, half_height) = (width / 2, height / 2);
         let cells = [
@@ -456,32 +357,31 @@ mod tests {
             (half_width, half_height, width, height),
         ];
         // Skip the label corner and the grid lines.
-        let inner = |(x0, y0, x1, y1): (u32, u32, u32, u32)| lit(pixmap, x0 + 30, y0 + 20, x1 - 4, y1 - 4);
+        let inner = |(x0, y0, x1, y1): (u32, u32, u32, u32)| lit(&picture, x0 + 30, y0 + 20, x1 - 4, y1 - 4);
         assert!(inner(cells[0]) > 500, "channel 1 lit: {}", inner(cells[0]));
         assert_eq!(inner(cells[1]), 0, "channel 2 is silent");
         assert!(inner(cells[2]) > 500 && inner(cells[3]) > 500);
         // The background stays black around the traces.
-        let dark = (0..half_height).filter(|y| pixmap.pixel(half_width / 2, *y).unwrap().red() == 0).count();
+        let dark = (0..half_height).filter(|y| picture.pixel(half_width / 2, *y)[0] == 0).count();
         assert!(dark as u32 > half_height / 2, "{dark}");
         // The label of channel 1 is drawn in its corner.
-        assert!(lit(pixmap, 0, 0, 30, 20) > 0 || frames.labels.is_none());
+        assert!(lit(&picture, 0, 0, 30, 20) > 0 || frames.format.labels.is_none());
     }
 
     #[test]
     fn channel_colours_and_mutes_show() {
         let used = [true, true, true];
         let mut frames = Frames::new(480, 270, look(true), 12.0, 48_000, &used, &[false, false, true]);
-        let mut painter = frames.painter().unwrap();
         let store = store(3, 8192);
-        let pixmap = painter.paint(&frames.plan(&store, 4096, &[0.5, 0.0, 0.5], 1.0 / 60.0));
+        let shapes = frames.plan(&store, 4096, &[0.5, 0.0, 0.5], 1.0 / 60.0);
+        let Some(picture) = picture(&frames, &shapes) else { return };
         // Three cells this wide are stacked in rows. Channel 1 is blue in
         // the default theme: find a bluish pixel.
         let mut blue = false;
         let mut grey_only = true;
         for y in 0..270 {
             for x in 0..480 {
-                let pixel = pixmap.pixel(x, y).unwrap();
-                let (r, g, b) = (pixel.red() as i32, pixel.green() as i32, pixel.blue() as i32);
+                let [r, g, b] = picture.pixel(x, y).map(i32::from);
                 if b > 150 && b > r + 60 {
                     blue = true;
                 }
@@ -496,54 +396,28 @@ mod tests {
     }
 
     #[test]
-    fn colours_convert_to_limited_range_bt709() {
-        let mut pixmap = Pixmap::new(4, 2).unwrap();
-        pixmap.fill(Color::WHITE);
-        pixmap.fill_rect(Rect::from_xywh(0.0, 0.0, 2.0, 2.0).unwrap(), &Paint::default(), Transform::identity(), None);
-        let mut out = Vec::new();
-        to_yuv(&pixmap, Chroma::Quarter, &mut out);
-        // Black then white luma, then a neutral chroma sample per block.
-        assert_eq!(out.len(), 8 + 2 + 2);
-        assert_eq!(&out[..4], &[16, 16, 235, 235]);
-        assert_eq!(&out[8..], &[128, 128, 128, 128]);
-        let mut red = Pixmap::new(2, 2).unwrap();
-        red.fill(Color::from_rgba8(255, 0, 0, 255));
-        to_yuv(&red, Chroma::Full, &mut out);
-        // BT.709 red: Y' 63, Cb 102, Cr 240.
-        assert_eq!((out[0], out[4], out[8]), (63, 102, 240));
-    }
-
-    #[test]
-    fn whole_numbers_convert_as_well_as_fractions() {
-        let (kr, kb) = (0.2126f64, 0.0722f64);
-        for r in (0..=255).step_by(15) {
-            for g in (0..=255).step_by(15) {
-                for b in (0..=255).step_by(15) {
-                    let [fr, fg, fb] = [r, g, b].map(|part| part as f64);
-                    let y = kr * fr + (1.0 - kr - kb) * fg + kb * fb;
-                    let wanted = [
-                        16.0 + y * 219.0 / 255.0,
-                        128.0 + (fb - y) / (2.0 * (1.0 - kb)) * 224.0 / 255.0,
-                        128.0 + (fr - y) / (2.0 * (1.0 - kr)) * 224.0 / 255.0,
-                    ];
-                    let found = [(LUMA, 16), (BLUE, 128), (RED, 128)]
-                        .map(|(matrix, zero)| component([r, g, b], matrix, zero, 0) as f64);
-                    for (found, wanted) in found.iter().zip(wanted) {
-                        assert!((found - wanted).abs() < 0.51, "{r} {g} {b}: {found} for {wanted}");
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
     fn a_module_without_notes_shows_the_master_bus() {
         let mut store = ScopeStore::new();
         store.reset(1, 0);
         let left: Vec<f32> = (0..8192).map(|frame| (frame as f32 / 40.0).sin()).collect();
         store.write(0, &left, &left, &[], 8192);
         let mut frames = Frames::new(1280, 720, look(false), 12.0, 48_000, &[false, false], &[]);
-        let mut painter = frames.painter().unwrap();
-        assert!(lit(painter.paint(&frames.plan(&store, 4096, &[], 1.0 / 60.0)), 0, 0, 1280, 720) > 2000);
+        let shapes = frames.plan(&store, 4096, &[], 1.0 / 60.0);
+        let Some(picture) = picture(&frames, &shapes) else { return };
+        assert!(lit(&picture, 0, 0, 1280, 720) > 2000);
+    }
+
+    #[test]
+    fn frames_of_any_shape_are_filled() {
+        let store = store(4, 8192);
+        for (width, height) in [(1080, 1920), (640, 480), (3840, 2160)] {
+            let mut frames = Frames::new(width, height, look(false), 12.0, 48_000, &[true; 4], &[]);
+            let shapes = frames.plan(&store, 4096, &[0.5; 4], 1.0 / 60.0);
+            let Some(picture) = picture(&frames, &shapes) else { return };
+            assert_eq!(picture.0.len(), (width * height * 4) as usize);
+            // The grid's last lines are along the far edges.
+            let edge = picture.pixel(width - 1, height / 3);
+            assert!(edge != [0, 0, 0] && edge == picture.pixel(width / 3, height - 1), "{width}x{height}: {edge:?}");
+        }
     }
 }

@@ -3,7 +3,7 @@
 //! details pane.
 
 use gpui::{
-    Bounds, DispatchPhase, HitboxBehavior, MouseButton, MouseDownEvent, PathBuilder, Pixels,
+    Bounds, DispatchPhase, HitboxBehavior, MouseButton, MouseDownEvent, Path, Pixels,
     canvas, fill, point, size,
 };
 
@@ -11,40 +11,36 @@ use super::chrome::snap;
 use super::*;
 use crate::dsp::{self, FFT_SIZE};
 use crate::oscilloscope::{
-    ChannelView, Style, TRACE_WIDTH, cell_edges, channel_window, faded, grid, label_color,
-    master_window, trace_points,
+    Canvas, LabelGrid, View, faded, grid, master_window, paint, trace_path, trace_points,
 };
 
-/// Strokes `samples` as a waveform across `bounds`, scaled by `gain` (see
-/// [`trace_points`]).
-fn paint_trace(
-    window: &mut Window,
-    bounds: Bounds<Pixels>,
-    samples: &[f32],
-    phase: f32,
-    gain: f32,
-    color: Hsla,
-) {
-    let mut points = Vec::new();
-    trace_points(
-        [bounds.left() / px(1.), bounds.top() / px(1.)],
-        [bounds.size.width / px(1.), bounds.size.height / px(1.)],
-        samples,
-        phase,
-        gain,
-        &mut points,
-    );
-    if points.is_empty() {
-        return;
+/// Draws scopes in the window.
+struct WindowCanvas<'a> {
+    window: &'a mut Window,
+    mono: &'a Mono,
+    /// Size and advance of the labels' text.
+    small: Pixels,
+    advance: Pixels,
+}
+
+impl Canvas for WindowCanvas<'_> {
+    fn quad(&mut self, [left, top, width, height]: [f32; 4], color: Hsla) {
+        self.window.paint_quad(fill(Bounds::new(point(px(left), px(top)), size(px(width), px(height))), color));
     }
-    let mut builder = PathBuilder::stroke(px(TRACE_WIDTH));
-    builder.move_to(point(px(points[0][0]), px(points[0][1])));
-    for [x, y] in &points[1..] {
-        builder.line_to(point(px(*x), px(*y)));
+
+    fn path(&mut self, path: Path, color: Hsla) {
+        self.window.paint_path(path, color);
     }
-    if let Ok(path) = builder.build() {
-        window.paint_path(path, color);
+
+    fn text(&mut self, text: &str, [x, y]: [f32; 2], color: Hsla) {
+        self.mono.paint(self.window, text, point(px(x), px(y)), self.small, self.advance, color);
     }
+}
+
+/// Bare numbers for `bounds`, in logical pixels: its origin and its size.
+fn numbers(bounds: Bounds<Pixels>) -> ([f32; 2], [f32; 2]) {
+    let one = px(1.);
+    ([bounds.left() / one, bounds.top() / one], [bounds.size.width / one, bounds.size.height / one])
 }
 
 impl Traqueur {
@@ -67,7 +63,7 @@ impl Traqueur {
         let coloured = self.cfg.config.ui.channel_colours;
         let playing = self.is_playing();
         let generation = track.generation;
-        let tapped = track.used.iter().any(|used| *used);
+        let channels: Vec<usize> = (0..track.channels).filter(|channel| track.used[*channel]).collect();
 
         canvas(
             |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
@@ -75,136 +71,43 @@ impl Traqueur {
                 let scale = window.scale_factor();
                 let rate = shared.rate();
                 let small = (t.font_size * 0.85).round();
-                let label_baseline = mono.baseline(small, small * 1.5, window);
                 let ch = mono.advance(small, window);
+                let label = LabelGrid {
+                    baseline: mono.baseline(small, small * 1.5, window) / px(1.),
+                    advance: ch / px(1.),
+                };
 
-                let mut visuals = visuals.borrow_mut();
-                let visuals = &mut *visuals;
-                let dt = visuals.dt;
-                let store = shared.scopes.lock();
-                // Scopes of the previous song may linger for a moment.
-                let fresh = store.generation == generation;
-
-                if !tapped || !fresh {
-                    // One wide scope of the mix.
-                    let window_len = master_window(rate);
-                    let total = window_len * 2;
-                    let end = (playhead + (total / 2) as u64).min(store.end);
-                    visuals.samples.resize(total, 0.0);
-                    visuals.samples_right.resize(total, 0.0);
-                    store.read_master(0, end, &mut visuals.samples);
-                    store.read_master(1, end, &mut visuals.samples_right);
-                    for (left, right) in visuals.samples.iter_mut().zip(&visuals.samples_right) {
-                        *left = (*left + *right) * 0.5;
-                    }
-                    let (offset, phase) =
-                        dsp::trigger(&visuals.samples, window_len, &mut visuals.scratch, &mut visuals.master_memory);
-                    let view = &visuals.samples[offset..offset + window_len];
-                    let middle = snap(bounds.top() + bounds.size.height / 2.0, scale);
-                    window.paint_quad(fill(
-                        Bounds::new(point(bounds.left(), middle), size(bounds.size.width, px(1.))),
-                        faded(t.border, 0.7),
-                    ));
-                    paint_trace(window, bounds, view, phase, 0.9, t.accent);
+                let (origin, area) = numbers(bounds);
+                let (shapes, fresh) = {
+                    let visuals = &mut *visuals.borrow_mut();
+                    let store = shared.scopes.lock();
+                    // Scopes of the previous song may linger for a moment.
+                    let fresh = store.generation == generation;
+                    let view = View {
+                        theme: &t,
+                        coloured,
+                        origin,
+                        size: area,
+                        scale,
+                        label,
+                        channels: if fresh { &channels } else { &[] },
+                        mutes: &mutes,
+                        levels: &visuals.vu,
+                        rate,
+                        playhead,
+                        playing,
+                        dt: visuals.dt,
+                    };
+                    (visuals.scopes.plan(&store, &view), fresh)
+                };
+                paint(&shapes, &mut WindowCanvas { window, mono: &mono, small, advance: ch });
+                if !fresh || channels.is_empty() {
                     return;
                 }
 
-                let channels: Vec<usize> = (0..track.channels).filter(|channel| track.used[*channel]).collect();
-                let count = channels.len();
-                let (columns, rows) = grid(count, bounds.size.width / px(1.), bounds.size.height / px(1.));
+                let (columns, rows) = grid(channels.len(), area[0], area[1]);
                 let cell_width = bounds.size.width / columns as f32;
                 let cell_height = bounds.size.height / rows as f32;
-                let cell_bounds = |index: usize| {
-                    let [left, top, right, bottom] = cell_edges(
-                        index,
-                        columns,
-                        rows,
-                        [bounds.left() / px(1.), bounds.top() / px(1.)],
-                        [bounds.size.width / px(1.), bounds.size.height / px(1.)],
-                        |value| snap(px(value), scale) / px(1.),
-                    );
-                    Bounds::new(point(px(left), px(top)), size(px(right - left), px(bottom - top)))
-                };
-
-                let window_len = channel_window(rate);
-                let total = window_len * 2;
-                // Centre the window on what is being heard; the engine has
-                // already rendered a little past the playhead.
-                let end = (playhead + (total / 2) as u64).min(store.end);
-                if visuals.scope_peak.len() != track.channels {
-                    visuals.scope_peak.resize(track.channels, 0.0);
-                }
-                if visuals.scope_memory.len() != track.channels {
-                    visuals.scope_memory.resize(track.channels, Vec::new());
-                }
-
-                for (index, channel) in channels.iter().copied().enumerate() {
-                    let cell = cell_bounds(index);
-                    let muted = mutes.get(channel).copied().unwrap_or(false);
-
-                    // Grid lines along the right and bottom edges.
-                    window.paint_quad(fill(
-                        Bounds::new(point(cell.right() - px(1.), cell.top()), size(px(1.), cell.size.height)),
-                        t.border,
-                    ));
-                    window.paint_quad(fill(
-                        Bounds::new(point(cell.left(), cell.bottom() - px(1.)), size(cell.size.width, px(1.))),
-                        t.border,
-                    ));
-
-                    visuals.samples.resize(total, 0.0);
-                    store.read_channel(channel, end, &mut visuals.samples);
-                    let view = ChannelView::analyse(
-                        &visuals.samples,
-                        window_len,
-                        &mut visuals.scratch,
-                        &mut visuals.scope_memory[channel],
-                        &mut visuals.scope_peak[channel],
-                        playing,
-                        dt,
-                    );
-                    let samples = &visuals.samples[view.offset..view.offset + window_len];
-
-                    let level = visuals.vu.get(channel).copied().unwrap_or(0.0);
-                    let inner = Bounds::new(
-                        point(cell.left() + px(1.), cell.top() + px(1.)),
-                        size(cell.size.width - px(3.), cell.size.height - px(3.)),
-                    );
-                    match Style::channel(&t, channel, coloured, muted, view.silent(), level) {
-                        Style::Hairline(color) => {
-                            // Silence: a hairline, cheaper than a path.
-                            let middle = snap(inner.top() + inner.size.height / 2.0, scale);
-                            window.paint_quad(fill(
-                                Bounds::new(point(inner.left(), middle), size(inner.size.width, px(1.))),
-                                color,
-                            ));
-                        }
-                        Style::Trace(color) => paint_trace(window, inner, samples, view.phase, view.gain, color),
-                    }
-
-                    let label = format!("{:02}", channel + 1);
-                    let label_color = label_color(&t, muted, level);
-                    let x = mono.paint(
-                        window,
-                        &label,
-                        point(cell.left() + ch * 0.6, cell.top() + label_baseline),
-                        small,
-                        ch,
-                        label_color,
-                    );
-                    if muted {
-                        mono.paint(
-                            window,
-                            "mute",
-                            point(x + ch, cell.top() + label_baseline),
-                            small,
-                            ch,
-                            t.fg_faint,
-                        );
-                    }
-                }
-                drop(store);
-
                 window.on_mouse_event({
                     let entity = entity.clone();
                     move |event: &MouseDownEvent, phase, window, cx| {
@@ -407,7 +310,12 @@ impl Traqueur {
                         faded(t.border, 0.7),
                     ));
                     if playing && peak > 1e-4 {
-                        paint_trace(window, bounds, &samples[offset..offset + window_len], phase, gain, t.accent);
+                        let (origin, area) = numbers(bounds);
+                        let mut points = Vec::new();
+                        trace_points(origin, area, &samples[offset..offset + window_len], phase, gain, &mut points);
+                        if let Some(path) = trace_path(&points) {
+                            window.paint_path(path, t.accent);
+                        }
                     }
                 }
 

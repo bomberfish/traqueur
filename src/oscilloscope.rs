@@ -1,10 +1,12 @@
-//! What the channel oscilloscopes show, apart from how it is drawn: the
-//! window of signal, its trigger and auto-gain, the trace's geometry, the
-//! grid of cells and the colours. The window's scopes (`ui::app::scopes`)
-//! and the video export both draw from here, so the two look alike.
+//! The channel oscilloscopes: the window of signal they show, its trigger and
+//! auto-gain, the grid of cells, the colours and the drawing. The window
+//! (`ui::app::scopes`) and the video export both draw them with
+//! [`Scopes::plan`] and [`paint`]; each only has its own [`Canvas`], which
+//! passes shapes on to GPUI's renderer.
 
-use gpui::Hsla;
+use gpui::{Hsla, Path, PathBuilder, point, px};
 
+use crate::audio::ScopeStore;
 use crate::dsp;
 use crate::theme::Theme;
 
@@ -203,6 +205,186 @@ pub fn label_color(t: &Theme, muted: bool, level: f32) -> Hsla {
 /// up at once, down at a steady rate.
 pub fn smooth_level(level: &mut f32, target: f32, dt: f32) {
     *level = if target > *level { target } else { (*level - dt * 2.2).max(target) };
+}
+
+/// One thing to draw, in logical pixels.
+pub enum Shape {
+    /// A rectangle (left, top, width, height), its edges on device pixels.
+    Quad { rect: [f32; 4], color: Hsla },
+    Trace { points: Vec<[f32; 2]>, color: Hsla },
+    /// Text with its baseline at `origin`, one advance per character.
+    Text { text: String, origin: [f32; 2], color: Hsla },
+}
+
+/// Where the channel numbers go: the distance from a cell's top to their
+/// baseline, and one character's advance, in logical pixels.
+#[derive(Clone, Copy)]
+pub struct LabelGrid {
+    pub baseline: f32,
+    pub advance: f32,
+}
+
+/// What the scopes are to show, and where.
+pub struct View<'a> {
+    pub theme: &'a Theme,
+    /// Each channel in its own colour rather than the accent.
+    pub coloured: bool,
+    /// The area to fill, in logical pixels, and device pixels to one.
+    pub origin: [f32; 2],
+    pub size: [f32; 2],
+    pub scale: f32,
+    pub label: LabelGrid,
+    /// The channels that get a scope: those that play any notes. With none,
+    /// one wide scope of the mix is shown instead.
+    pub channels: &'a [usize],
+    /// By channel: whether it is muted, and its smoothed VU level.
+    pub mutes: &'a [bool],
+    pub levels: &'a [f32],
+    pub rate: u32,
+    /// The output frame being heard.
+    pub playhead: u64,
+    pub playing: bool,
+    /// Seconds since the last frame.
+    pub dt: f32,
+}
+
+/// What the scopes carry from one frame to the next.
+#[derive(Default)]
+pub struct Scopes {
+    /// What each scope last drew, to hold the next frame's wave against.
+    memory: Vec<Vec<f32>>,
+    /// Peak follower per channel, for auto-gain.
+    peaks: Vec<f32>,
+    master_memory: Vec<f32>,
+    samples: Vec<f32>,
+    samples_right: Vec<f32>,
+    scratch: Vec<f32>,
+}
+
+impl Scopes {
+    /// Works out what to draw for `view` from the signal in `store`.
+    pub fn plan(&mut self, store: &ScopeStore, view: &View) -> Vec<Shape> {
+        let t = view.theme;
+        let [width, height] = view.size;
+        let snap = |value: f32| (value * view.scale).round() / view.scale;
+        let mut shapes = Vec::new();
+
+        if view.channels.is_empty() {
+            // One wide scope of the mix.
+            let window_len = master_window(view.rate);
+            let total = window_len * 2;
+            let end = (view.playhead + (total / 2) as u64).min(store.end);
+            self.samples.resize(total, 0.0);
+            self.samples_right.resize(total, 0.0);
+            store.read_master(0, end, &mut self.samples);
+            store.read_master(1, end, &mut self.samples_right);
+            for (left, right) in self.samples.iter_mut().zip(&self.samples_right) {
+                *left = (*left + *right) * 0.5;
+            }
+            let (offset, phase) =
+                dsp::trigger(&self.samples, window_len, &mut self.scratch, &mut self.master_memory);
+            let middle = snap(view.origin[1] + height / 2.0);
+            shapes.push(Shape::Quad { rect: [view.origin[0], middle, width, 1.0], color: faded(t.border, 0.7) });
+            let mut points = Vec::new();
+            let samples = &self.samples[offset..offset + window_len];
+            trace_points(view.origin, view.size, samples, phase, 0.9, &mut points);
+            shapes.push(Shape::Trace { points, color: t.accent });
+            return shapes;
+        }
+
+        let known = view.channels.iter().max().map_or(0, |last| last + 1);
+        if self.peaks.len() < known {
+            self.peaks.resize(known, 0.0);
+            self.memory.resize(known, Vec::new());
+        }
+        let (columns, rows) = grid(view.channels.len(), width, height);
+        let window_len = channel_window(view.rate);
+        let total = window_len * 2;
+        // Centre the window on what is being heard; the engine has already
+        // rendered a little past the playhead.
+        let end = (view.playhead + (total / 2) as u64).min(store.end);
+        for (index, channel) in view.channels.iter().copied().enumerate() {
+            let [left, top, right, bottom] = cell_edges(index, columns, rows, view.origin, view.size, snap);
+            let (cell_width, cell_height) = (right - left, bottom - top);
+            let muted = view.mutes.get(channel).copied().unwrap_or(false);
+            let level = view.levels.get(channel).copied().unwrap_or(0.0);
+
+            // Grid lines along the right and bottom edges.
+            shapes.push(Shape::Quad { rect: [right - 1.0, top, 1.0, cell_height], color: t.border });
+            shapes.push(Shape::Quad { rect: [left, bottom - 1.0, cell_width, 1.0], color: t.border });
+
+            self.samples.resize(total, 0.0);
+            store.read_channel(channel, end, &mut self.samples);
+            let shown = ChannelView::analyse(
+                &self.samples,
+                window_len,
+                &mut self.scratch,
+                &mut self.memory[channel],
+                &mut self.peaks[channel],
+                view.playing,
+                view.dt,
+            );
+            let (origin, size) = ([left + 1.0, top + 1.0], [cell_width - 3.0, cell_height - 3.0]);
+            match Style::channel(t, channel, view.coloured, muted, shown.silent(), level) {
+                Style::Hairline(color) => {
+                    // Silence: a hairline, cheaper than a path.
+                    let middle = snap(origin[1] + size[1] / 2.0);
+                    shapes.push(Shape::Quad { rect: [origin[0], middle, size[0], 1.0], color });
+                }
+                Style::Trace(color) => {
+                    let mut points = Vec::new();
+                    let samples = &self.samples[shown.offset..shown.offset + window_len];
+                    trace_points(origin, size, samples, shown.phase, shown.gain, &mut points);
+                    shapes.push(Shape::Trace { points, color });
+                }
+            }
+
+            let LabelGrid { baseline, advance } = view.label;
+            let origin = [left + advance * 0.6, top + baseline];
+            let text = format!("{:02}", channel + 1);
+            let after = origin[0] + advance * text.chars().count() as f32;
+            shapes.push(Shape::Text { text, origin, color: label_color(t, muted, level) });
+            if muted {
+                let origin = [after + advance, origin[1]];
+                shapes.push(Shape::Text { text: "mute".into(), origin, color: t.fg_faint });
+            }
+        }
+        shapes
+    }
+}
+
+/// What [`paint`] draws on, in logical pixels.
+pub trait Canvas {
+    fn quad(&mut self, rect: [f32; 4], color: Hsla);
+    fn path(&mut self, path: Path, color: Hsla);
+    /// Text in the interface's fixed-width font (see [`Shape::Text`]).
+    fn text(&mut self, text: &str, origin: [f32; 2], color: Hsla);
+}
+
+/// Draws `shapes`, each over those before it.
+pub fn paint(shapes: &[Shape], canvas: &mut impl Canvas) {
+    for shape in shapes {
+        match shape {
+            Shape::Quad { rect, color } => canvas.quad(*rect, *color),
+            Shape::Trace { points, color } => {
+                if let Some(path) = trace_path(points) {
+                    canvas.path(path, *color);
+                }
+            }
+            Shape::Text { text, origin, color } => canvas.text(text, *origin, *color),
+        }
+    }
+}
+
+/// The outline of the line through `points`, if there are any.
+pub fn trace_path(points: &[[f32; 2]]) -> Option<Path> {
+    let (first, rest) = points.split_first()?;
+    let mut builder = PathBuilder::stroke(px(TRACE_WIDTH));
+    builder.move_to(point(px(first[0]), px(first[1])));
+    for [x, y] in rest {
+        builder.line_to(point(px(*x), px(*y)));
+    }
+    builder.build().ok()
 }
 
 #[cfg(test)]

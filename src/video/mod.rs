@@ -15,6 +15,8 @@ pub mod frame;
 mod native;
 #[cfg(target_family = "wasm")]
 pub(crate) mod web;
+#[cfg(not(target_family = "wasm"))]
+pub mod yuv;
 
 use std::collections::VecDeque;
 #[cfg(not(target_family = "wasm"))]
@@ -26,9 +28,10 @@ use piste::{Player, Song};
 
 use crate::audio::{RenderSettings, ScopeStore};
 use crate::config::{Config, VideoConfig, VideoQuality};
+use crate::oscilloscope::Shape;
 use crate::theme::{Theme, resolve_palette};
 use crate::track::TrackInfo;
-pub use frame::{Frames, Look, Painter, Scene};
+pub use frame::{Format, Frames, Look, Painter};
 #[cfg(not(target_family = "wasm"))]
 pub use native::{Report, export};
 
@@ -156,13 +159,13 @@ impl Reel {
         }
     }
 
-    fn painter(&self) -> Option<Painter> {
-        self.planner.painter()
+    fn format(&self) -> Format {
+        self.planner.format.clone()
     }
 
     /// The picture for video frame `index`. They have to be asked for in
     /// order.
-    fn scene(&mut self, index: u64) -> Scene {
+    fn shapes(&mut self, index: u64) -> Vec<Shape> {
         // A frame is drawn from the window centred on it, so render that far.
         let lookahead = crate::oscilloscope::channel_window(RATE).max(crate::oscilloscope::master_window(RATE)) as u64;
         let playhead = index * RATE as u64 / self.fps as u64;

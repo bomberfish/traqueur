@@ -36,6 +36,7 @@ use gpui::{
 use crate::audio::{Command, Engine, Event, Shared, Snapshot};
 use crate::config::{ConfigFile, Repeat, Session};
 use crate::dsp::Spectrum;
+use crate::oscilloscope::Scopes;
 use crate::playlist::{self as order, Landing, Row, Selection};
 use crate::theme::{Theme, resolve_palette, theme_names};
 use crate::track::{self, Probe, TrackInfo};
@@ -373,10 +374,9 @@ pub(crate) enum Drag {
 /// Per-frame visual state shared with the paint closures.
 pub(crate) struct Visuals {
     pub spectrum: Spectrum,
-    /// Peak follower per channel, for scope auto-gain.
-    pub scope_peak: Vec<f32>,
-    /// What each scope last drew, to hold the next frame's wave against.
-    pub scope_memory: Vec<Vec<f32>>,
+    /// The channel scopes.
+    pub scopes: Scopes,
+    /// What the master scope last drew.
     pub master_memory: Vec<f32>,
     /// Smoothed VU per channel, 0.0..=1.0.
     pub vu: Vec<f32>,
@@ -662,8 +662,7 @@ impl Traqueur {
             wake_until: now,
             visuals: Rc::new(RefCell::new(Visuals {
                 spectrum: Spectrum::new(),
-                scope_peak: Vec::new(),
-                scope_memory: Vec::new(),
+                scopes: Scopes::default(),
                 master_memory: Vec::new(),
                 vu: Vec::new(),
                 master: [0.0; 2],
@@ -1126,8 +1125,7 @@ impl Traqueur {
         self.next_row = None;
         {
             let mut visuals = self.visuals.borrow_mut();
-            visuals.scope_peak = vec![0.0; info.channels];
-            visuals.scope_memory = vec![Vec::new(); info.channels];
+            visuals.scopes = Scopes::default();
             visuals.vu = vec![0.0; info.channels];
             visuals.flash = vec![0.0; info.instruments.len().max(info.samples.len())];
             visuals.pattern_scroll = 0.0;
