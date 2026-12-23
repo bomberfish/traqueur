@@ -326,6 +326,14 @@ in stereo and has no blocks, as piste did when these songs scored 0.643 to
 0.913. Its left and right come out the other way round in the emulator. Real
 cards are said to differ in that, so piste keeps to the sides the manual gives.
 
+Four songs whose sound would not line up with st3play's agree with it note by
+note. Its log of each tick has the same rows, and the same pitches once the
+card's rate is allowed for: in stereo a Sound Blaster plays at 21,739 a second,
+not 22,000, so notes are 1.2% lower than st3play has them. Over a minute
+`fl303_00`, `fx303_offset` and `PeriodLimitUpper` have no other difference; in
+`e46` 382 notes that run out do so a tick apart. It is the lengths of the
+ticks, above, and that rate which pull the waveforms apart.
+
 Scream Tracker 3.01 and 3.03 play some effects unlike 3.21, which st3play
 follows, and of 300 S3M files picked at random from Modland 64 were saved by
 3.01 and 3 by 3.03. What differs was read from the code of 3.01, 3.03 and
