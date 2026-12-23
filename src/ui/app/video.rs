@@ -8,8 +8,8 @@ use gpui::MouseButton;
 use super::export::chips;
 use super::*;
 #[cfg(not(target_family = "wasm"))]
-use crate::config::VideoPreset;
-use crate::config::{Config, VIDEO_KBPS, VideoCodec, VideoFormat, VideoQuality, VideoRate, VideoShape};
+use crate::config::{VideoFormat, VideoPreset};
+use crate::config::{Config, VIDEO_KBPS, VideoCodec, VideoQuality, VideoRate, VideoShape};
 use crate::export::Progress;
 #[cfg(not(target_family = "wasm"))]
 use crate::video::ffmpeg;
@@ -49,7 +49,7 @@ impl Traqueur {
         return self.encoders.1.contains(&codec);
         #[cfg(not(target_family = "wasm"))]
         match &self.ffmpeg {
-            Ffmpeg::Found(path, _) => {
+            Ffmpeg::Found(path, _) if VideoCodec::offered().any(|offered| offered == codec) => {
                 !ffmpeg::candidates(codec, true, &ffmpeg::encoders(path), &ffmpeg::hardware(path)).is_empty()
             }
             _ => false,
@@ -317,28 +317,31 @@ impl Traqueur {
                 )
         };
 
-        let mut formats = chips();
-        for format in VideoFormat::ALL {
-            let browser = cfg!(target_family = "wasm") && format != VideoFormat::Mp4;
-            let hint = match format {
-                _ if browser => "a browser makes only mp4",
-                _ if !format.takes(video.codec) => "does not take this codec",
-                VideoFormat::Mp4 => "plays everywhere",
-                VideoFormat::Mov => "quicktime, for apple's programs and for editing",
-                VideoFormat::Mkv => "matroska, for players such as vlc and mpv",
-                VideoFormat::WebM => "for web pages: vp8, vp9 and av1, with opus sound",
-            };
-            formats = formats.child(choice(
-                format.label(),
-                video.container() == format,
-                Some(hint),
-                !browser && format.takes(video.codec),
-                cx,
-                Box::new(move |config| config.video.format = format),
-            ));
-        }
+        // (A browser makes only MP4.)
+        #[cfg(not(target_family = "wasm"))]
+        let formats = {
+            let mut formats = chips();
+            for format in VideoFormat::ALL {
+                let hint = match format {
+                    _ if !format.takes(video.codec) => "does not take this codec",
+                    VideoFormat::Mp4 => "plays everywhere",
+                    VideoFormat::Mov => "quicktime, for apple's programs and for editing",
+                    VideoFormat::Mkv => "matroska, for players such as vlc and mpv",
+                    VideoFormat::WebM => "for web pages: vp8, vp9 and av1, with opus sound",
+                };
+                formats = formats.child(choice(
+                    format.label(),
+                    video.container() == format,
+                    Some(hint),
+                    format.takes(video.codec),
+                    cx,
+                    Box::new(move |config| config.video.format = format),
+                ));
+            }
+            formats
+        };
         let mut codecs = chips();
-        for codec in VideoCodec::ALL {
+        for codec in VideoCodec::offered() {
             let can = self.can_encode_video(codec);
             let hint = match codec {
                 _ if !can && cfg!(target_family = "wasm") => "this browser cannot encode it into an mp4",
@@ -400,7 +403,9 @@ impl Traqueur {
         let mut options = Vec::new();
         #[cfg(not(target_family = "wasm"))]
         options.extend(self.ffmpeg_lines(t, cx));
-        options.extend([("format", formats), ("codec", codecs)]);
+        #[cfg(not(target_family = "wasm"))]
+        options.push(("format", formats));
+        options.push(("codec", codecs));
         #[cfg(not(target_family = "wasm"))]
         {
             let (chip, software) = self.encoders_there();
@@ -460,7 +465,7 @@ impl Traqueur {
             format!("{}x{} at {} fps, .{}", video.width, video.height, video.fps, video.container().extension())
         } else if self.finding_encoders() {
             "looking for encoders...".into()
-        } else if VideoCodec::ALL.into_iter().any(|codec| self.can_encode_video(codec)) {
+        } else if VideoCodec::offered().any(|codec| self.can_encode_video(codec)) {
             format!("{} cannot be encoded here", video.codec.label())
         } else {
             "nothing to encode with".into()

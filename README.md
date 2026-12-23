@@ -43,7 +43,7 @@ stack, ALSA headers for audio).
 Exporting the oscilloscopes as a video needs an `ffmpeg` executable at
 run time, not to build: the one chosen in the export panel, else one next
 to traqueur, else the first on the `PATH`. The panel has the format (MP4,
-MOV, MKV or WebM), the codec (H.264, HEVC, VP8, VP9, AV1 or ProRes), the
+MOV, MKV or WebM), the codec (H.264, HEVC, VP8, VP9, AV1, or on a Mac ProRes), the
 size from 480p to 2160p in 4:3, 16:9 or 9:16, the frame rate and the
 quality, which can be a constant or variable bit rate or a rate factor of
 your own. Encoding is done by the graphics chip where one does the codec
@@ -278,7 +278,7 @@ width = 1920
 height = 1080
 fps = 60
 format = "mp4"           # mp4, mov, mkv, webm (another where that cannot hold the codec)
-codec = "h264"           # h264, hevc, vp8, vp9, av1, prores
+codec = "h264"           # h264, hevc, vp8, vp9, av1, prores (on a Mac)
 hardware = true          # encode on the graphics chip where it can
 preset = "medium"        # in software: ultrafast, superfast, veryfast, faster, fast, medium, slow, slower, veryslow
 quality = "standard"     # low, standard, high, custom

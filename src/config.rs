@@ -238,6 +238,12 @@ impl VideoCodec {
         }
     }
 
+    /// The codecs to choose from here. ProRes is for Macs: their programs
+    /// are what it is for.
+    pub fn offered() -> impl Iterator<Item = VideoCodec> {
+        VideoCodec::ALL.into_iter().filter(|codec| *codec != VideoCodec::Prores || cfg!(target_os = "macos"))
+    }
+
     /// The least and most that a constant rate factor can be.
     pub fn crf_range(self) -> (u32, u32) {
         match self {
@@ -507,6 +513,10 @@ impl VideoConfig {
     /// The kind of file to make: the one chosen if it takes the codec, else
     /// the most usual that does.
     pub fn container(&self) -> VideoFormat {
+        if cfg!(target_family = "wasm") {
+            // All that a browser makes.
+            return VideoFormat::Mp4;
+        }
         let usual = if self.codec == VideoCodec::Vp8 { VideoFormat::WebM } else { VideoFormat::Mp4 };
         [self.format, usual, VideoFormat::Mov].into_iter().find(|format| format.takes(self.codec)).unwrap_or(VideoFormat::Mkv)
     }
