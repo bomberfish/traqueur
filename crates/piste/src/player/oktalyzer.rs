@@ -56,11 +56,28 @@ pub(super) struct State {
     note: i32,
     /// In a pair: what is played, which a slide moves too.
     now: i32,
+    /// In a pair's first channel: the part of a word that the last buffers
+    /// left over.
+    carry: f64,
+}
+
+/// Paula's clock over a frame of the screen: what a tick lasts.
+const FRAME: f64 = 313.0 * 227.0;
+
+/// How much of the lower note's sample a buffer of so many words takes, over
+/// what it is due. The buffer is played at the higher note's period; the
+/// routine steps through the lower one's sample from its start each time, and
+/// takes a whole number of words of it, never fewer than are due.
+fn lower_takes(words: u32, higher: i32, lower: i32) -> f64 {
+    let ratio = ((higher as u64) << 16) / lower.max(1) as u64;
+    let bytes = 2 * words as u64;
+    let taken = (bytes * ratio).div_ceil(1 << 16).next_multiple_of(2);
+    taken as f64 * lower as f64 / (bytes as f64 * higher as f64)
 }
 
 impl State {
     fn play(&mut self, note: i32) {
-        *self = State { note, now: note };
+        (self.note, self.now) = (note, note);
     }
 
     /// What this tick sets, in semitones from the lowest note.
@@ -132,6 +149,27 @@ impl Player {
             state.period = protracker_period(48 + note, 0, false);
         }
     }
+
+    /// Sets the lower note of each mixed pair to the pitch the mixing gives
+    /// it, a little sharp.
+    pub(super) fn oktalyzer_mix(&mut self, module: &Module) {
+        for first in (0..7).filter(|first| module.mixed_pairs >> first & 1 != 0) {
+            let sounds = |channel: usize| {
+                let voice = self.voices.get(channel)?;
+                (voice.active && !voice.dying && !self.is_over(voice)).then_some(voice.period / 4)
+            };
+            let (Some(a), Some(b)) = (sounds(first), sounds(first + 1)) else { continue };
+            if a == b || a.min(b) < 1 {
+                continue;
+            }
+            let state = &mut self.channels[first].oktalyzer;
+            let due = FRAME / (2.0 * a.min(b) as f64) + state.carry;
+            let words = due.floor().max(1.0);
+            state.carry = due - words;
+            let lower = &mut self.voices[if a > b { first } else { first + 1 }].cursor;
+            lower.increment = (lower.increment as f64 * lower_takes(words as u32, a.min(b), a.max(b))) as _;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -177,6 +215,15 @@ mod tests {
         assert_eq!(ticks(0x73), [43, 40]);
         assert_eq!(ticks(0x83), [40, 40]);
         assert_eq!((pair_volume(2, 0x4F, 1), pair_volume(60, 0x5F, 1)), (0, 64));
+    }
+
+    #[test]
+    fn a_pairs_lower_note_is_sharp() {
+        // 339 over 404: of 174.5 bytes due, 176; of 176.2, 178.
+        assert!((lower_takes(104, 339, 404) - 1.0084).abs() < 1e-4);
+        assert!((lower_takes(105, 339, 404) - 1.0101).abs() < 1e-4);
+        // An octave is exact.
+        assert_eq!(lower_takes(104, 214, 428), 1.0);
     }
 
     #[test]

@@ -437,7 +437,12 @@ jump's place is in decimal; a channel mixed in software has no portamento; and
 the command to release a sample does nothing. Of 55 songs on four channels, 50
 agree on every tick of 45 seconds, three differ on one or two ticks, and two
 begin with a silence that UADE gives up on. Channels mixed in software write no
-periods of their own, and are compared by their spectrum alone.
+periods of their own, and are compared by their spectrum alone, in 23 songs. A
+pair of them has one volume, which either channel sets. It is mixed at the pitch
+of its higher note, and each tick takes a whole number of words of the lower
+note's sample, never fewer than are due, so that the lower note is up to about a
+hundredth sharp; piste has it so too (441 Hz in both for a chord in one song,
+where it was 436).
 
 OctaMED's songs on four channels agree in pitch throughout, but for two: one with
 three ticks off here and there, one a period of 112 where UADE has 113. Three

@@ -1738,6 +1738,9 @@ impl Player {
             }
         }
         self.update_voices(&song);
+        if module.mixed_pairs != 0 {
+            self.oktalyzer_mix(module);
+        }
 
         // Tempo is beats per minute at 24 ticks per beat. A tick is a whole
         // number of frames, as it is in the trackers themselves; an Amiga's

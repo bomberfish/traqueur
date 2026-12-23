@@ -919,6 +919,9 @@ pub struct Module {
     /// How an OctaMED song's tempo is turned into time on the Amiga; not for
     /// its software-mixed songs.
     pub med_clock: Option<MedClock>,
+    /// Oktalyzer's pairs of channels mixed in software: a bit for the first
+    /// channel of each.
+    pub mixed_pairs: u8,
     /// Each OctaMED instrument's hold and decay, in the order of
     /// [`instruments`](Module::instruments); zeros for the synthetic ones,
     /// whose scripts see to it.
@@ -1082,6 +1085,7 @@ impl Module {
             mix_rate: None,
             ultrasound: None,
             med_clock: None,
+            mixed_pairs: 0,
             med_holds: Vec::new(),
             fixed_panning: false,
             linear_slides: false,

@@ -252,6 +252,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
     module.format_name = "Oktalyzer".to_string();
     module.channels = channels;
     module.channel_settings = settings;
+    module.mixed_pairs = paired.iter().enumerate().filter(|(_, pair)| **pair > 0).fold(0, |bits, (first, _)| bits | 1 << first);
     module.orders = orders;
     module.patterns = patterns;
     module.samples = samples;
@@ -312,7 +313,7 @@ mod tests {
         let module = load(&tiny()).unwrap();
         assert_eq!((module.format, module.type_name.as_str()), (Format::It, "okt"));
         assert!(module.fast_portamentos);
-        assert_eq!(module.channels, 5);
+        assert_eq!((module.channels, module.mixed_pairs), (5, 1));
         assert_eq!(module.channel_settings.iter().map(|setting| setting.pan).collect::<Vec<_>>(), [64, 64, 192, 192, 64]);
         assert_eq!(module.orders, [0, 0]);
         assert_eq!((module.initial_speed, module.initial_tempo), (3, 125));
