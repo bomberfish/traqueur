@@ -2378,7 +2378,8 @@ impl Player {
             _ => (sample.c5_speed, sample.finetune),
         };
         let Some(period) = self.note_period(module, note, sample, c5_speed, finetune) else { return };
-        let period = self.clamp_period(module, period);
+        // (OctaMED holds slides alone to the range: a tuned note may pass it.)
+        let period = if module.med_clock.is_some() { period } else { self.clamp_period(module, period) };
 
         // Sample offset, when the row asks for one.
         self.channels[channel].latent_period = None;
@@ -3420,6 +3421,14 @@ impl Player {
                     .and_then(|state| state.ft.global)
                     .filter(|_| voice.foreground && latching)
                     .map_or(global, |global| global as f32 / 128.0);
+            let level = match module.med_clock {
+                // OctaMED too, on the Amiga: the volume Paula is given.
+                Some(_) if voice.synth.gain() == 1.0 && voice.foreground => {
+                    let track = (voice.channel_volume * self.global_volume / 2) >> 4;
+                    level.min((voice.volume as i32 * track >> 8) as f32 / 64.0)
+                }
+                _ => level,
+            };
             // FastTracker 2 works the level out in whole numbers: envelope,
             // volume and fade (each to 64, 64 and 32768) over 2^18, then
             // the global volume over 128, out of 256; its mixer then takes

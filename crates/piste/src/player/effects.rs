@@ -162,6 +162,7 @@ pub(super) fn decode(format: Format, effect: u8, parameter: u8) -> Fx {
         }
         match effect {
             crate::module::EFFECT_KEY_OFF => return Fx::KeyOff(0),
+            crate::module::EFFECT_MED_SHALLOW_VIBRATO if format == Format::Mod => return Fx::FineVibrato(parameter),
             crate::module::EFFECT_MED_VIBRATO if format == Format::Mod => return Fx::MedVibrato(parameter),
             crate::module::EFFECT_PLAY_BACKWARDS => return Fx::PlayBackwards(parameter != 0),
             crate::module::EFFECT_REVERSE_OFFSET => return Fx::ReverseOffset(parameter),
@@ -1024,8 +1025,7 @@ impl Player {
             self.first_tick_vibrato(song, channel);
         }
 
-        let period = self.clamp_period(module, self.channels[channel].period);
-        self.channels[channel].period = period;
+        self.hold_in_range(module, channel);
     }
 
     /// Whether a Scream Tracker note has been slid up to a period of 0,
@@ -1441,7 +1441,18 @@ impl Player {
             self.carried_glide_step(module, channel);
         }
 
-        let period = self.clamp_period(module, self.channels[channel].period);
+        self.hold_in_range(module, channel);
+    }
+
+    /// Keeps the channel's pitch to what the format's player allows.
+    fn hold_in_range(&mut self, module: &crate::module::Module, channel: usize) {
+        let state = &self.channels[channel];
+        // OctaMED does so where a slide goes, and leaves a note alone that a
+        // finetune puts just outside.
+        if module.med_clock.is_some() && !matches!(state.fx, Fx::PortaUp(_) | Fx::PortaDown(_)) {
+            return;
+        }
+        let period = self.clamp_period(module, state.period);
         self.channels[channel].period = period;
     }
 
@@ -1537,6 +1548,12 @@ impl Player {
         let module = &song.module;
         if module.format == Format::It {
             return self.vibrato_impulse(song, channel);
+        }
+        if module.type_name == "med" {
+            let state = &mut self.channels[channel];
+            state.vibrato_delta = med_vibrato(state.vibrato_position, state.vibrato_depth, fine) * 4;
+            state.vibrato_position = state.vibrato_position.wrapping_add(state.vibrato_speed.wrapping_mul(4));
+            return;
         }
         if self.quirks.has(Quirk::ProTrackerOscillators) && !fine && module.oscillator == Oscillator::Family {
             let state = &mut self.channels[channel];
@@ -1692,6 +1709,15 @@ pub(super) fn bend(period: i32, amount: i32, rule: Slides) -> i32 {
     }
 }
 
+/// OctaMED's vibrato, in Paula's periods: by its command `4`, or half as deep
+/// by `14`.
+fn med_vibrato(position: u8, depth: u8, shallow: bool) -> i32 {
+    const SINE: [i32; 17] = [0, 25, 49, 71, 90, 106, 117, 125, 127, 125, 117, 106, 90, 71, 49, 25, 0];
+    let at = (position >> 3) as usize & 31;
+    let wave = if at <= 16 { SINE[at] } else { -SINE[at - 16] };
+    wave * depth as i32 >> if shallow { 6 } else { 5 }
+}
+
 /// How far up MED's arpeggio, or OctaMED's, is on a tick.
 fn med_arpeggio(kind: Arpeggio, parameter: u8, tick: u32) -> i32 {
     let (high, low) = ((parameter >> 4) as i32, (parameter & 15) as i32);
@@ -1798,6 +1824,14 @@ pub(super) fn tone_porta(state: &mut super::Channel, amount: u8, rule: Slides) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn octamed_vibrato_reads_its_own_wave() {
+        // Speed 11, depth 8, as one of Modland's songs has it.
+        let ticks = [0u8, 44, 88, 132, 176, 220].map(|position| med_vibrato(position, 8, false));
+        assert_eq!(ticks, [0, 26, 26, 0, -30, -27]);
+        assert_eq!((med_vibrato(64, 15, false), med_vibrato(64, 15, true)), (59, 29));
+    }
 
     #[test]
     fn med_and_octamed_arpeggios_start_away_from_the_note() {

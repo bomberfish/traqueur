@@ -26,6 +26,8 @@ made in helps a great deal.
 
 ## Building
 
+This needs Rust 1.100 or later (`rustup update stable`).
+
 ```sh
 cargo run --release             # the player
 cargo run --release -- song.xm  # open files or folders straight away

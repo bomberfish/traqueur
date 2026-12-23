@@ -444,9 +444,11 @@ note's sample, never fewer than are due, so that the lower note is up to about a
 hundredth sharp; piste has it so too (441 Hz in both for a chord in one song,
 where it was 436).
 
-OctaMED's songs on four channels agree in pitch throughout, but for two: one with
-three ticks off here and there, one a period of 112 where UADE has 113. Three
-differ a little in volume.
+All 23 OctaMED songs on four channels (eight each of MMD0 and MMD2, seven of
+MMD1) agree on every tick, 140,000 of them. For that its vibrato had to read its
+own wave, which is deeper than ProTracker's can be; a volume past 64 to do
+nothing; a track's volume to come to a whole number; and a finetuned note to
+reach a period of 112.
 
 What the rest found:
 

@@ -2,6 +2,8 @@
 name = "traqueur"
 version = "0.1.0"
 edition = "2024"
+# What GPUI needs. (piste alone builds with less.)
+rust-version = "1.100"
 license = "MIT"
 repository = "https://github.com/bomberfish/traqueur"
 description = "A tracker module player built with GPUI, with its own replayer in safe Rust"

@@ -845,6 +845,9 @@ pub const EFFECT_MED_VIBRATO: u8 = 56;
 /// or a slide of it, of both.
 pub const EFFECT_OKTALYZER: u8 = 57;
 
+/// OctaMED's command `14`: a vibrato half as deep as its command `4`.
+pub const EFFECT_MED_SHALLOW_VIBRATO: u8 = 73;
+
 /// What OctaMED's tempo counts, which says how its player times a tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MedClock {

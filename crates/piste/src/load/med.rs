@@ -45,7 +45,7 @@ use std::collections::BTreeMap;
 use crate::load::reader::{LoadError, Pcm, Reader, Result};
 use crate::synth::{Change, Step, Synth};
 use crate::module::{
-    Arpeggio, Cell, ChannelSetting, EFFECT_HOLD, EFFECT_PARAMETER_LOW, EFFECT_RETUNE, EFFECT_SYNTH_JUMP, EFFECT_TEMPO, FirstTick, Format, Instrument, Loop,
+    Arpeggio, Cell, ChannelSetting, EFFECT_HOLD, EFFECT_MED_SHALLOW_VIBRATO, EFFECT_PARAMETER_LOW, EFFECT_RETUNE, EFFECT_SYNTH_JUMP, EFFECT_TEMPO, FirstTick, Format, Instrument, Loop,
     LoopKind, MedClock, Module, NOTE_CUT, NOTE_MAX,
     NOTE_MIN, ORDER_END, ORDER_SKIP, Pattern, Sample, VolCmd,
 };
@@ -446,6 +446,7 @@ enum Fx {
     PortaDown,
     TonePorta,
     Vibrato,
+    ShallowVibrato,
     TonePortaVol,
     VibratoVol,
     Tremolo,
@@ -480,7 +481,7 @@ impl Fx {
             Fx::Hold | Fx::ExtraParam => 1,
             Fx::SynthJump => 2,
             Fx::Tremolo => 3,
-            Fx::Vibrato => 4,
+            Fx::Vibrato | Fx::ShallowVibrato => 4,
             Fx::ExtraFinePorta => 5,
             Fx::Extended => 6,
             Fx::Midi => 7,
@@ -771,8 +772,8 @@ fn convert_effect(cell: &mut Entry, command: u8, param: u8, param2: u8, context:
         0x01 if param != 0 => (Fx::PortaUp, param),
         0x02 if param != 0 => (Fx::PortaDown, param),
         0x01 | 0x02 => return (Fx::None, 0),
-        // Twice as deep as ProTracker's.
-        0x04 => (Fx::Vibrato, (param & 0xF0) | ((param & 0x0F) * 2).min(0x0F)),
+        // Twice as deep as ProTracker's, which the player knows.
+        0x04 => (Fx::Vibrato, param),
         0x05 if param != 0 => (Fx::TonePortaVol, param),
         0x05 => (Fx::TonePorta, 0),
         0x06 if param != 0 => (Fx::VibratoVol, param),
@@ -784,10 +785,16 @@ fn convert_effect(cell: &mut Entry, command: u8, param: u8, param2: u8, context:
         0x09 => return (Fx::None, 0),
         0x0C => {
             if !timing.volume_hex && param < 0x99 {
-                // Decimal volumes.
-                (Fx::Volume, (param >> 4) * 10 + (param & 0x0F))
+                // Decimal volumes. One past the loudest does nothing.
+                match (param >> 4) * 10 + (param & 0x0F) {
+                    volume @ 0..=64 => (Fx::Volume, volume),
+                    _ => return (Fx::None, 0),
+                }
             } else if timing.volume_hex && !context.volume_7bit {
-                (Fx::Volume, (param & 0x7F).min(64))
+                match param & 0x7F {
+                    volume @ 0..=64 => (Fx::Volume, volume),
+                    _ => return (Fx::None, 0),
+                }
             } else if timing.volume_hex {
                 (Fx::Volume, (param & 0x7F).div_ceil(2))
             } else {
@@ -830,7 +837,7 @@ fn convert_effect(cell: &mut Entry, command: u8, param: u8, param2: u8, context:
         0x11 => (Fx::Extended, 0x10 | low),
         0x12 => (Fx::Extended, 0x20 | low),
         // Vibrato as deep as ProTracker's.
-        0x14 => (Fx::Vibrato, param),
+        0x14 => (Fx::ShallowVibrato, param),
         0x15 => (Fx::Extended, 0x50 | (param & 0x0F)),
         0x16 => (Fx::Extended, 0x60 | low),
         0x18 => (Fx::Extended, 0xC0 | low),
@@ -1886,6 +1893,7 @@ fn effect(entry: &Entry, below: Option<&Entry>, extended: bool) -> (u8, u8) {
         Fx::PortaDown => (2, param),
         Fx::TonePorta => (3, param),
         Fx::Vibrato => (4, param),
+        Fx::ShallowVibrato => (EFFECT_MED_SHALLOW_VIBRATO, param),
         Fx::TonePortaVol => (5, param),
         Fx::VibratoVol => (6, param),
         Fx::Tremolo => (7, param),
@@ -2506,7 +2514,7 @@ mod tests {
         assert_eq!(cell(&module, 0, 0, 0), Cell { note: 49, instrument: 1, effect: 12, param: 40, ..Cell::default() });
         assert_eq!(cell(&module, 0, 0, 1), Cell { note: 61, instrument: 17, effect: 0, param: 0x37, ..Cell::default() });
         assert_eq!(cell(&module, 0, 1, 0), Cell { note: NOTE_CUT, ..Cell::default() });
-        assert_eq!(cell(&module, 0, 1, 1), effect_cell(4, 0x4E));
+        assert_eq!(cell(&module, 0, 1, 1), effect_cell(4, 0x47));
         assert_eq!(cell(&module, 0, 2, 0), effect_cell(13, 0));
         assert_eq!(cell(&module, 0, 2, 1), effect_cell(15, 3));
         assert_eq!(cell(&module, 0, 2, 2), effect_cell(10, 0x20));
@@ -2609,7 +2617,8 @@ mod tests {
         assert_eq!(cell(&module, 0, 7, 0), effect_cell(14, 0xEF));
         assert_eq!(cell(&module, 0, 8, 0), effect_cell(8, 192));
         assert_eq!(cell(&module, 0, 9, 0), effect_cell(14, 0x13));
-        assert_eq!(cell(&module, 0, 9, 1), effect_cell(12, 64));
+        // A volume past the loudest is left out.
+        assert_eq!(cell(&module, 0, 9, 1), Cell::default());
 
         let sample = &module.samples[0];
         assert_eq!(sample.data, [0x1234, -2, -0x8000]);
