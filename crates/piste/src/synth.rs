@@ -36,7 +36,8 @@ pub enum Replay {
     #[default]
     Plain,
     /// Future Composer 1.0 to 1.3 and 1.4. A note leaves its level, its
-    /// pitch byte, its wave and its slides to the next on the channel; the
+    /// pitch byte and its slides to the next on the channel, but silences
+    /// it: only a script's [`Change::Now`] is heard from then on; the
     /// level script (the second track) first moves a whole pace after the
     /// note begins; every other tick is counted from the song's start, not
     /// the note's; and a recording asked for starts from its beginning.

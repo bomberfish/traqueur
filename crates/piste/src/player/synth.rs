@@ -200,6 +200,9 @@ pub(super) struct SynthVoice {
     /// the voice is on it.
     rest: u16,
     resting: bool,
+    /// Future Composer: a note has switched the channel's DMA off, and no
+    /// script has started a wave since. Silent till one does.
+    stopped: bool,
 
     // What the scripts came to on this tick.
     /// Added to the period, in quarter units: in all, and of that what
@@ -251,6 +254,7 @@ impl Default for SynthVoice {
             queued: 0,
             rest: 0,
             resting: false,
+            stopped: false,
             shift: 0,
             note_shift: 0,
             limited: false,
@@ -384,6 +388,12 @@ fn whole_loop(song: &Song, sample: usize) -> bool {
 /// A script's change of waveform.
 fn change_wave(song: &Song, voice: &mut Voice, sample: u16, when: Change) {
     let Some(mut target) = (sample as usize).checked_sub(1) else { return };
+    match when {
+        Change::Now => voice.synth.stopped = false,
+        // Naming another wave does not switch the channel on.
+        Change::AtWaveEnd if voice.synth.stopped => return,
+        Change::AtWaveEnd => {}
+    }
     let rest = (voice.synth.rest as usize).checked_sub(1).filter(|rest| playable(song, *rest));
     // A sample with nothing in it is silence, if there is silence to be had.
     if !playable(song, target) {
@@ -725,11 +735,11 @@ impl Player {
 
     /// What a note on a channel takes over from the one before it there,
     /// `before` (its voice, if any). `voice` is the new note's, not yet run.
-    pub(super) fn carry_synth(&self, song: &Song, voice: &mut Voice, before: (SynthVoice, usize)) {
+    pub(super) fn carry_synth(&self, song: &Song, voice: &mut Voice, before: SynthVoice) {
         let module = &song.module;
         let synth = voice.instrument.checked_sub(1).and_then(|index| module.instruments.get(index)?.synth.as_ref());
         let Some(synth) = synth.filter(|synth| synth.replay == Replay::FutureComposer) else { return };
-        let (old, sample) = before;
+        let old = before;
         let state = &mut voice.synth;
         state.volume = if old.on { old.volume } else { 0 };
         state.pitch = old.pitch;
@@ -748,14 +758,12 @@ impl Player {
             sliding: level.sliding,
             ..Track::default()
         };
-        // A script that names no wave at first leaves the channel going
-        // round the loop it was on.
-        if synth.rest != 0 && voice.sample + 1 == synth.rest as usize && old.on {
-            let last = (old.queued as usize).checked_sub(1).unwrap_or(sample);
-            if let Some(wave) = song.waves.get(last).filter(|wave| wave.main.loops()) {
-                voice.sample = last;
-                voice.cursor.position = (wave.main.loop_start as u64) << FRAC_BITS;
-            }
+        // Every note switches the channel's DMA off, and only a script that
+        // starts a wave switches it on again: a note on a sound that starts
+        // none is a rest.
+        state.stopped = true;
+        if let Some(rest) = (synth.rest as usize).checked_sub(1) {
+            voice.sample = rest;
         }
     }
 
@@ -1101,6 +1109,34 @@ mod tests {
         assert_eq!(play(Replay::Plain)[5..], [16, 16, 16]);
         assert_eq!(play(Replay::FutureComposer)[..3], [0, 0, 0]);
         assert_eq!(play(Replay::FutureComposer)[5..], [16, 16, 16]);
+    }
+
+    #[test]
+    fn a_future_composer_note_is_silent_until_a_wave_is_started() {
+        let play = |step: Option<Step>| {
+            let tracks = |first: Option<Step>| {
+                let pitch = first.into_iter().chain([Step::Transpose(0), Step::End]).collect();
+                vec![pitch, vec![Step::Pace(1), Step::Volume(64), Step::End]]
+            };
+            let start = Step::Wave { sample: HIGH, when: Change::Now };
+            let second = Cell { instrument: 2, ..note() };
+            let mut module = module(tracks(Some(start)), HIGH as u8, vec![note(), second]);
+            let mut other = module.instruments[0].clone();
+            other.synth.as_mut().unwrap().tracks = tracks(step);
+            module.instruments.push(other);
+            for instrument in &mut module.instruments {
+                instrument.synth.as_mut().unwrap().replay = Replay::FutureComposer;
+            }
+            let left = render(module, 12 * TICK);
+            // (The level comes a tick after the note.)
+            assert!(left[2 * TICK..6 * TICK].iter().all(|value| *value > 0.01));
+            left[6 * TICK..].iter().any(|value| *value != 0.0)
+        };
+        // The note has switched the channel off. Only starting a wave
+        // switches it on: not leaving it be, nor naming the next wave.
+        assert!(!play(None));
+        assert!(!play(Some(Step::Wave { sample: LOW, when: Change::AtWaveEnd })));
+        assert!(play(Some(Step::Wave { sample: LOW, when: Change::Now })));
     }
 
     #[test]

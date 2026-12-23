@@ -2363,7 +2363,7 @@ impl Player {
             self.check_duplicates(module, channel, instrument, sample_index, pattern_note);
         }
         // (What a scripted note leaves to the next.)
-        let scripted = song.scripted.then(|| (self.voices[channel].synth.clone(), self.voices[channel].sample));
+        let scripted = song.scripted.then(|| self.voices[channel].synth.clone());
         // Envelopes that carry continue from where the last note left them.
         let carried = self.voices[channel].active.then(|| {
             let voice = &self.voices[channel];

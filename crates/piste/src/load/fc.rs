@@ -1002,10 +1002,11 @@ pub fn load(data: &[u8]) -> Result<Module> {
         let frequency = |at: usize| frequencies.get(first * SEQUENCE_SIZE + at).copied().unwrap_or(0);
 
         // The waveform the note starts on is the one its frequency
-        // sequence asks for first. A sequence that begins with no such
-        // command leaves the voice as it was (see `Replay`).
+        // sequence starts first. A sequence that begins with no such
+        // command leaves the channel silent (see `Replay`); 0xE4 only
+        // names the wave a sounding channel goes on to.
         let number = match frequency(0) {
-            0xE2 | 0xE4 => Some(frequency(1)),
+            0xE2 => Some(frequency(1)),
             0xE9 if fc14 => Some(
                 (PACK_BASE as u8).wrapping_add(frequency(1).wrapping_mul(PACK_SIZE as u8)).wrapping_add(frequency(2)),
             ),

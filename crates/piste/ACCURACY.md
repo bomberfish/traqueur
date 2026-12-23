@@ -978,13 +978,22 @@ piste's on every tick. Over the first 30,000 ticks of 51 songs, one from the
 set at hand and 50 taken at random from Modland, all 5,054,875 voice-ticks
 agree.
 
-In one thing piste leaves the routines on purpose. Future Composer saves its
-sound tables only up to the last sound in use, and 7 of 31 songs from 1.4 play
-a sound past the end. In the tracker that was an empty sound, all zeros: the
-note takes its pitch and goes on with the channel's last waveform and level.
-The routines play the bytes that follow the table instead, which can be heard
-as a hiccup. A pattern past its table is taken as empty in the same way. For
-the comparison the tables were filled out with zeros for the routines too.
+In one thing piste leaves the routines on purpose: 7 of 31 songs from 1.4 play
+a sound past the end of their tables. The program itself (version 1.4,
+Superions, 1990) leaves the empty sounds at the end of a table out when it
+saves, and clears the tables before it loads, so to whoever wrote the song
+that was an empty sound, all zeros. The routines play the bytes that follow
+the table instead, which can be heard as a hiccup. A pattern past its table is
+taken as empty in the same way. For the comparison the tables were filled out
+with zeros for the routines too.
+
+An empty sound is a rest. Every note switches its channel's DMA off, and only
+a sound that starts a waveform (0xE2 or 0xE9) switches it on again; 0xE4 only
+names the next one. Registers alone do not show this: the periods and volumes
+agreed while piste went on with the last waveform. So the same 51 songs, 40
+seconds of each, are also played through UADE, which emulates the whole
+machine, and its four channels compared with piste's as sound: in none is a
+channel heard for two ticks or more in one and silent in the other.
 
 From 1.4 each voice ends its own pattern, so the four can stand on different
 rows. The pattern view follows the first voice: its orders and rows are the
