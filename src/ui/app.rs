@@ -2276,6 +2276,9 @@ impl Render for Traqueur {
                                 return;
                             }
                             moved.update(cx, |this, cx| {
+                                if event.pressed_button != Some(MouseButton::Left) {
+                                    this.bar_drag = false;
+                                }
                                 if this.drag.is_some() {
                                     if event.pressed_button == Some(MouseButton::Left) {
                                         this.drag_to(event.position, cx);
@@ -2288,7 +2291,12 @@ impl Render for Traqueur {
                         let released = entity.clone();
                         window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, _, cx| {
                             if phase == gpui::DispatchPhase::Capture && event.button == MouseButton::Left {
-                                released.update(cx, |this, cx| this.end_drag(cx));
+                                released.update(cx, |this, cx| {
+                                    // Wherever the button is let go: the bar
+                                    // hears of it only over itself.
+                                    this.bar_drag = false;
+                                    this.end_drag(cx);
+                                });
                             }
                         });
                     }
@@ -2315,7 +2323,7 @@ impl Render for Traqueur {
         if let Some(panel) = self.render_export_panel(&t, cx) {
             root = root.child(panel);
         }
-        root = root.children(self.render_window_edges(window));
+        root = root.children(self.render_window_edges(window, cx));
         if let Some(menu) = self.render_context_menu(&t, cx) {
             root = root.child(menu);
         }

@@ -77,7 +77,11 @@ impl Traqueur {
                 d.on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, event: &MouseDownEvent, window, _| {
-                        if event.click_count == 2 {
+                        if window.is_fullscreen() && !cfg!(target_os = "macos") {
+                            // There is nowhere to move it, and zooming would
+                            // show only on leaving fullscreen.
+                            this.bar_drag = false;
+                        } else if event.click_count == 2 {
                             this.bar_drag = false;
                             // GPUI's does nothing outside macOS.
                             if cfg!(target_os = "macos") {
@@ -96,7 +100,6 @@ impl Traqueur {
                         window.start_window_move();
                     }
                 }))
-                .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.bar_drag = false))
             })
             .when(cfg!(target_os = "macos") && !window.is_fullscreen(), |d| {
                 d.pl(px(TRAFFIC_LIGHTS_WIDTH))
@@ -506,12 +509,15 @@ impl Traqueur {
 
     /// Strips along the window's edges that resize it, on Linux where the
     /// desktop draws no frame to do it with (GNOME on Wayland).
-    pub(super) fn render_window_edges(&self, window: &Window) -> Vec<Div> {
+    ///
+    /// They are left out while something is dragged, which could not be
+    /// dropped on them.
+    pub(super) fn render_window_edges(&self, window: &Window, cx: &App) -> Vec<Div> {
         const EDGE: Pixels = px(4.);
         const CORNER: Pixels = px(8.);
 
         let Decorations::Client { tiling } = window.window_decorations() else { return Vec::new() };
-        if !cfg!(target_os = "linux") || window.is_maximized() || window.is_fullscreen() {
+        if !cfg!(target_os = "linux") || window.is_maximized() || window.is_fullscreen() || cx.has_active_drag() {
             return Vec::new();
         }
         let strip = |edge: ResizeEdge, cursor: CursorStyle| {
