@@ -847,6 +847,9 @@ pub const EFFECT_OKTALYZER: u8 = 57;
 
 /// OctaMED's command `14`: a vibrato half as deep as its command `4`.
 pub const EFFECT_MED_SHALLOW_VIBRATO: u8 = 73;
+/// OctaMED's `FF4` and `FF5`, for triplets: the note waits until a third of
+/// the row is over, or with a parameter of 2, two.
+pub const EFFECT_MED_TRIPLET: u8 = 74;
 
 /// What OctaMED's tempo counts, which says how its player times a tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

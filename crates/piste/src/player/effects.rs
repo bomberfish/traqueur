@@ -400,6 +400,8 @@ impl Player {
         }
         let fx = if super::soundfx::has_own(module, cell.effect) {
             Fx::None
+        } else if cell.effect == crate::module::EFFECT_MED_TRIPLET {
+            Fx::NoteDelay((self.speed / 3 * cell.param as u32).min(255) as u8)
         } else {
             decode(format, cell.effect, parameter)
         };

@@ -516,6 +516,38 @@ What remains:
 - `E1x` and `E2x` on a silent channel, which have the tracker play whatever
   is at the bottom of memory. In piste it stays silent.
 
+### OctaMED on five to eight channels
+
+This mode mixes in software as well, and its player is another one,
+`pro8player.a`, by OctaMED's author. UADE was made to write down each track's
+period, and the volume of the Paula channel it shares, on every tick. Of 30
+songs from Modland, a minute and a half of each, 510,511 of 513,549
+track-ticks agree. Pitches mostly did already. What was wrong:
+
+- volumes. Each is written straight to the shared channel, where the last one
+  stands: instrument numbers first, then commands, then slides. A slide starts
+  from the 64 an instrument number gives, and keeps nothing of what it comes
+  to, so it is one volume all row long. `18` is not heard, but a slide after it
+  starts from nothing;
+- tremolo does nothing, held notes stop without decay, and tracks past the
+  eighth are not read;
+- a track whose partner has a Paula channel to itself is silent.
+
+On any number of channels:
+
+- a note that its instrument's transpose takes below the lowest comes up by
+  octaves, and as the target of a glide is left out;
+- `FF4` and `FF5` play the note a third and two thirds of the way through the
+  row. They did nothing.
+
+What remains:
+
+- track volumes and the song's own are not in this player, so piste leaves them
+  out. Two of the 30 songs set them. OctaMED itself was not at hand to ask;
+- notes far above the highest there is a period for: one song reads on from the period table into
+  the next finetune's (11 cents off), and one with a sample for each octave,
+  far transposed, plays an octave low.
+
 ### MED before the modules
 
 MED's own files, `MED\x02` (1.12), `MED\x03` (2.00) and `MED\x04` (2.10 to

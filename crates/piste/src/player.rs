@@ -82,9 +82,9 @@ struct MedHold {
     fading: u8,
     /// In the five to eight channel mode: on each of the first four
     /// channels, the volume of the Paula channel it shares, and on every
-    /// channel the volume last given to it.
-    paula: Option<i32>,
-    given: i32,
+    /// channel the volume its slides start from.
+    paula: i32,
+    slides_from: i32,
 }
 
 /// Per-channel sequencer state: what the pattern has asked of the channel.
@@ -1774,7 +1774,7 @@ impl Player {
                 self.med_hold(module, channel);
             }
             if module.med_clock == Some(MedClock::EightChannel) {
-                self.med_pairs();
+                self.med_pairs(module);
             }
         }
         if soundfx::made(module) {
@@ -3042,22 +3042,58 @@ impl Player {
 
     /// Channels 1 and 5, 2 and 6 and so on are mixed into one of Paula's
     /// channels in the five to eight channel mode, and have its volume: the
-    /// last one either of them was given.
-    fn med_pairs(&mut self) {
-        for first in 0..self.channels.len().min(8).saturating_sub(4) {
-            let second = first + 4;
-            let mut volume = self.channels[first].med.paula.unwrap_or(64);
-            for channel in [first, second] {
-                let state = &self.channels[channel];
-                if state.volume != state.med.given {
-                    volume = state.volume;
+    /// last one either of them wrote there. Instrument numbers write first,
+    /// then volume commands, then slides. Only an instrument number, or a
+    /// note cut, sets what a channel's slides start from, so that a slide
+    /// writes the same volume on every tick.
+    fn med_pairs(&mut self, module: &Module) {
+        let begins = self.tick == 0;
+        let new_row = begins && self.pass == 0;
+        let mut paula = [0; 4];
+        for (volume, state) in paula.iter_mut().zip(&self.channels) {
+            *volume = state.med.paula;
+        }
+        if new_row {
+            for (index, state) in self.channels.iter_mut().enumerate() {
+                if state.cell.instrument != 0 {
+                    (paula[index % 4], state.med.slides_from) = (64, 64);
                 }
             }
-            self.channels[first].med.paula = Some(volume);
-            for channel in [first, second] {
-                let state = &mut self.channels[channel];
-                (state.volume, state.med.given) = (volume, volume);
+            for (index, state) in self.channels.iter().enumerate() {
+                match (state.fx, state.cell.vol_cmd) {
+                    (Fx::SetVolume(volume), _) => paula[index % 4] = volume.min(64) as i32,
+                    (_, VolCmd::Volume) => paula[index % 4] = state.cell.vol.min(64) as i32,
+                    _ => {}
+                }
             }
+        }
+        let slides = !begins || module.fast_volume_slides;
+        for (index, state) in self.channels.iter_mut().enumerate() {
+            let from = state.med.slides_from;
+            let beside = match state.cell.vol_cmd {
+                VolCmd::SlideUp if slides => Some(state.cell.vol as i32),
+                VolCmd::SlideDown if slides => Some(-(state.cell.vol as i32)),
+                VolCmd::FineUp if begins => Some(state.cell.vol as i32),
+                VolCmd::FineDown if begins => Some(-(state.cell.vol as i32)),
+                _ => None,
+            };
+            let by = match state.fx {
+                Fx::VolSlide(by) | Fx::TonePortaVol(by) | Fx::VibratoVol(by) if slides => {
+                    Some(if by >= 16 { (by >> 4) as i32 } else { -(by as i32) })
+                }
+                Fx::FineVolUp(by) if begins => Some(by as i32),
+                Fx::FineVolDown(by) if begins => Some(-(by as i32)),
+                _ => beside,
+            };
+            if let Some(by) = by {
+                paula[index % 4] = (from + by).clamp(0, 64);
+            }
+            if state.fx == Fx::NoteCut(self.tick as u8) {
+                state.med.slides_from = 0;
+            }
+        }
+        for (index, state) in self.channels.iter_mut().enumerate() {
+            (state.med.paula, state.volume) = (paula[index % 4], paula[index % 4]);
         }
     }
 
@@ -4325,6 +4361,39 @@ mod tests {
             [0, 4].map(|channel| player.channel_voice(channel).unwrap().volume)
         };
         assert_eq!([levels(0), levels(1)], [[1.0, 1.0], [0.25, 0.25]]);
+    }
+
+    #[test]
+    fn octamed_s_pairs_have_the_last_volume_written() {
+        // The first channel's cells, then the fifth's, a row each.
+        let play = |fast: bool, rows: Vec<[Cell; 2]>, ticks: usize| {
+            let mut module = module(Format::Mod, vec![Cell::default(); 5 * rows.len()]);
+            (module.channels, module.channel_settings) = (5, vec![Default::default(); 5]);
+            (module.type_name, module.med_clock) = ("med".to_string(), Some(MedClock::EightChannel));
+            module.fast_volume_slides = fast;
+            module.patterns[0].rows = rows.len();
+            for (row, [first, fifth]) in rows.into_iter().enumerate() {
+                (module.patterns[0].cells[row * 5], module.patterns[0].cells[row * 5 + 4]) = (first, fifth);
+            }
+            module.initial_speed = 3;
+            let mut player = Player::new(Song::new(module), 48_000);
+            let mut tick = || {
+                player.skip_tick();
+                assert_eq!(player.channels[0].volume, player.channels[4].volume);
+                player.channels[0].volume
+            };
+            (0..ticks).map(|_| tick()).collect::<Vec<_>>()
+        };
+        let with = |effect: u8, param: u8| Cell { effect, param, ..note(61) };
+        // A command comes after both instrument numbers.
+        assert_eq!(play(false, vec![[with(0xC, 20), note(61)]], 1), [20]);
+        // A slide is the same on every tick, and from the instrument's 64,
+        // not from what a command set.
+        assert_eq!(play(false, vec![[with(0xA, 5), note(61)]], 3), [64, 59, 59]);
+        assert_eq!(play(true, vec![[with(0xA, 5), note(61)]], 3), [59, 59, 59]);
+        assert_eq!(play(false, vec![[with(0xC, 20), note(61)], [effect(0xA, 5), Cell::default()]], 6), [20, 20, 20, 20, 59, 59]);
+        // A note cut is not heard, but a slide after it starts from nothing.
+        assert_eq!(play(false, vec![[with(0xE, 0xC1), note(61)], [effect(0xA, 0x70), Cell::default()]], 6), [64, 64, 64, 64, 7, 7]);
     }
 
     #[test]

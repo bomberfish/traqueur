@@ -82,6 +82,8 @@ const MAX_PADDING: usize = 1 << 24;
 /// Middle C as libopenmpt numbers it; notes two octaves above cannot be
 /// played by the Amiga's hardware and wrap down instead.
 const MIDDLE_C: i32 = 61;
+/// The lowest note there is a period for, C-1 to OctaMED.
+const LOWEST_NOTE: i32 = MIDDLE_C - 12;
 /// libopenmpt's notes run to G-10, eight more than the model's. Blocks
 /// and key maps are read its way; a file that uses the notes beyond
 /// [`NOTE_MAX`] is then written an octave lower.
@@ -318,6 +320,8 @@ struct Expansion {
     song_name: u32,
     song_name_length: u32,
     info: u32,
+    /// Which of Paula's channels the 5-8 channel mode leaves to one track.
+    whole: [bool; 4],
 }
 
 impl Expansion {
@@ -336,6 +340,7 @@ impl Expansion {
             song_name: be32(&raw, 44),
             song_name_length: be32(&raw, 48),
             info: be32(&raw, 56),
+            whole: std::array::from_fn(|channel| raw[36 + channel] != 0),
         }
     }
 }
@@ -385,6 +390,11 @@ fn scan_channels(file: &mut Cursor, version: u8) -> Option<(usize, usize)> {
         (header, expansion, song) = read_song(file);
     }
     Some((channels, songs))
+}
+
+/// A note brought up by octaves until it is no lower than the lowest.
+fn raised(note: i32, lowest: i32) -> i32 {
+    if note < lowest { lowest + (note - lowest).rem_euclid(12) } else { note }
 }
 
 /// The tempo a MED tempo value stands for, in beats per minute.
@@ -468,6 +478,7 @@ enum Fx {
     ExtraParam,
     OffsetPercentage,
     SynthJump,
+    Triplet,
     TonePortaDuration,
     Hold,
 }
@@ -480,6 +491,8 @@ impl Fx {
             Fx::None => 0,
             Fx::Hold | Fx::ExtraParam => 1,
             Fx::SynthJump => 2,
+            // (As the other delays.)
+            Fx::Triplet => Fx::Extended.weight(),
             Fx::Tremolo => 3,
             Fx::Vibrato | Fx::ShallowVibrato => 4,
             Fx::ExtraFinePorta => 5,
@@ -779,6 +792,8 @@ fn convert_effect(cell: &mut Entry, command: u8, param: u8, param2: u8, context:
         0x06 if param != 0 => (Fx::VibratoVol, param),
         0x06 => (Fx::Vibrato, 0),
         // Hold and decay.
+        // (The 5-8 channel mode's player has no decay.)
+        0x08 if timing.eight_channel => (Fx::Hold, param & 0x0F),
         0x08 => (Fx::Hold, param),
         // Ticks per line.
         0x09 if (1..=0x20).contains(&param) => (Fx::Speed, param),
@@ -821,6 +836,8 @@ fn convert_effect(cell: &mut Entry, command: u8, param: u8, param2: u8, context:
             0xF1 => (Fx::Extended, 0x93),
             0xF2 => (Fx::Extended, 0xD3),
             0xF3 => (Fx::Extended, 0x92),
+            // Play it a third, or two, of the way through the row.
+            0xF4 | 0xF5 => (Fx::Triplet, param - 0xF3),
             // The Amiga's filter, off and on.
             0xF8 | 0xF9 => (Fx::Extended, 0xF9 - param),
             0xFD => (Fx::TonePortaDuration, 0),
@@ -862,6 +879,8 @@ fn convert_effect(cell: &mut Entry, command: u8, param: u8, param2: u8, context:
         // The rest of ProTracker's own.
         0x00 if param != 0 => (Fx::Arpeggio, param),
         0x03 => (Fx::TonePorta, param),
+        // (The 5-8 channel mode's player works it out, and leaves it there.)
+        0x07 if timing.eight_channel => return (Fx::None, 0),
         0x07 => (Fx::Tremolo, param),
         0x0A => (Fx::VolumeSlide, param),
         0x0B => (Fx::PositionJump, param),
@@ -973,6 +992,9 @@ struct Mapping {
     decay: u8,
     /// 0..=64.
     volume: u8,
+    /// The lowest note the Amiga's players have for it: they raise any below
+    /// by octaves.
+    lowest: Option<i32>,
 }
 
 impl Mapping {
@@ -991,6 +1013,7 @@ impl Mapping {
             hold: 0,
             decay: 0,
             volume: 64,
+            lowest: None,
         }
     }
 
@@ -1055,6 +1078,16 @@ struct Instruments {
     slots: Vec<Slot>,
     /// Something only instruments can express is in use.
     needed: bool,
+}
+
+impl Instruments {
+    /// Whether an instrument's transpose takes a note below the lowest.
+    fn too_low(&self, instrument: usize, note: i32) -> bool {
+        let Some(at) = instrument.checked_sub(1) else { return false };
+        let Some(mapping) = self.mappings.get(at) else { return false };
+        let Some(slot) = self.slots.get((mapping.keyboard[0] as usize).wrapping_sub(1)) else { return false };
+        mapping.lowest.is_some_and(|lowest| note >= lowest && note + (slot.sample.relative_note as i32) < lowest)
+    }
 }
 
 fn read_instruments(
@@ -1177,7 +1210,9 @@ fn read_instruments(
                 let (which, shift) = (&OCTAVE_SAMPLE[samples - 2], &OCTAVE_TRANSPOSE[samples - 2]);
                 for index in 0..WIDE_NOTES {
                     let mut note = index as i32 + transpose as i32;
-                    if note < 0 {
+                    if hardware_mixing && index as i32 >= LOWEST_NOTE - 1 {
+                        note = raised(note, LOWEST_NOTE - 1);
+                    } else if note < 0 {
                         note = -note % 12;
                     }
                     let octave = (note / 12 - 4).clamp(0, 7) as usize;
@@ -1199,6 +1234,9 @@ fn read_instruments(
             // Notes above what the hardware (or the mixer) can play come
             // down by octaves until they fit.
             let limit = MIDDLE_C + if hardware_mixing { 24 } else { 36 };
+            if hardware_mixing && !synth && samples == 1 {
+                mapping.lowest = Some(if masked == TYPE_EXT_SAMPLE { LOWEST_NOTE - 24 } else { LOWEST_NOTE });
+            }
             for note in &mut mapping.notes {
                 let real = *note as i32 + transpose as i32;
                 if real >= limit {
@@ -1608,13 +1646,19 @@ fn read_songs(file: &mut Cursor, version: u8, channels: usize, song_count: usize
                 }
             }
         }
+        // The 5-8 channel mode's player knows neither the tracks' volumes nor
+        // the song's: two tracks have one of Paula's between them.
+        let master = if timing.eight_channel { 64 } else { song.master_volume };
+        if timing.eight_channel {
+            settings.iter_mut().for_each(|setting| setting.volume = 64);
+        }
         songs.settings.push(Settings {
             channels: settings,
             speed: song.tempo2.clamp(1, 32) as u32,
             tempo: tempo_to_bpm(song.tempo as u32, &timing),
             rows_per_beat: timing.bpm_mode.then_some(timing.rows_per_beat),
             clock: timing.clock(),
-            global_volume: if song.master_volume != 0 { song.master_volume.min(64) * 2 } else { 128 },
+            global_volume: if master != 0 { master.min(64) * 2 } else { 128 },
             mix_volume,
             fast_slides: song.flags & FLAG_ST_SLIDE == 0,
             title,
@@ -1925,6 +1969,7 @@ fn effect(entry: &Entry, below: Option<&Entry>, extended: bool) -> (u8, u8) {
         Fx::Midi if extended => (35, param),
         Fx::ExtraParam => (EFFECT_PARAMETER_LOW, param),
         Fx::SynthJump => (EFFECT_SYNTH_JUMP, param),
+        Fx::Triplet => (crate::module::EFFECT_MED_TRIPLET, param),
         Fx::Hold => (EFFECT_HOLD, param),
         Fx::ExtraFinePorta | Fx::Midi | Fx::ChannelVolume | Fx::OffsetPercentage => (0, 0),
     }
@@ -2050,7 +2095,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
     let uses_instruments = instruments.needed && !instruments.mappings.is_empty();
     // In the five to eight channel mode the player takes no heed of the
     // instruments' volumes: an instrument number gives full volume.
-    let full_volume = module.med_clock == Some(MedClock::EightChannel);
+    let eight_channel = module.med_clock == Some(MedClock::EightChannel);
     let extended = uses_instruments || songs.blocks.iter().flatten().any(|block| block.rows != 64);
     // Played by ProTracker's rules, but not its loops: a pattern loop
     // waits for any other channel's to finish.
@@ -2076,9 +2121,24 @@ pub fn load(data: &[u8]) -> Result<Module> {
             continue;
         };
         let mut pattern = Pattern { rows: block.rows, cells: Vec::with_capacity(block.cells.len()) };
+        // The instrument each track has named last in this block.
+        let mut named = vec![0usize; channels];
         for (index, entry) in block.cells.iter().enumerate() {
+            let channel = index % channels;
+            if eight_channel && channel >= 8 {
+                // The player reads no further tracks in this mode.
+                pattern.cells.push(Cell::default());
+                continue;
+            }
+            if entry.instrument != 0 {
+                named[channel] = entry.instrument as usize;
+            }
             let (vol_cmd, vol) = volume_command(entry);
             let (effect, param) = effect(entry, block.cells.get(index + channels), extended);
+            // A glide to a note transposed below the lowest is no glide at
+            // all: an earlier one goes on, if it is not at its end.
+            let below = effect == 3 && instruments.too_low(named[channel], entry.note as i32);
+            let param = if below { 0 } else { param };
             let note = match entry.note {
                 note @ (0 | NOTE_CUT) => note,
                 note @ ..=WIDE_NOTE_MAX => match note.saturating_sub(lowered) {
@@ -2087,6 +2147,10 @@ pub fn load(data: &[u8]) -> Result<Module> {
                 },
                 _ => 0,
             };
+            // Where one of Paula's channels is left to a track, the track that
+            // would share it is not heard. (It sets their volume all the same.)
+            let silent = eight_channel && channel >= 4 && expansion.whole[channel - 4];
+            let note = if silent || below { 0 } else { note };
             pattern.cells.push(Cell { note, instrument: entry.instrument, vol_cmd, vol, effect, param });
         }
         module.patterns.push(pattern);
@@ -2140,16 +2204,22 @@ pub fn load(data: &[u8]) -> Result<Module> {
                     unmapped = true;
                     continue;
                 }
-                let played = (note as i32 + target.relative_note as i32).clamp(12, highest);
+                let played = note as i32 + target.relative_note as i32;
+                // (A key already below was a note far too high, which finds
+                // the low periods behind the table's end.)
+                let lowest = mapping.lowest.filter(|&lowest| note as i32 >= lowest);
+                let played = lowest.map_or(played, |lowest| raised(played, lowest)).clamp(12, highest);
                 *entry = (played as u8, sample as u8);
             }
             if uses_instruments {
                 let shortest = if hardware_mixing { 113 } else { 55 };
                 instrument.synth = mapping.script.as_ref().map(|script| synth(script, samples, rest, shortest));
-                instrument.global_volume = if full_volume { 128 } else { mapping.volume.min(64) * 2 };
+                instrument.global_volume = if eight_channel { 128 } else { mapping.volume.min(64) * 2 };
             }
             module.instruments.push(instrument);
-            module.med_holds.push(if mapping.synth { (0, 0) } else { (mapping.hold, mapping.decay) });
+            // (The 5-8 channel mode's player has no decay.)
+            let decay = if eight_channel { 0 } else { mapping.decay };
+            module.med_holds.push(if mapping.synth { (0, 0) } else { (mapping.hold, decay) });
         }
         module.use_instruments = !module.instruments.is_empty();
         module.lone_instrument_restarts_envelopes = uses_instruments;
@@ -2158,7 +2228,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
         }
     }
 
-    if full_volume {
+    if eight_channel {
         module.samples.iter_mut().for_each(|sample| sample.volume = 64);
     }
 
@@ -2629,14 +2699,114 @@ mod tests {
         assert!(!module.samples[1].loop_.is_active());
 
         // The high note makes instruments necessary: their key maps wrap
-        // it down, and do the second sample's transposing.
+        // it down, and do the second sample's transposing, never below the
+        // lowest note.
         assert!(module.use_instruments);
         assert_eq!(module.instruments.len(), 2);
         let keys = &module.instruments[0].keymap;
         assert_eq!((keys[49], keys[83], keys[84], keys[85], keys[96], keys[119]), ((50, 1), (84, 1), (73, 1), (74, 1), (73, 1), (84, 1)));
         let keys = &module.instruments[1].keymap;
-        assert_eq!((keys[11], keys[49], keys[95], keys[96], keys[108]), ((12, 2), (38, 2), (84, 2), (73, 2), (73, 2)));
+        assert_eq!((keys[11], keys[49], keys[95], keys[96], keys[108]), ((12, 2), (50, 2), (84, 2), (73, 2), (73, 2)));
         assert!(!module.instruments[1].volume_envelope.enabled);
+    }
+
+    #[test]
+    fn the_eight_channel_mode_has_its_own_ways() {
+        let cells = vec![
+            (0, 0, [13, 1, 0x07, 0x44]),
+            (0, 1, [13, 1, 0x08, 0x35]),
+            (0, 4, [13, 1, 0x0C, 0x20]),
+            (0, 5, [13, 1, 0, 0]),
+        ];
+        let song = |flags: u8| TestSong {
+            flags,
+            track_volumes: vec![30; 16],
+            master: 20,
+            orders: vec![0],
+            blocks: vec![TestBlock { tracks: 8, rows: 1, cells: cells.clone() }],
+            ..TestSong::default()
+        };
+        // Held four ticks, then dying away by two a tick.
+        let sample = TestSample { data: vec![1; 8], extension: vec![4, 2, 0, 0], ..TestSample::default() };
+        let mut file = TestFile { version: 1, songs: vec![song(FLAG_8_CHANNEL)], samples: vec![sample] };
+        let mut bytes = file.build();
+        let module = load(&bytes).unwrap();
+        // No volumes but Paula's, no tremolo, and no decay.
+        assert_eq!((module.global_volume, module.channel_settings[0].volume), (128, 64));
+        assert_eq!((cell(&module, 0, 0, 0).effect, cell(&module, 0, 0, 1).param), (0, 0x05));
+        assert!(module.med_holds.iter().all(|&(_, decay)| decay == 0));
+        assert_eq!((cell(&module, 0, 0, 4).note, cell(&module, 0, 0, 5).note), (61, 61));
+        // Tracks past the eighth are not read.
+        let mut wide = song(FLAG_8_CHANNEL);
+        wide.blocks[0].tracks = 9;
+        wide.blocks[0].cells.push((0, 8, [13, 1, 0x0C, 0x20]));
+        let sample = TestSample { data: vec![1; 8], ..TestSample::default() };
+        let module = load(&TestFile { version: 1, songs: vec![wide], samples: vec![sample] }.build()).unwrap();
+        assert_eq!((module.channels, cell(&module, 0, 0, 8)), (9, Cell::default()));
+        // The first of Paula's channels left to track 1: track 5 has no
+        // notes then, but its volume counts.
+        let expansion = be32(&bytes, 32) as usize;
+        bytes[expansion + 36] = 1;
+        let module = load(&bytes).unwrap();
+        assert_eq!((cell(&module, 0, 0, 4).note, cell(&module, 0, 0, 5).note), (0, 61));
+        assert_eq!((cell(&module, 0, 0, 4).instrument, cell(&module, 0, 0, 4).param), (1, 20));
+        // On four channels all of it is as it says.
+        file.songs = vec![song(0)];
+        let module = load(&file.build()).unwrap();
+        assert_eq!((module.global_volume, module.channel_settings[0].volume), (40, 30));
+        assert_eq!((cell(&module, 0, 0, 0).effect, cell(&module, 0, 0, 1).param), (7, 0x35));
+    }
+
+    #[test]
+    fn notes_transposed_below_the_lowest_come_up_again() {
+        let played = |transpose: i8, note: u8| {
+            let song = TestSong {
+                orders: vec![0],
+                blocks: vec![TestBlock { tracks: 4, rows: 1, cells: vec![(0, 0, [note, 1, 0, 0])] }],
+                ..TestSong::default()
+            };
+            let sample = TestSample { data: vec![1; 8], transpose, ..TestSample::default() };
+            let module = load(&TestFile { version: 1, songs: vec![song], samples: vec![sample] }.build()).unwrap();
+            module.instruments[0].keymap[cell(&module, 0, 0, 0).note as usize - 1].0 as i32
+        };
+        assert_eq!([13, 12, 1].map(|note| played(-12, note)), [49, 60, 49]);
+        assert_eq!(played(-24, 2), 50);
+        // A glide to one is left out, though not its instrument number.
+        let song = TestSong {
+            orders: vec![0],
+            blocks: vec![TestBlock { tracks: 4, rows: 2, cells: vec![(0, 0, [20, 1, 0, 0]), (1, 0, [5, 1, 3, 9]), (1, 1, [14, 1, 3, 9])] }],
+            ..TestSong::default()
+        };
+        let sample = TestSample { data: vec![1; 8], transpose: -12, ..TestSample::default() };
+        let module = load(&TestFile { version: 1, songs: vec![song], samples: vec![sample] }.build()).unwrap();
+        assert_eq!(cell(&module, 0, 1, 0), Cell { instrument: 1, ..effect_cell(3, 0) });
+        assert_eq!(cell(&module, 0, 1, 1), Cell { instrument: 1, note: 62, ..effect_cell(3, 9) });
+        // Very high ones still find the periods behind the table.
+        assert_eq!(played(-2, 106), 44);
+    }
+
+    #[test]
+    fn triplets_wait_for_thirds_of_the_row() {
+        let cells = vec![(0, 0, [13, 1, 0x0F, 0xF4]), (0, 1, [13, 1, 0x0F, 0xF5]), (0, 2, [13, 1, 0, 0])];
+        let song = TestSong {
+            tempo2: 7,
+            orders: vec![0],
+            blocks: vec![TestBlock { tracks: 4, rows: 1, cells }],
+            ..TestSong::default()
+        };
+        let sample = TestSample { data: vec![100; 60_000], loop_: (0, 30_000), volume: 64, ..TestSample::default() };
+        let module = load(&TestFile { version: 1, songs: vec![song], samples: vec![sample] }.build()).unwrap();
+        let mut player = crate::player::Player::new(crate::song::Song::new(module), 48_000);
+        let mut starts = [None; 3];
+        for tick in 0..7 {
+            player.skip_tick();
+            for (channel, start) in starts.iter_mut().enumerate() {
+                if start.is_none() && player.channel_voice(channel).is_some() {
+                    *start = Some(tick);
+                }
+            }
+        }
+        assert_eq!(starts, [Some(2), Some(4), Some(0)]);
     }
 
     #[test]
