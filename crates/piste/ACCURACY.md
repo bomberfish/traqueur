@@ -599,6 +599,14 @@ track-ticks agree. Pitches mostly did already. What was wrong:
   eighth are not read;
 - a track whose partner has a Paula channel to itself is silent.
 
+Track volumes and the song's own do nothing in this mode, though songs can hold
+them (two of the 30 do). That is OctaMED's way as well as its player's: the
+manual of 2.00 says that they are ignored, 4.00 has the same player library,
+byte for byte, and in 5.04's code only the four-channel player reads them. There
+the other one gives the shared channel 64 for an instrument number and what a
+`0C` command says as it stands. The notes to version 6 offer a volume for each
+channel as new.
+
 On any number of channels:
 
 - a note that its instrument's transpose takes below the lowest comes up by
@@ -608,8 +616,6 @@ On any number of channels:
 
 What remains:
 
-- track volumes and the song's own are not in this player, so piste leaves them
-  out. Two of the 30 songs set them. OctaMED itself was not at hand to ask;
 - notes far above the highest there is a period for: one song reads on from the period table into
   the next finetune's (11 cents off), and one with a sample for each octave,
   far transposed, plays an octave low.
