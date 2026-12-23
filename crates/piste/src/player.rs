@@ -19,6 +19,7 @@ mod polytracker;
 mod protracker;
 mod screamtracker;
 mod screamtracker2;
+mod oktalyzer;
 mod soundfx;
 mod synth;
 mod ultratracker;
@@ -89,6 +90,7 @@ struct MedHold {
 struct Channel {
     med: MedHold,
     soundfx: soundfx::State,
+    oktalyzer: oktalyzer::State,
     /// The cell on the current row and its decoded effect.
     cell: Cell,
     fx: Fx,
@@ -1728,6 +1730,11 @@ impl Player {
         if soundfx::made(module) {
             for channel in 0..self.channels.len() {
                 self.soundfx_tick(module, channel);
+            }
+        }
+        if oktalyzer::made(module) {
+            for channel in 0..self.channels.len() {
+                self.oktalyzer_tick(module, channel);
             }
         }
         self.update_voices(&song);
@@ -3785,6 +3792,10 @@ fn med_counts(clock: MedClock, tempo: f64) -> f64 {
             let number = (tempo * 4.0 / lines as f64).round() as u32;
             // The player runs on every fourth interrupt.
             4.0 * ((1_773_447 / (number * lines).max(1)) as f64 + 1.0)
+        }
+        MedClock::Microseconds => {
+            let number = (tempo / 4.0).round().max(1.0) as u32;
+            (625_000 / number) as f64 * 0.709379
         }
         MedClock::EightChannel => {
             // The tempos the loader names them by, and the mix buffer of each

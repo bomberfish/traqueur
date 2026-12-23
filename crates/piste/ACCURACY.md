@@ -430,6 +430,19 @@ semitones moves from the tick after the one that asks for it, the lowest notes
 go on below ProTracker's, and SoundFX 2.0 (MultiMedia Sound) has commands of its
 own, where it was played by 1.x's.
 
+Oktalyzer was next, read from the replay routine its author wrote
+(`player/oktalyzer.rs`). Its three arpeggios each have an order of their own and
+were played as ProTracker's; its volume slides move on a row's first tick too; a
+jump's place is in decimal; a channel mixed in software has no portamento; and
+the command to release a sample does nothing. Of 55 songs on four channels, 50
+agree on every tick of 45 seconds, three differ on one or two ticks, and two
+begin with a silence that UADE gives up on. Channels mixed in software write no
+periods of their own, and are compared by their spectrum alone.
+
+OctaMED's songs on four channels agree in pitch throughout, but for two: one with
+three ticks off here and there, one a period of 112 where UADE has 113. Three
+differ a little in volume.
+
 What the rest found:
 
 - ticks. Each of these formats now lasts what its player sets the Amiga to,
@@ -454,10 +467,34 @@ Where the two still differ, and piste is left as it is:
 - it runs Ultimate Soundtracker 1.0 to 1.21 songs off the timer at 121 beats
   a minute, where they were played on the screen's 50 Hz. At its tempo, the
   three songs tried are the same throughout;
-- Oktalyzer's three arpeggios are played as ProTracker's one, which is wrong in
-  piste: UADE plays `B05` as five semitones up on every fourth tick;
 - Oktalyzer's and OctaMED's 5-8 channel ticks differ by 0.01% and 0.15%, the
   latter because UADE mixes at the higher of the player's two rates.
+
+### MED before the modules
+
+MED's own files, `MED\x02` (1.12), `MED\x03` (2.00) and `MED\x04` (2.10 to
+3.2), are read into what MED later saved as MMD0 and played by the same code,
+with the differences its players have: in 1.12 and 2.00 command `3` is the
+vibrato MED 3 renumbered `5`; arpeggios run low digit, high digit, note; and
+1.12 times a tick itself, at 625000 / tempo microseconds. The rules come from
+MED's sources (the 1.12 and 2.00 players, 3.00's `modplayer.a`) and from the
+MED 3.00 and 3.21 programs, disassembled.
+
+UADE will not play these files. It was given them as MMD0 modules made from
+them, to set against the originals in piste, period and volume on every tick
+of the first 40 seconds: fifteen songs, two of them of MIDI notes alone. Its
+player is OctaMED's, so arpeggios differ, and it cannot time MED 1.12's ticks,
+which were checked against the source alone. With those two things set as
+OctaMED has them, every period and volume agrees. The old vibrato is in none
+of what was compared, and rests on the sources alone, as do some rarer
+commands.
+
+MMD files are harder to tell. OctaMED's replay routine has an arpeggio's high
+digit first, then the low, then the note; MED 3.21, which saves MMD0 as well, has
+the low digit first. An MMD0 song on four tracks with neither a name nor a text
+is taken for MED's, and any other for OctaMED's. When OctaMED changed the order
+is not known, so its earliest songs may be on the wrong side. UADE plays all of
+them as OctaMED's.
 
 ### StarTrekker
 

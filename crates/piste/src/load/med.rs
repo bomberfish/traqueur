@@ -45,7 +45,7 @@ use std::collections::BTreeMap;
 use crate::load::reader::{LoadError, Pcm, Reader, Result};
 use crate::synth::{Change, Step, Synth};
 use crate::module::{
-    Cell, ChannelSetting, EFFECT_HOLD, EFFECT_PARAMETER_LOW, EFFECT_RETUNE, EFFECT_SYNTH_JUMP, EFFECT_TEMPO, FirstTick, Format, Instrument, Loop,
+    Arpeggio, Cell, ChannelSetting, EFFECT_HOLD, EFFECT_PARAMETER_LOW, EFFECT_RETUNE, EFFECT_SYNTH_JUMP, EFFECT_TEMPO, FirstTick, Format, Instrument, Loop,
     LoopKind, MedClock, Module, NOTE_CUT, NOTE_MAX,
     NOTE_MIN, ORDER_END, ORDER_SKIP, Pattern, Sample, VolCmd,
 };
@@ -1942,6 +1942,8 @@ fn volume_command(entry: &Entry) -> (VolCmd, u8) {
 pub fn load(data: &[u8]) -> Result<Module> {
     let version = match data.get(..4) {
         Some([b'M', b'M', b'D', version @ b'0'..=b'3']) => version - b'0',
+        // MED's own files, before the modules.
+        Some([b'M', b'E', b'D', 2..=4]) => return super::medold::load(data),
         _ => return Err(LoadError::NotThisFormat),
     };
     if data.len() < HEADER_SIZE {
@@ -1991,6 +1993,11 @@ pub fn load(data: &[u8]) -> Result<Module> {
         _ => "OctaMED Soundstudio (MMD3)",
     }
     .to_string();
+    // MED played an arpeggio's low digit first, up to 3.21 at least, which
+    // saves MMD0 too. OctaMED 5's replay routine has the high one first. A
+    // name or a text for the song is taken for a sign of OctaMED.
+    let by_med = version == 0 && channels <= 4 && expansion.song_name == 0 && expansion.info == 0;
+    module.arpeggio = if by_med { Arpeggio::Med } else { Arpeggio::OctaMed };
     module.channels = channels;
     // MED's own ways: its vibrato runs on every tick, its envelopes rest
     // on a row's first, and periods stop at what the hardware (or the
@@ -2478,6 +2485,8 @@ mod tests {
         assert_eq!(module.format, Format::Mod);
         assert_eq!((module.type_name.as_str(), module.format_name.as_str()), ("med", "OctaMED (MMD0)"));
         assert_eq!(module.tracker, "MED v2 (MMD0)");
+        // The song has a name.
+        assert_eq!(module.arpeggio, Arpeggio::OctaMed);
         assert_eq!((module.title.as_str(), module.message.as_str()), ("a title", "a note\nabout it"));
         assert_eq!(module.channels, 4);
         assert_eq!(module.orders, [0, 1, 0]);
@@ -2575,6 +2584,7 @@ mod tests {
     fn loads_an_mmd1_file() {
         let module = load(&mmd1().build()).unwrap();
         assert_eq!((module.format_name.as_str(), module.tracker.as_str()), ("OctaMED (MMD1)", "OctaMED v4 (MMD1)"));
+        assert_eq!(module.arpeggio, Arpeggio::OctaMed);
         assert_eq!(module.orders, [1, 0]);
         // 60 beats of 8 lines are 120 of ProTracker's beats of 4.
         assert_eq!((module.initial_speed, module.initial_tempo), (6, 120));
@@ -2952,7 +2962,7 @@ mod tests {
         assert_eq!(load(&[]).unwrap_err(), LoadError::NotThisFormat);
         assert_eq!(load(&[0; 4000]).unwrap_err(), LoadError::NotThisFormat);
         assert_eq!(load(b"MMD4 and so on, for more than a header's worth of bytes...").unwrap_err(), LoadError::NotThisFormat);
-        assert_eq!(load(b"MED\x04 is an older format").unwrap_err(), LoadError::NotThisFormat);
+        assert_eq!(load(b"MED\x05 was never written").unwrap_err(), LoadError::NotThisFormat);
         let mut seed = 1u32;
         let mut noise: Vec<u8> = (0..4000)
             .map(|_| {

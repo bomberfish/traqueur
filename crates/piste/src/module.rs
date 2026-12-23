@@ -458,6 +458,11 @@ pub enum Arpeggio {
     /// As `Held`, in the order second, base, first (DigiBooster,
     /// DigiBooster Pro).
     HeldFromSecond,
+    /// Passing transpositions, as the family's, but from the first tick on:
+    /// first, second, base (OctaMED).
+    OctaMed,
+    /// As `OctaMed`, but second, first, base (MED).
+    Med,
 }
 
 /// How a vibrato moves under Impulse Tracker's effects, in a format that
@@ -829,6 +834,15 @@ pub const EFFECT_SOUNDFX_STEP_UP: u8 = 54;
 /// ticks (the low digit).
 pub const EFFECT_SOUNDFX_SWING: u8 = 55;
 
+/// MED's old vibrato, command `3` before MED 3 and `5` since: on a row's
+/// first three ticks the period is the parameter less, then the note's own.
+pub const EFFECT_MED_VIBRATO: u8 = 56;
+
+/// The first of Oktalyzer's commands that move a note by semitones, its `a`,
+/// `b`, `c` (arpeggios), `d`, `u` (slides), `l` and `h` (the same, once);
+/// then the seven again as a channel mixed in software has them.
+pub const EFFECT_OKTALYZER: u8 = 57;
+
 /// What OctaMED's tempo counts, which says how its player times a tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MedClock {
@@ -840,6 +854,9 @@ pub enum MedClock {
     /// The five to eight channel mode: ten tempos, a tick being one buffer of
     /// the mix.
     EightChannel,
+    /// MED 1.12's: a tick is 625000 / tempo microseconds, and the module's
+    /// tempo is four times the song's.
+    Microseconds,
 }
 
 #[derive(Clone, Debug)]

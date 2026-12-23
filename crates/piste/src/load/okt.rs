@@ -11,7 +11,7 @@
 
 use crate::load::amigakit::{Cursor, Event, Fx, clip_loop, text, to_volume_column, vol};
 use crate::load::reader::{LoadError, Pcm, Result};
-use crate::module::{ChannelSetting, Format, Loop, LoopKind, Module, NOTE_OFF, ORDER_END, ORDER_SKIP, Pattern, Sample};
+use crate::module::{ChannelSetting, Format, Loop, LoopKind, Module, ORDER_END, ORDER_SKIP, Pattern, Sample};
 
 /// Sample slots in the file; samples usable on both kinds of channel may
 /// get a second, unlooped copy this far above their own number.
@@ -59,18 +59,9 @@ fn read_headers(mut chunk: Cursor) -> Vec<Header> {
     headers
 }
 
-/// Turns a downward arpeggio offset into the upward one an octave away.
-fn invert_arpeggio(param: u8) -> u8 {
-    match param & 0x0F {
-        0 => 0,
-        param @ 1..=0x0C => 0x0C - param,
-        param => 0x18 - param,
-    }
-}
-
 /// Reads one pattern body. `paired[channel]` is 1 for the first channel of
 /// a mixed pair, -1 for the second and 0 for a hardware channel.
-fn read_pattern(mut chunk: Cursor, channels: usize, paired: &[i8; 8], headers: &mut [Header]) -> (usize, Vec<Event>) {
+fn read_pattern(mut chunk: Cursor, channels: usize, paired: &[i8; 8], headers: &mut [Header], length: usize) -> (usize, Vec<Event>) {
     if !chunk.can_read(2) {
         return (64, vec![Event::default(); 64 * channels]);
     }
@@ -111,26 +102,26 @@ fn read_pattern(mut chunk: Cursor, channels: usize, paired: &[i8; 8], headers: &
             }
 
             match effect {
-                // The file's "down" and "up" are in periods.
-                1 if param != 0 => m.set_fx(Fx::PortaUp, param),
-                2 if param != 0 => m.set_fx(Fx::PortaDown, param),
-                // Arpeggios: down-base-up, base-up-base-down, up-up-base.
-                10 if param != 0 => m.set_fx(Fx::Arpeggio, (param & 0x0F) | invert_arpeggio(param >> 4) << 4),
-                11 if param != 0 => m.set_fx(Fx::Arpeggio, (param & 0xF0) | invert_arpeggio(param & 0x0F)),
-                12 if param != 0 => m.set_fx(Fx::Arpeggio, param),
-                // Slides by whole notes, every tick or once.
-                13 if param != 0 => m.set_fx(Fx::NoteSlideDown, 0x10 | param.min(0x0F)),
-                30 if param != 0 => m.set_fx(Fx::NoteSlideUp, 0x10 | param.min(0x0F)),
-                21 if param != 0 => m.set_fx(Fx::NoteSlideDown, 0x50 | param.min(0x0F)),
-                17 if param != 0 => m.set_fx(Fx::NoteSlideUp, 0x50 | param.min(0x0F)),
+                // The file's "down" and "up" are in periods, and not for
+                // mixed channels.
+                1 if param != 0 && !mixed => m.set_fx(Fx::PortaUp, param),
+                2 if param != 0 && !mixed => m.set_fx(Fx::PortaDown, param),
+                10 | 11 | 12 | 13 | 30 | 21 | 17 => {
+                    let command = [10, 11, 12, 13, 30, 21, 17].iter().position(|&of| of == effect).unwrap_or(0) as u8;
+                    m.set_fx(Fx::Oktalyzer(if mixed { command + 7 } else { command }), param);
+                }
                 // The Amiga's filter.
                 15 => m.set_fx(Fx::ModEx, (param != 0) as u8),
-                25 => m.set_fx(Fx::Jump, param),
-                27 => {
-                    m.note = NOTE_OFF;
-                    m.instrument = 0;
+                // In decimal; a place past the end is not gone to.
+                25 => {
+                    let to = (param >> 4) as usize * 10 + (param & 0x0F) as usize;
+                    if to < length {
+                        m.set_fx(Fx::Jump, to as u8);
+                    }
                 }
-                28 if param < 0x20 => m.set_fx(Fx::Speed, param),
+                // (27, the release of a sample, does nothing in the
+                // tracker's own replay routine.)
+                28 if param & 0x0F != 0 => m.set_fx(Fx::Speed, param & 0x0F),
                 31 => {
                     // Volume: permanent on mixed channels, as usual on
                     // hardware ones.
@@ -256,7 +247,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
 
     let mut patterns = Vec::with_capacity(pattern_chunks.len());
     for chunk in &pattern_chunks {
-        let (rows, events) = read_pattern(*chunk, channels, &paired, &mut headers);
+        let (rows, events) = read_pattern(*chunk, channels, &paired, &mut headers, order_count);
         patterns.push(Pattern { rows, cells: events.into_iter().map(|event| event.to_it(false)).collect() });
     }
 
@@ -300,15 +291,12 @@ pub fn load(data: &[u8]) -> Result<Module> {
     module.samples = samples;
     module.initial_speed = speed;
     module.initial_tempo = 125;
-    // Slides stop at the edge of the Amiga's range (as near as the player's
-    // limits for this family come to it).
-    module.amiga_limits = true;
+    // Slides stop at the lowest and the highest note.
+    module.period_limits = Some((113 * 4, 856 * 4));
     module.pitch = crate::module::Pitch::ProTracker;
-    // Portamentos slide on every tick of a row, the first included.
+    // Slides run on every tick of a row, the first included.
     module.fast_portamentos = true;
-    // A note slide steps on the first tick, and on every tick after only
-    // at speed 1 (`D`, `U`; `L` and `H` step once).
-    module.note_slides_on_first_tick = true;
+    module.fast_volume_slides = true;
     Ok(module)
 }
 
@@ -344,7 +332,7 @@ mod tests {
         let mut cells = [[0u8; 4]; 10];
         cells[0] = [1, 0, 31, 0x20]; // note on the paired channel, volume 32
         cells[2] = [13, 0, 28, 5]; // note on a hardware channel, speed 5
-        cells[5 + 3] = [0, 0, 27, 0]; // release
+        cells[5 + 3] = [0, 0, 27, 0]; // release, which does nothing
         cells[5 + 4] = [0, 0, 1, 7];
         cells[5 + 2] = [0, 0, 21, 3]; // a note slide down, once
         body.extend(cells.iter().flatten());
@@ -357,7 +345,7 @@ mod tests {
     fn loads_a_tiny_file() {
         let module = load(&tiny()).unwrap();
         assert_eq!((module.format, module.type_name.as_str()), (Format::It, "okt"));
-        assert!(module.fast_portamentos && module.note_slides_on_first_tick);
+        assert!(module.fast_portamentos);
         assert_eq!(module.channels, 5);
         assert_eq!(module.channel_settings.iter().map(|setting| setting.pan).collect::<Vec<_>>(), [64, 64, 192, 192, 64]);
         assert_eq!(module.orders, [0, 0]);
@@ -374,10 +362,10 @@ mod tests {
         assert_eq!((pattern.cells[1].effect, pattern.cells[1].param), (13, 0x20));
         let cell = pattern.cells[2];
         assert_eq!((cell.note, cell.instrument, cell.effect, cell.param), (61, 1, 1, 5));
-        assert_eq!(pattern.cells[5 + 3].note, NOTE_OFF);
+        assert_eq!(pattern.cells[5 + 3], crate::module::Cell::default());
         assert_eq!((pattern.cells[5 + 4].effect, pattern.cells[5 + 4].param), (6, 7));
         let slide = pattern.cells[5 + 2];
-        assert_eq!((slide.effect, slide.param), (crate::module::EFFECT_NOTE_SLIDE_DOWN, 0x53));
+        assert_eq!((slide.effect, slide.param), (crate::module::EFFECT_OKTALYZER + 5, 3));
 
         assert_eq!(module.samples.len(), 37);
         let sample = &module.samples[0];

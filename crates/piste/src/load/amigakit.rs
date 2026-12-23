@@ -288,8 +288,9 @@ pub(crate) enum Fx {
     Macro,
     /// Unused by any format here, but a slot some formats' tables name.
     Dummy,
-    NoteSlideUp,
-    NoteSlideDown,
+    /// Oktalyzer: one of its own commands, by number (see
+    /// [`EFFECT_OKTALYZER`](crate::module::EFFECT_OKTALYZER)).
+    Oktalyzer(u8),
     /// DigiBooster Pro: echo on or off.
     Echo,
     /// Digi Booster: play the sample backwards.
@@ -314,8 +315,7 @@ impl Fx {
             Fx::Macro => 16,
             Fx::PanSlide => 18,
             Fx::Panning => 19,
-            Fx::NoteSlideUp => 21,
-            Fx::NoteSlideDown => 23,
+            Fx::Oktalyzer(_) => 43,
             Fx::PortaUp => 24,
             Fx::PortaDown => 28,
             Fx::VolumeSlide => 31,
@@ -602,8 +602,7 @@ impl Event {
             Fx::GlobalVolSlide => 23,
             Fx::Panning => 24,
             Fx::Panbrello => 25,
-            Fx::NoteSlideUp => crate::module::EFFECT_NOTE_SLIDE_UP,
-            Fx::NoteSlideDown => crate::module::EFFECT_NOTE_SLIDE_DOWN,
+            Fx::Oktalyzer(command) => crate::module::EFFECT_OKTALYZER + command,
             Fx::KeyOff => crate::module::EFFECT_KEY_OFF,
             Fx::Reverse => crate::module::EFFECT_REVERSE_SAMPLE,
             Fx::Echo => crate::module::EFFECT_ECHO_SWITCH,
