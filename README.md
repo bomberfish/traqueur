@@ -41,14 +41,15 @@ crates. On Linux the usual GPUI packages are needed (Vulkan, a font
 stack, ALSA headers for audio).
 
 Exporting the oscilloscopes as a video needs an `ffmpeg` executable at
-run time, not to build: the one set under settings, else one next to
-traqueur, else the first on the `PATH`. Without one the export is not
-offered. The best encoder it has is used: VideoToolbox on macOS, NVENC,
-Quick Sync or VA-API elsewhere, else OpenH264 or x264. The panel that
-comes up has the format, codec, size, frame rate and quality, and where
-the encoder can be hurried, a "fast" setting: on an M4 Pro it makes H.264
-at 1080p about twice as fast, with x264 in place of Apple's encoder, which
-does about 230 frames a second whatever it is given.
+run time, not to build: the one chosen in the export panel, else one next
+to traqueur, else the first on the `PATH`. The panel has the format (MP4,
+MOV, MKV or WebM), the codec (H.264, HEVC, VP8, VP9, AV1 or ProRes), the
+size from 480p to 2160p in 4:3, 16:9 or 9:16, the frame rate and the
+quality, which can be a constant or variable bit rate or a rate factor of
+your own. Encoding is done by the graphics chip where one does the codec
+(VideoToolbox on macOS; NVENC, Quick Sync, AMF or VA-API elsewhere, each
+tried out first), or in software, with x264's presets from `ultrafast` to
+`veryslow` and the nearest to them for the other encoders.
 
 ### In a browser
 
@@ -72,7 +73,7 @@ storage, the playlist is not brought back after a reload, and revealing
 files and copying paths are not there.
 
 Exports are downloads. WAV and FLAC are made by the app itself; AAC, Opus
-and the videos' H.264 and HEVC by the browser's own encoders (WebCodecs),
+and the videos' H.264, HEVC, VP9 and AV1 by the browser's own encoders (WebCodecs),
 so what is offered depends on the browser, and there is no MP3 or Vorbis.
 One file per channel comes as a `.zip`.
 
@@ -276,10 +277,14 @@ ffmpeg = ""              # the ffmpeg to use; empty looks next to traqueur, then
 width = 1920
 height = 1080
 fps = 60
-format = "mp4"           # mp4, mov, mkv (prores goes in .mov where this says mp4)
-codec = "h264"           # h264, hevc, prores
-quality = "standard"     # low, standard, high
-fast = false             # encode sooner, for larger files and more work for the processor
+format = "mp4"           # mp4, mov, mkv, webm (another where that cannot hold the codec)
+codec = "h264"           # h264, hevc, vp8, vp9, av1, prores
+hardware = true          # encode on the graphics chip where it can
+preset = "medium"        # in software: ultrafast, superfast, veryfast, faster, fast, medium, slow, slower, veryslow
+quality = "standard"     # low, standard, high, custom
+rate = "vbr"             # custom quality: cbr, vbr (at kbps) or crf (at crf)
+kbps = 10000             # 250 to 100000
+crf = 20                 # 0 (best) to 51, or 63 for vp8, vp9 and av1
 
 [colors]                 # override single colours of the current theme
 accent = "#ff8800"
@@ -361,8 +366,8 @@ sRGB).
 
 `cargo run --release --example probe -- song.mod` measures how fast
 `piste` renders a file; `cargo run --release --example video -- song.mod
-out.mp4 [h264|hevc|prores] [WxH] [fps]` exports a video without the app
-(`FAST=1` for the quick settings),
+out.mp4 [h264|hevc|vp8|vp9|av1|prores] [WxH] [fps]` exports a video without
+the app (its options are listed at the top of `examples/video.rs`),
 and `--example export -- song.mod folder [format] [split]` the sound.
 
 ## Licence

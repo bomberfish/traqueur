@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
 use super::bit_rate;
-use crate::config::{VideoCodec, VideoConfig, VideoFormat, VideoQuality};
+use crate::config::{VideoCodec, VideoConfig, VideoFormat, VideoPreset, VideoQuality, VideoRate};
 
 const EXECUTABLE: &str = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
 
@@ -116,46 +116,197 @@ fn codec_id(codec: VideoCodec) -> &'static str {
     match codec {
         VideoCodec::H264 => "h264",
         VideoCodec::Hevc => "hevc",
+        VideoCodec::Vp8 => "vp8",
+        VideoCodec::Vp9 => "vp9",
+        VideoCodec::Av1 => "av1",
         VideoCodec::Prores => "prores",
     }
 }
 
-/// The encoders to try for `codec`, best first, of those `listed`: the
-/// platform's hardware encoders (VideoToolbox on macOS; NVENC, Quick Sync
-/// or VA-API elsewhere), then the software ones that may ship in an LGPL
-/// build (OpenH264) before those that may not (x264, x265), then any other
-/// encoder for the codec. A `fast` export on macOS has x264 first: at its
-/// quicker settings it outruns Apple's encoder, which does some 230 frames
-/// of 1080p a second.
-pub fn candidates(codec: VideoCodec, fast: bool, listed: &[Listed]) -> Vec<String> {
-    let preferred: &[&str] = match (codec, cfg!(target_os = "macos")) {
-        (VideoCodec::H264, true) if fast => &["libx264", "h264_videotoolbox", "libopenh264"],
-        (VideoCodec::H264, true) => &["h264_videotoolbox", "libopenh264", "libx264"],
-        (VideoCodec::H264, false) => &["h264_nvenc", "h264_qsv", "h264_vaapi", "libopenh264", "libx264"],
-        (VideoCodec::Hevc, true) => &["hevc_videotoolbox", "libx265"],
-        (VideoCodec::Hevc, false) => &["hevc_nvenc", "hevc_qsv", "hevc_vaapi", "libx265"],
-        (VideoCodec::Prores, true) => &["prores_videotoolbox", "prores_ks", "prores"],
-        (VideoCodec::Prores, false) => &["prores_ks", "prores"],
+/// What a hardware encoder's name ends with, best first: Apple's
+/// VideoToolbox, NVIDIA's NVENC, Intel's Quick Sync, AMD's AMF, Linux's
+/// VA-API, and V4L2 as small boards have.
+const HARDWARE: &[&str] = &["_videotoolbox", "_nvenc", "_qsv", "_amf", "_vaapi", "_v4l2m2m"];
+
+fn is_hardware(encoder: &str) -> bool {
+    HARDWARE.iter().any(|kind| encoder.ends_with(kind))
+}
+
+/// The hardware encoders among those `ffmpeg` has that work on this
+/// machine, asked once per executable. A build lists what it was made with,
+/// whatever the machine has, so each is given a few frames to encode.
+pub fn hardware(ffmpeg: &Path) -> Vec<String> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Vec<String>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(working) = cache.lock().ok().and_then(|cache| cache.get(ffmpeg).cloned()) {
+        return working;
+    }
+    let ours = VideoCodec::ALL.map(codec_id);
+    let listed: Vec<Listed> = encoders(ffmpeg)
+        .into_iter()
+        .filter(|encoder| encoder.video && is_hardware(&encoder.name) && ours.contains(&encoder.codec.as_str()))
+        .collect();
+    let working: Vec<String> = std::thread::scope(|scope| {
+        let trials: Vec<_> = listed.iter().map(|encoder| scope.spawn(|| works(ffmpeg, &encoder.name))).collect();
+        let worked: Vec<bool> = trials.into_iter().map(|trial| trial.join().unwrap_or(false)).collect();
+        listed.iter().zip(worked).filter(|(_, worked)| *worked).map(|(encoder, _)| encoder.name.clone()).collect()
+    });
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(ffmpeg.to_path_buf(), working.clone());
+    }
+    working
+}
+
+/// Whether `encoder` gets through a few frames.
+fn works(ffmpeg: &Path, encoder: &str) -> bool {
+    let mut args: Vec<String> = ["-hide_banner", "-v", "error"].map(String::from).to_vec();
+    args.extend(input_args(encoder));
+    args.extend(["-f", "lavfi", "-i", "color=gray:s=640x480:r=30", "-frames:v", "8", "-vf"].map(String::from));
+    args.extend([filter(encoder), "-c:v".into(), encoder.into(), "-b:v".into(), "1M".into()]);
+    args.extend(["-f", "null", "-"].map(String::from));
+    run(ffmpeg, &args.iter().map(String::as_str).collect::<Vec<_>>()).is_some()
+}
+
+/// The encoders to try for `codec`, best first: with `on_chip`, those of
+/// the `hardware` that `works`; then the ones in software `listed`.
+pub fn candidates(codec: VideoCodec, on_chip: bool, listed: &[Listed], works: &[String]) -> Vec<String> {
+    let id = codec_id(codec);
+    let mut chosen = Vec::new();
+    if on_chip {
+        for kind in HARDWARE {
+            let name = format!("{id}{kind}");
+            if works.contains(&name) {
+                chosen.push(name);
+            }
+        }
+    }
+    let preferred: &[&str] = match codec {
+        VideoCodec::H264 => &["libx264", "libopenh264"],
+        VideoCodec::Hevc => &["libx265"],
+        VideoCodec::Vp8 => &["libvpx"],
+        VideoCodec::Vp9 => &["libvpx-vp9"],
+        VideoCodec::Av1 => &["libsvtav1", "libaom-av1", "librav1e"],
+        VideoCodec::Prores => &["prores_ks", "prores"],
     };
-    let has = |name: &str| listed.iter().any(|encoder| encoder.name == name);
-    let mut chosen: Vec<String> = preferred.iter().filter(|name| has(name)).map(|name| name.to_string()).collect();
+    let has = |name: &&&str| listed.iter().any(|encoder| encoder.name == **name);
+    chosen.extend(preferred.iter().filter(has).map(|name| name.to_string()));
     for encoder in listed {
-        // Apple's hardware encoders are no use elsewhere.
-        let foreign = !cfg!(target_os = "macos") && encoder.name.ends_with("_videotoolbox");
-        if encoder.video && encoder.codec == codec_id(codec) && !foreign && !chosen.contains(&encoder.name) {
+        // (Those for a graphics chip through Vulkan or Windows' Media
+        // Foundation want a way of their own, and x264's other one is RGB.)
+        let odd = is_hardware(&encoder.name)
+            || ["_vulkan", "_mf", "_omx", "rgb"].iter().any(|kind| encoder.name.ends_with(kind));
+        if encoder.video && encoder.codec == id && !odd && !chosen.contains(&encoder.name) {
             chosen.push(encoder.name.clone());
         }
     }
     chosen
 }
 
-/// Whether asking for a `fast` export would change anything.
-pub fn fast_helps(options: &VideoConfig, listed: &[Listed]) -> bool {
-    let first = |fast: bool| {
-        let encoder = candidates(options.codec, fast, listed).into_iter().next()?;
-        Some(encoder_args(&encoder, &VideoConfig { fast, ..options.clone() }))
+/// Whether a graphics chip here encodes the codec.
+pub fn on_chip(codec: VideoCodec, works: &[String]) -> bool {
+    !candidates(codec, true, &[], works).is_empty()
+}
+
+/// Whether the encoder can be told how long to take.
+pub fn has_presets(encoder: &str) -> bool {
+    preset_args(encoder, VideoPreset::Medium).is_some()
+}
+
+/// The arguments for a preset, matched to x264's by how the encoders do
+/// for speed.
+fn preset_args(encoder: &str, preset: VideoPreset) -> Option<Vec<String>> {
+    let of = |numbers: [i32; 9]| numbers[preset as usize].to_string();
+    let args: Vec<String> = match encoder {
+        "libx264" | "libx265" => vec!["-preset".into(), preset.label().into()],
+        "libvpx" | "libvpx-vp9" => {
+            // The two quickest are the encoder's settings for live pictures.
+            let live = matches!(preset, VideoPreset::UltraFast | VideoPreset::SuperFast);
+            let deadline = if live { "realtime" } else { "good" };
+            vec!["-deadline".into(), deadline.into(), "-cpu-used".into(), of([8, 6, 5, 4, 3, 2, 1, 0, 0])]
+        }
+        "libsvtav1" => vec!["-preset".into(), of([12, 11, 10, 9, 8, 7, 5, 4, 2])],
+        "libaom-av1" => vec!["-cpu-used".into(), of([8, 7, 6, 6, 5, 4, 3, 2, 1])],
+        "librav1e" => vec!["-speed".into(), of([10, 9, 8, 7, 6, 5, 4, 3, 2])],
+        _ => return None,
     };
-    first(true) != first(false)
+    Some(args)
+}
+
+/// The arguments that hold the encoder to a bit rate or a quality.
+fn rate_args(encoder: &str, options: &VideoConfig) -> Vec<String> {
+    let rate = bit_rate(options);
+    let quality = options.quality();
+    // The rate factors of the ready-made qualities, for the encoders that
+    // have one. The others go by bit rate.
+    let factor = match (options.codec, quality) {
+        (_, VideoQuality::Custom) => (options.rate == VideoRate::Crf).then(|| options.crf()),
+        _ if is_hardware(encoder) => None,
+        (codec, _) => {
+            let [low, standard, high] = match codec {
+                VideoCodec::H264 | VideoCodec::Prores => [26, 20, 16],
+                VideoCodec::Hevc => [30, 25, 21],
+                VideoCodec::Vp8 => [24, 16, 8],
+                VideoCodec::Vp9 => [38, 31, 24],
+                VideoCodec::Av1 => [40, 32, 24],
+            };
+            Some(match quality {
+                VideoQuality::Low => low,
+                VideoQuality::High => high,
+                _ => standard,
+            })
+        }
+    };
+    let constant = quality == VideoQuality::Custom && options.rate == VideoRate::Cbr;
+    let k = |rate: u64| format!("{rate}k");
+    let args: Vec<(&str, String)> = if let Some(crf) = factor {
+        match encoder {
+            "libx264" | "libx265" | "libsvtav1" => vec![("-crf", crf.to_string())],
+            // (libvpx stays under the bit rate as well; for VP8 it has to
+            // have one.)
+            "libvpx" => vec![("-crf", crf.to_string()), ("-b:v", k(super::roomy_rate(options)))],
+            "libvpx-vp9" | "libaom-av1" => vec![("-crf", crf.to_string()), ("-b:v", "0".into())],
+            "librav1e" => vec![("-qp", (crf * 4).to_string())],
+            // Apple's scale is from 1 to 100, the best.
+            name if name.ends_with("_videotoolbox") => vec![("-q:v", (100 - crf * 7 / 4).max(1).to_string())],
+            name if name.ends_with("_nvenc") => {
+                vec![("-rc", "vbr".into()), ("-cq", crf.max(1).to_string()), ("-b:v", "0".into())]
+            }
+            name if name.ends_with("_qsv") => vec![("-global_quality", crf.max(1).to_string())],
+            name if name.ends_with("_amf") => {
+                vec![("-rc", "cqp".into()), ("-qp_i", crf.to_string()), ("-qp_p", crf.to_string())]
+            }
+            name if name.ends_with("_vaapi") => {
+                // (VA-API counts to 255 for the newer codecs.)
+                let wide = matches!(options.codec, VideoCodec::Vp9 | VideoCodec::Av1);
+                vec![("-rc_mode", "CQP".into()), ("-global_quality", (if wide { crf * 4 } else { crf }).max(1).to_string())]
+            }
+            _ => vec![("-b:v", k(super::roomy_rate(options)))],
+        }
+    } else if constant {
+        let mut args = vec![("-b:v", k(rate)), ("-minrate", k(rate)), ("-maxrate", k(rate)), ("-bufsize", k(rate * 2))];
+        match encoder {
+            "libx264" => args.push(("-x264-params", "nal-hrd=cbr".into())),
+            "libsvtav1" => args = vec![("-b:v", k(rate)), ("-svtav1-params", "rc=2:pred-struct=1".into())],
+            name if name.ends_with("_videotoolbox") => args = vec![("-b:v", k(rate)), ("-constant_bit_rate", "1".into())],
+            name if name.ends_with("_nvenc") || name.ends_with("_amf") => args.push(("-rc", "cbr".into())),
+            name if name.ends_with("_vaapi") => args.push(("-rc_mode", "CBR".into())),
+            _ => {}
+        }
+        args
+    } else {
+        match encoder {
+            "libsvtav1" => vec![("-b:v", k(rate))],
+            name if name.ends_with("_videotoolbox") => vec![("-b:v", k(rate))],
+            name => {
+                let mut args = vec![("-b:v", k(rate)), ("-maxrate", k(rate * 2)), ("-bufsize", k(rate * 4))];
+                if name.ends_with("_nvenc") {
+                    args.push(("-rc", "vbr".into()));
+                }
+                args
+            }
+        }
+    };
+    args.into_iter().flat_map(|(name, value)| [name.to_string(), value]).collect()
 }
 
 /// Arguments placed before the inputs, for `encoder`.
@@ -183,41 +334,31 @@ pub fn filter(encoder: &str) -> String {
 
 /// Encoder options for `encoder` making `options`.
 pub fn encoder_args(encoder: &str, options: &VideoConfig) -> Vec<String> {
-    let rate = bit_rate(options);
     let strings = |args: &[&str]| args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
     let mut args = strings(&["-c:v", encoder]);
-    let prores_profile = match options.quality {
-        VideoQuality::Low => "1",
-        VideoQuality::Standard => "2",
-        VideoQuality::High => "3",
-    };
-    match encoder {
-        "prores_videotoolbox" | "prores_ks" | "prores" | "prores_aw" => {
-            args.extend(strings(&["-profile:v", prores_profile, "-vendor", "apl0"]));
+    if options.codec == VideoCodec::Prores {
+        let profile = match options.quality() {
+            VideoQuality::Low => "1",
+            VideoQuality::Standard | VideoQuality::Custom => "2",
+            VideoQuality::High => "3",
+        };
+        args.extend(strings(&["-profile:v", profile, "-vendor", "apl0"]));
+    } else {
+        args.extend(preset_args(encoder, options.preset).unwrap_or_default());
+        if encoder.ends_with("_nvenc") {
+            args.extend(strings(&["-preset", "p5"]));
         }
-        "libx264" | "libx265" => {
-            let crf = match (encoder, options.quality) {
-                ("libx264", VideoQuality::Low) => "26",
-                ("libx264", VideoQuality::Standard) => "20",
-                ("libx264", VideoQuality::High) => "16",
-                (_, VideoQuality::Low) => "30",
-                (_, VideoQuality::Standard) => "25",
-                (_, VideoQuality::High) => "21",
-            };
-            // On thin lines over a flat background "superfast" is as good as
-            // the slower ones; it only spends more bits.
-            let preset = if options.fast { "superfast" } else { "medium" };
-            args.extend(strings(&["-preset", preset, "-crf", crf]));
+        args.extend(rate_args(encoder, options));
+        if matches!(encoder, "libvpx-vp9" | "libaom-av1") {
+            // Rows at once, or they keep to a core or two.
+            args.extend(strings(&["-row-mt", "1"]));
         }
-        name if name.ends_with("_nvenc") => {
-            args.extend(strings(&["-preset", if options.fast { "p1" } else { "p5" }, "-rc", "vbr"]));
-            args.extend(["-b:v".into(), format!("{rate}k"), "-maxrate".into(), format!("{}k", rate * 2)]);
-        }
-        name => {
-            args.extend(["-b:v".into(), format!("{rate}k")]);
-            if options.fast && name.ends_with("_qsv") {
-                args.extend(strings(&["-preset", "veryfast"]));
-            }
+        if encoder.starts_with("libvpx") {
+            // VP8's threads spin while they wait for each other: on a busy
+            // machine more than two are many times slower.
+            let cores = std::thread::available_parallelism().map_or(4, |cores| cores.get());
+            let most = if encoder == "libvpx" { 2 } else { 16 };
+            args.extend(["-threads".into(), cores.min(most).to_string()]);
         }
     }
     if options.codec != VideoCodec::Prores {
@@ -241,10 +382,14 @@ pub fn encoder_args(encoder: &str, options: &VideoConfig) -> Vec<String> {
     args
 }
 
-/// The AAC encoder to use of those `listed`: Apple's AudioToolbox where
-/// there is one, else FFmpeg's own.
-pub fn audio_encoder(listed: &[Listed]) -> &'static str {
+/// The encoder for the sound, of those `listed`: AAC with Apple's
+/// AudioToolbox where there is one, else FFmpeg's own; and what WebM takes,
+/// Opus or else Vorbis.
+pub fn audio_encoder(format: VideoFormat, listed: &[Listed]) -> &'static str {
     let has = |name: &str| listed.iter().any(|encoder| !encoder.video && encoder.name == name);
+    if format == VideoFormat::WebM {
+        return if has("libopus") || !has("libvorbis") { "libopus" } else { "libvorbis" };
+    }
     if cfg!(target_os = "macos") && has("aac_at") { "aac_at" } else { "aac" }
 }
 
@@ -275,35 +420,55 @@ mod tests {
         assert_eq!(listed[6], Listed { name: "prores".into(), codec: "prores".into(), video: true });
         assert_eq!(listed[9], Listed { name: "aac_at".into(), codec: "aac".into(), video: false });
         let aac = if cfg!(target_os = "macos") { "aac_at" } else { "aac" };
-        assert_eq!(audio_encoder(&listed), aac);
-        assert_eq!(audio_encoder(&listed[..9]), "aac");
+        assert_eq!(audio_encoder(VideoFormat::Mp4, &listed), aac);
+        assert_eq!(audio_encoder(VideoFormat::Mkv, &listed[..9]), "aac");
+        assert_eq!(audio_encoder(VideoFormat::WebM, &listed), "libopus");
     }
 
     #[test]
-    fn hardware_first_then_openh264_then_x264_then_the_rest() {
+    fn hardware_is_tried_first_where_it_works_and_only_if_wanted() {
         let listed = parse_encoders(LISTING);
-        let h264 = candidates(VideoCodec::H264, false, &listed);
-        if cfg!(target_os = "macos") {
-            assert_eq!(h264, ["h264_videotoolbox", "libopenh264", "libx264", "h264_nvenc", "h264_v4l2m2m"]);
-            assert_eq!(candidates(VideoCodec::Prores, false, &listed), ["prores_ks", "prores"]);
-            assert_eq!(candidates(VideoCodec::H264, true, &listed)[0], "libx264");
-        } else {
-            assert_eq!(h264, ["h264_nvenc", "libopenh264", "libx264", "h264_v4l2m2m"]);
-        }
-        assert!(candidates(VideoCodec::Hevc, false, &[]).is_empty());
+        let works = ["h264_nvenc".to_string(), "hevc_nvenc".into()];
+        assert_eq!(candidates(VideoCodec::H264, true, &listed, &works), ["h264_nvenc", "libx264", "libopenh264"]);
+        // Listed is not the same as there.
+        assert_eq!(candidates(VideoCodec::H264, true, &listed, &[]), ["libx264", "libopenh264"]);
+        assert_eq!(candidates(VideoCodec::H264, false, &listed, &works), ["libx264", "libopenh264"]);
+        assert_eq!(candidates(VideoCodec::Prores, true, &listed, &works), ["prores_ks", "prores"]);
+        assert!(candidates(VideoCodec::Vp9, true, &listed, &works).is_empty());
+        assert!(on_chip(VideoCodec::Hevc, &works) && !on_chip(VideoCodec::Av1, &works));
+    }
+
+    fn has(args: &[String], pair: [&str; 2]) -> bool {
+        args.windows(2).any(|found| found == pair)
     }
 
     #[test]
-    fn fast_is_offered_where_it_does_something() {
-        let listed = parse_encoders(LISTING);
-        let options = VideoConfig::default();
-        assert!(fast_helps(&options, &listed));
-        // Nothing is faster than the only encoder there is.
-        let prores = VideoConfig { codec: VideoCodec::Prores, ..options.clone() };
-        assert!(!fast_helps(&prores, &listed));
-        assert!(!fast_helps(&options, &[]));
-        let x264 = encoder_args("libx264", &VideoConfig { fast: true, ..options });
-        assert!(x264.windows(2).any(|pair| pair == ["-preset", "superfast"]));
+    fn presets_reach_each_encoder_in_its_own_numbers() {
+        let args = |encoder: &str, preset| encoder_args(encoder, &VideoConfig { preset, ..VideoConfig::default() });
+        assert!(has(&args("libx264", VideoPreset::VerySlow), ["-preset", "veryslow"]));
+        assert!(has(&args("libsvtav1", VideoPreset::UltraFast), ["-preset", "12"]));
+        assert!(has(&args("libvpx-vp9", VideoPreset::SuperFast), ["-deadline", "realtime"]));
+        assert!(has(&args("libvpx-vp9", VideoPreset::Medium), ["-cpu-used", "2"]));
+        assert!(has_presets("libaom-av1") && !has_presets("libopenh264") && !has_presets("h264_videotoolbox"));
+    }
+
+    #[test]
+    fn custom_quality_holds_to_what_was_asked() {
+        let custom = |rate| VideoConfig { quality: VideoQuality::Custom, rate, kbps: 3000, crf: 60, ..VideoConfig::default() };
+        let args = encoder_args("libx264", &custom(VideoRate::Cbr));
+        assert!(has(&args, ["-b:v", "3000k"]) && has(&args, ["-minrate", "3000k"]) && has(&args, ["-maxrate", "3000k"]));
+        assert!(has(&encoder_args("h264_videotoolbox", &custom(VideoRate::Cbr)), ["-constant_bit_rate", "1"]));
+        assert!(has(&encoder_args("libx264", &custom(VideoRate::Vbr)), ["-b:v", "3000k"]));
+        // 51 is the most H.264 knows, and VP9 knows 63.
+        let args = encoder_args("libx264", &custom(VideoRate::Crf));
+        assert!(has(&args, ["-crf", "51"]) && !args.contains(&"-b:v".into()));
+        assert!(has(&encoder_args("h264_videotoolbox", &custom(VideoRate::Crf)), ["-q:v", "11"]));
+        let vp9 = VideoConfig { codec: VideoCodec::Vp9, ..custom(VideoRate::Crf) };
+        let args = encoder_args("libvpx-vp9", &vp9);
+        assert!(has(&args, ["-crf", "60"]) && has(&args, ["-b:v", "0"]));
+        // ProRes has its own ways.
+        let prores = VideoConfig { codec: VideoCodec::Prores, ..custom(VideoRate::Cbr) };
+        assert!(has(&encoder_args("prores_ks", &prores), ["-profile:v", "2"]));
     }
 
     #[test]

@@ -19,10 +19,10 @@ use crate::oscilloscope::{
 };
 use crate::theme::Theme;
 
-/// A frame is laid out this many logical pixels tall and drawn scaled up
-/// to the video's height, as the window is on a high-density display: at
+/// A frame is laid out with its shorter side this many logical pixels long
+/// and drawn scaled up to the video's size, as the window is on a high-density display: at
 /// 1080p every line is twice as thick as one logical pixel.
-const LOGICAL_HEIGHT: f32 = 540.0;
+const LOGICAL_SIDE: f32 = 540.0;
 
 /// How the frames look.
 #[derive(Clone)]
@@ -108,10 +108,10 @@ impl Frames {
     /// instead), with the channels in `mutes` shown muted. `font_size`
     /// is the interface's text size, for the labels.
     pub fn new(width: u32, height: u32, look: Look, font_size: f32, rate: u32, used: &[bool], mutes: &[bool]) -> Frames {
-        let scale = height.max(1) as f32 / LOGICAL_HEIGHT;
+        let scale = width.min(height).max(1) as f32 / LOGICAL_SIDE;
         let count = used.len();
         Frames {
-            size: [width as f32 / scale, LOGICAL_HEIGHT],
+            size: [width as f32 / scale, height as f32 / scale],
             scale,
             look,
             rate,

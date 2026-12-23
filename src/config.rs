@@ -205,23 +205,45 @@ impl Default for PlaybackConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum VideoCodec {
-    /// H.264: plays everywhere.
+    /// H.264, which plays everywhere.
     #[default]
     H264,
     /// HEVC (H.265): smaller files.
     Hevc,
-    /// Apple ProRes 422, for editing.
+    Vp8,
+    Vp9,
+    Av1,
+    /// ProRes 422, for editing: large files.
     Prores,
 }
 
 impl VideoCodec {
-    pub const ALL: [VideoCodec; 3] = [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Prores];
+    pub const ALL: [VideoCodec; 6] = [
+        VideoCodec::H264,
+        VideoCodec::Hevc,
+        VideoCodec::Vp8,
+        VideoCodec::Vp9,
+        VideoCodec::Av1,
+        VideoCodec::Prores,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             VideoCodec::H264 => "h.264",
             VideoCodec::Hevc => "hevc",
+            VideoCodec::Vp8 => "vp8",
+            VideoCodec::Vp9 => "vp9",
+            VideoCodec::Av1 => "av1",
             VideoCodec::Prores => "prores",
+        }
+    }
+
+    /// The least and most that a constant rate factor can be.
+    pub fn crf_range(self) -> (u32, u32) {
+        match self {
+            VideoCodec::Vp8 => (4, 63),
+            VideoCodec::Vp9 | VideoCodec::Av1 => (0, 63),
+            _ => (0, 51),
         }
     }
 }
@@ -232,13 +254,15 @@ impl VideoCodec {
 pub enum VideoFormat {
     #[default]
     Mp4,
+    /// QuickTime, which programs for editing prefer.
     Mov,
     /// Matroska.
     Mkv,
+    WebM,
 }
 
 impl VideoFormat {
-    pub const ALL: [VideoFormat; 3] = [VideoFormat::Mp4, VideoFormat::Mov, VideoFormat::Mkv];
+    pub const ALL: [VideoFormat; 4] = [VideoFormat::Mp4, VideoFormat::Mov, VideoFormat::Mkv, VideoFormat::WebM];
 
     pub fn label(self) -> &'static str {
         self.extension()
@@ -249,17 +273,23 @@ impl VideoFormat {
             VideoFormat::Mp4 => "mp4",
             VideoFormat::Mov => "mov",
             VideoFormat::Mkv => "mkv",
+            VideoFormat::WebM => "webm",
         }
     }
 
-    /// The format a file name asks for.
     pub fn of_extension(extension: &str) -> Option<VideoFormat> {
         VideoFormat::ALL.into_iter().find(|format| format.extension().eq_ignore_ascii_case(extension))
     }
 
-    /// Whether files of this kind take `codec`.
+    /// Whether a file of this kind may hold the codec.
     pub fn takes(self, codec: VideoCodec) -> bool {
-        codec != VideoCodec::Prores || self != VideoFormat::Mp4
+        use VideoCodec::*;
+        match self {
+            VideoFormat::Mp4 => !matches!(codec, Prores | Vp8),
+            VideoFormat::Mov => matches!(codec, H264 | Hevc | Prores),
+            VideoFormat::Mkv => true,
+            VideoFormat::WebM => matches!(codec, Vp8 | Vp9 | Av1),
+        }
     }
 }
 
@@ -312,7 +342,7 @@ impl ExportFormat {
     }
 }
 
-/// How much of the bit rate an exported video may spend.
+/// How good an exported video is to look.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum VideoQuality {
@@ -320,16 +350,124 @@ pub enum VideoQuality {
     #[default]
     Standard,
     High,
+    /// As [`VideoConfig::rate`] and what goes with it say.
+    Custom,
 }
 
 impl VideoQuality {
-    pub const ALL: [VideoQuality; 3] = [VideoQuality::Low, VideoQuality::Standard, VideoQuality::High];
+    pub const ALL: [VideoQuality; 4] =
+        [VideoQuality::Low, VideoQuality::Standard, VideoQuality::High, VideoQuality::Custom];
 
     pub fn label(self) -> &'static str {
         match self {
             VideoQuality::Low => "low",
             VideoQuality::Standard => "standard",
             VideoQuality::High => "high",
+            VideoQuality::Custom => "custom",
+        }
+    }
+}
+
+/// What a video of custom quality holds to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoRate {
+    /// The same bit rate throughout.
+    Cbr,
+    /// A bit rate on the whole.
+    #[default]
+    Vbr,
+    /// A quality, whatever the bit rate (a constant rate factor).
+    Crf,
+}
+
+impl VideoRate {
+    pub const ALL: [VideoRate; 3] = [VideoRate::Cbr, VideoRate::Vbr, VideoRate::Crf];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            VideoRate::Cbr => "cbr",
+            VideoRate::Vbr => "vbr",
+            VideoRate::Crf => "crf",
+        }
+    }
+}
+
+/// How long an encoder in software takes over its work, by the names x264
+/// and x265 have for it. The others' numbers are matched to them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoPreset {
+    UltraFast,
+    SuperFast,
+    VeryFast,
+    Faster,
+    Fast,
+    #[default]
+    Medium,
+    Slow,
+    Slower,
+    VerySlow,
+}
+
+impl VideoPreset {
+    pub const ALL: [VideoPreset; 9] = [
+        VideoPreset::UltraFast,
+        VideoPreset::SuperFast,
+        VideoPreset::VeryFast,
+        VideoPreset::Faster,
+        VideoPreset::Fast,
+        VideoPreset::Medium,
+        VideoPreset::Slow,
+        VideoPreset::Slower,
+        VideoPreset::VerySlow,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            VideoPreset::UltraFast => "ultrafast",
+            VideoPreset::SuperFast => "superfast",
+            VideoPreset::VeryFast => "veryfast",
+            VideoPreset::Faster => "faster",
+            VideoPreset::Fast => "fast",
+            VideoPreset::Medium => "medium",
+            VideoPreset::Slow => "slow",
+            VideoPreset::Slower => "slower",
+            VideoPreset::VerySlow => "veryslow",
+        }
+    }
+}
+
+/// The shape of a video's picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoShape {
+    /// 4:3.
+    Classic,
+    /// 16:9.
+    Wide,
+    /// 9:16, for telephones.
+    Tall,
+}
+
+impl VideoShape {
+    pub const ALL: [VideoShape; 3] = [VideoShape::Classic, VideoShape::Wide, VideoShape::Tall];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            VideoShape::Classic => "4:3",
+            VideoShape::Wide => "16:9",
+            VideoShape::Tall => "9:16",
+        }
+    }
+
+    /// The width and height of a picture whose shorter side is so long.
+    /// Codecs want even numbers.
+    pub fn size(self, short: u32) -> (u32, u32) {
+        let wide = (short * 16).div_ceil(9).next_multiple_of(2);
+        match self {
+            VideoShape::Classic => ((short * 4 / 3).next_multiple_of(2), short),
+            VideoShape::Wide => (wide, short),
+            VideoShape::Tall => (short, wide),
         }
     }
 }
@@ -348,15 +486,48 @@ pub struct VideoConfig {
     pub fps: u32,
     pub format: VideoFormat,
     pub codec: VideoCodec,
+    /// Encode on the graphics chip where it can.
+    pub hardware: bool,
+    /// How long an encoder in software may take over it.
+    pub preset: VideoPreset,
     pub quality: VideoQuality,
-    /// Encode as fast as may be, for larger files.
-    pub fast: bool,
+    /// Custom quality: `cbr`, `vbr` or `crf`.
+    pub rate: VideoRate,
+    /// Custom quality, `cbr` and `vbr`: kbit/s.
+    pub kbps: u32,
+    /// Custom quality, `crf`: from 0, the best, to 51, or 63 for VP8, VP9
+    /// and AV1.
+    pub crf: u32,
 }
 
+/// The least and most of a custom bit rate, in kbit/s.
+pub const VIDEO_KBPS: (u32, u32) = (250, 100_000);
+
 impl VideoConfig {
-    /// The kind of file to make: the one chosen, if it takes the codec.
+    /// The kind of file to make: the one chosen if it takes the codec, else
+    /// the most usual that does.
     pub fn container(&self) -> VideoFormat {
-        if self.format.takes(self.codec) { self.format } else { VideoFormat::Mov }
+        let usual = if self.codec == VideoCodec::Vp8 { VideoFormat::WebM } else { VideoFormat::Mp4 };
+        [self.format, usual, VideoFormat::Mov].into_iter().find(|format| format.takes(self.codec)).unwrap_or(VideoFormat::Mkv)
+    }
+
+    /// The quality to encode with. ProRes knows no rates.
+    pub fn quality(&self) -> VideoQuality {
+        match self.quality {
+            VideoQuality::Custom if self.codec == VideoCodec::Prores => VideoQuality::Standard,
+            quality => quality,
+        }
+    }
+
+    /// The rate factor asked for, within what the codec knows.
+    pub fn crf(&self) -> u32 {
+        let (least, most) = self.codec.crf_range();
+        self.crf.clamp(least, most)
+    }
+
+    /// The picture's shape, if it is one of those to choose from.
+    pub fn shape(&self) -> Option<VideoShape> {
+        VideoShape::ALL.into_iter().find(|shape| shape.size(self.width.min(self.height)) == (self.width, self.height))
     }
 }
 
@@ -369,8 +540,12 @@ impl Default for VideoConfig {
             fps: 60,
             format: VideoFormat::default(),
             codec: VideoCodec::default(),
+            hardware: true,
+            preset: VideoPreset::default(),
             quality: VideoQuality::default(),
-            fast: false,
+            rate: VideoRate::default(),
+            kbps: 10_000,
+            crf: 20,
         }
     }
 }
