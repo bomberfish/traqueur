@@ -329,7 +329,7 @@ fn plain_or_name(index: usize) -> i16 {
 }
 
 /// The sine all its waves are read from.
-const SINE: [u8; 32] = [
+pub(super) const SINE: [u8; 32] = [
     0, 24, 49, 74, 97, 120, 141, 161, 180, 197, 212, 224, 235, 244, 250, 253, 255, 253, 250, 244, 235, 224, 212, 197, 180,
     161, 141, 120, 97, 74, 49, 24,
 ];

@@ -292,8 +292,6 @@ pub(crate) enum Fx {
     Oktalyzer(u8),
     /// DigiBooster Pro: echo on or off.
     Echo,
-    /// Digi Booster: play the sample backwards.
-    Reverse,
 }
 
 impl Fx {
@@ -320,7 +318,6 @@ impl Fx {
             Fx::VolumeSlide => 31,
             Fx::VibratoVol => 33,
             Fx::Volume => 34,
-            Fx::Reverse => 36,
             Fx::Offset => 39,
             Fx::Tremor => 40,
             Fx::Retrigger => 41,
@@ -464,7 +461,6 @@ impl Event {
                     | Fx::Macro
                     | Fx::Dummy
                     | Fx::Echo
-                    | Fx::Reverse
             )
         {
             fx2 = Fx::None;
@@ -601,7 +597,6 @@ impl Event {
             Fx::Panbrello => 25,
             Fx::Oktalyzer(command) => crate::module::EFFECT_OKTALYZER + command,
             Fx::KeyOff => crate::module::EFFECT_KEY_OFF,
-            Fx::Reverse => crate::module::EFFECT_REVERSE_SAMPLE,
             Fx::Echo => crate::module::EFFECT_ECHO_SWITCH,
             Fx::Macro => crate::module::EFFECT_ECHO_SETTING,
             // No letter.
@@ -642,7 +637,6 @@ impl Event {
             Fx::Speed => (15, self.param.min(0x1F)),
             Fx::Tempo => (15, self.param.max(0x20)),
             Fx::KeyOff => (crate::module::EFFECT_KEY_OFF, 0),
-            Fx::Reverse => (crate::module::EFFECT_REVERSE_SAMPLE, self.param),
             _ => (0, 0),
         };
         let (vol_cmd, vol) = self.volume_column();

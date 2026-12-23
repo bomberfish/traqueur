@@ -14,6 +14,7 @@ mod farandole;
 mod fasttracker;
 mod impulse;
 mod composer669;
+mod digibooster;
 mod digitrakker;
 mod polytracker;
 mod protracker;
@@ -244,6 +245,7 @@ struct Channel {
     poly: polytracker::State,
     /// ...and Composer 669.
     composer: composer669::State,
+    digi: digibooster::State,
     /// ...and UNIS 669.
     unis: unis669::State,
     /// ...and DigiTrakker.
@@ -448,6 +450,8 @@ pub struct Player {
     scream_flow: screamtracker::Flow,
     /// The same for one that plays as ProTracker does.
     protracker_flow: protracker::Flow,
+    /// Digi Booster's.
+    digi_flow: digibooster::Flow,
     /// MultiTracker's time, for its songs.
     multi: multitracker::Clock,
     /// Scream Tracker 2's place in one of its own.
@@ -730,6 +734,7 @@ impl Player {
             loop_jump: None,
             scream_flow: Default::default(),
             protracker_flow: Default::default(),
+            digi_flow: Default::default(),
             multi: Default::default(),
             st2: Default::default(),
             xt: Default::default(),
@@ -1150,6 +1155,7 @@ impl Player {
             loop_jump: self.loop_jump,
             scream_flow: self.scream_flow.clone(),
             protracker_flow: self.protracker_flow.clone(),
+            digi_flow: self.digi_flow,
             multi: self.multi.clone(),
             st2: self.st2.clone(),
             xt: self.xt.clone(),
@@ -1262,6 +1268,7 @@ impl Player {
         self.loop_jump = None;
         self.scream_flow = Default::default();
         self.protracker_flow = Default::default();
+        self.digi_flow = Default::default();
         self.multi = multitracker::Clock::new(module);
         self.st2 = screamtracker2::Clock::new(module);
         self.xt = xtracker::Clock::default();
@@ -1992,6 +1999,7 @@ impl Player {
         self.loop_jump = None;
         self.scream_flow.enter(self.order, self.row);
         self.protracker_flow = protracker::Flow::enter(self.order, self.row);
+        self.digi_enter();
 
         let pattern = &module.patterns[self.pattern];
         self.row_started = true;
@@ -2050,6 +2058,9 @@ impl Player {
         }
         if xtracker::made(module) || digitrakker::made(module) || ultratracker::made(module) || farandole::made(module) || orpheus::made(module) {
             return;
+        }
+        if digibooster::made(module) {
+            return self.digi_next(module);
         }
         if protracker::orders(module, self.quirks) {
             return self.protracker_next(module);
@@ -5372,22 +5383,6 @@ mod tests {
         run(&mut player, 7);
         // Position 224 (step 24, in the second half).
         assert_eq!((player.channels[0].vibrato_delta, player.channels[0].vibrato_position), (-21 * 4, 0));
-    }
-
-    #[test]
-    fn digibooster_one_vibrates_on_its_own_wave_too() {
-        use crate::module::Oscillator;
-        // 48F on two notes, under MOD rules: DigiBooster's wave, at half
-        // as many steps, carrying on through the second note.
-        let cells = vec![Cell { effect: 4, param: 0x8F, ..note(61) }, Cell { effect: 4, param: 0x8F, ..note(61) }];
-        let mut module = module(Format::Mod, cells);
-        module.oscillator = Oscillator::DigiBooster;
-        let mut player = Player::new(Song::new(module), 48_000);
-        let wave = crate::tables::digibooster_waveform;
-        run(&mut player, 2);
-        assert_eq!((player.channels[0].vibrato_delta, player.channels[0].vibrato_position), (wave(0) * 15 / 16, 32));
-        run(&mut player, 6);
-        assert_eq!((player.channels[0].vibrato_delta, player.channels[0].vibrato_position), (wave(40) * 15 / 16, 192));
     }
 
     #[test]

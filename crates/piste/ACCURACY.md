@@ -477,6 +477,45 @@ Where the two still differ, and piste is left as it is:
 - Oktalyzer's and OctaMED's 5-8 channel ticks differ by 0.01% and 0.15%, the
   latter because UADE mixes at the higher of the player's two rates.
 
+### Digi Booster
+
+Digi Booster 1.x mixes its eight channels in pairs onto Paula's four, so Paula
+does not show what each is asked to play. Its replay routine keeps that in
+memory: UADE was made to write it down, each channel's period, volume, sample
+and place in it, on every tick. The rules are from the routine's code and its
+author's source (Tomasz Piasta's, for version 1.6), and hold for the tracker
+too: in Digi Booster 1.7 the code from a note's finetune to its last effect is
+the same, instruction for instruction.
+
+Of 40 songs from Modland, three minutes of each, 178 of 1,929,340
+channel-ticks differ from piste's, where all but 1% did. 170 of them are one
+vibrato, a step out since a note before it ended a few ticks later. What was
+wrong (`player/digibooster.rs` has it all):
+
+- a sample is tuned by one less than the finetune it names, so nearly every
+  song was an eighth of a semitone sharp; and a finetune is a whole byte;
+- vibrato is ProTracker's sine, not a wave of its own. That wave was
+  libopenmpt's and libxmp's, which agreed on it;
+- `7xx` and `EDx` do nothing, and `E50` and `E51` switch a channel off and on;
+- slides run on a row's first tick and rest on its last, an arpeggio starts on
+  a note the speed decides, and what it leaves stays;
+- `9xx` without a note goes on from where the sample is;
+- a pattern delay is counted in ticks, at the speed before its row changes it;
+- unpacked patterns hold the first channel of each pair, then the second of
+  each.
+
+Heard as a whole, the spectra of ten songs are 0.883 alike to UADE's,
+from 0.830, every song closer.
+
+What remains:
+
+- its mixer takes 1 to 3% more of a sample on each tick than it plays, and
+  skips what is left over when a note starts in the pair. Long samples thus end
+  that much sooner; in piste they last as long as they should;
+- the "robot" effect, `8xx`, which none of the 40 songs has;
+- `E1x` and `E2x` on a silent channel, which have the tracker play whatever
+  is at the bottom of memory. In piste it stays silent.
+
 ### MED before the modules
 
 MED's own files, `MED\x02` (1.12), `MED\x03` (2.00) and `MED\x04` (2.10 to
@@ -1204,7 +1243,7 @@ more.
 | Core corpus, all formats | 197 / 246 |
 | DigiBooster Pro | 81 / 88 (every real song) |
 | OctaMED | 73 / 101 |
-| DigiBooster 1 | 73 / 73 |
+| DigiBooster 1 | 73 / 73, before it followed the tracker (see above) |
 
 What the core corpus misses are:
 
@@ -1243,9 +1282,10 @@ libopenmpt differ (below 0.95):
     both players.
 
 One DigiBooster 1 song, where libxmp and libopenmpt agreed against
-piste, led to two fixes. DigiBooster 1 now plays vibrato on its own wave,
-and only ProTracker's own MODs take ProTracker's period table. Every
-DigiBooster 1 file now matches.
+piste, led to two changes: only ProTracker's own MODs take ProTracker's
+period table, and DigiBooster 1 got a vibrato wave of its own. The second was
+wrong, as the tracker showed. That two players agree does not make them right:
+one may have it from the other.
 
 ## Speed
 

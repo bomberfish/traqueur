@@ -2,46 +2,47 @@
 //! optionally packed patterns and a few effects of its own.
 //!
 //! A fixed header (signature `DIGI Booster module`), names, patterns and
-//! 8-bit samples. It plays by ProTracker's rules. Unlike a MOD's, its
-//! channels all sit in the middle of the stereo field, as libopenmpt has
-//! them.
+//! 8-bit samples. Its channels all sit in the middle of the stereo field, as
+//! libopenmpt has them. Effects keep their own numbers, which
+//! `player/digibooster.rs` plays as the tracker did.
 //!
-//! Not supported, there being no ProTracker effect for them: playing a
-//! sample backwards (`E3x`), the high sample offset (`E8x`) and the
-//! "robot" effect (`8xx`).
+//! Not supported: the "robot" effect (`8xx`).
 
 use crate::load::amigakit::{
-    Cursor, Event, FINETUNE_HZ, Fx, PADDING, clip_loop, decode_sample, finetune, mod_effect, mod_entry, text,
+    Cursor, FINETUNE_HZ, PADDING, clip_loop, decode_sample, mod_entry, text,
 };
 use crate::load::reader::{LoadError, Pcm, Result};
-use crate::module::{Format, Loop, LoopKind, Module, NOTE_CUT, Pattern, Sample};
+use crate::module::{Cell, EFFECT_REVERSE_SAMPLE, Format, Loop, LoopKind, Module, Pattern, Sample};
 
 const HEADER_BYTES: usize = 610;
 const SAMPLES: usize = 31;
 const ROWS: usize = 64;
 
-/// One four-byte cell, with Digi Booster's own effects sorted out.
-fn read_cell(raw: [u8; 4]) -> Event {
-    let (mut event, command, param) = mod_entry(raw);
-    (event.fx, event.param) = mod_effect(command, param);
-    match event.fx {
-        Fx::ModEx => match event.param & 0xF0 {
-            // Play the sample backwards.
-            0x30 => event.set_fx(Fx::Reverse, event.param & 0x0F),
-            // Stop the sample.
-            0x40 if event.param == 0x40 => {
-                event.note = NOTE_CUT;
-                event.set_fx(Fx::None, 0);
-            }
-            // High sample offset.
-            0x80 => event.set_fx(Fx::Special, 0xA0 | (event.param & 0x0F)),
-            _ => {}
-        },
-        // The "robot" effect.
-        Fx::Panning => event.set_fx(Fx::None, 0),
-        _ => {}
+/// One four-byte cell.
+fn read_cell(raw: [u8; 4]) -> Cell {
+    let (event, effect, param) = mod_entry(raw);
+    let (effect, param) = match (effect, param >> 4) {
+        // Play the sample backwards.
+        (14, 3) => (EFFECT_REVERSE_SAMPLE, param & 0x0F),
+        _ => (effect, param),
+    };
+    Cell { note: event.note, instrument: event.instrument, effect, param, ..Cell::default() }
+}
+
+/// What the tracker tunes a sample by: one less than it says, at every
+/// setting. The first versions had no finetune, and their songs are read as
+/// having none, which comes to the same one less.
+fn tuning(byte: u8, version: u8) -> i8 {
+    if (0x10..=0x13).contains(&version) { -1 } else { (byte as i8).wrapping_sub(1) }
+}
+
+/// The sample's own speed at C-5. (Past the finetunes there is a table for,
+/// a step is a 140th of the period.)
+fn tuned_speed(tuning: i8) -> u32 {
+    match tuning {
+        -8..=7 => FINETUNE_HZ[(tuning & 0x0F) as usize],
+        _ => (8363.0 / (1.0 - tuning as f64 / 140.0)).round() as u32,
     }
-    event
 }
 
 pub fn load(data: &[u8]) -> Result<Module> {
@@ -64,10 +65,10 @@ pub fn load(data: &[u8]) -> Result<Module> {
     let title = text(&file.array::<32>());
     let mut samples = Vec::with_capacity(SAMPLES);
     for index in 0..SAMPLES {
-        let tuning = finetune(header[579 + index]);
+        let tuning = tuning(header[579 + index], version);
         samples.push(Sample {
             name: text(&file.array::<30>()),
-            c5_speed: FINETUNE_HZ[(tuning & 0x0F) as usize],
+            c5_speed: tuned_speed(tuning),
             finetune: tuning,
             volume: header[548 + index].min(64),
             global_volume: 64,
@@ -77,7 +78,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
 
     let mut patterns = Vec::with_capacity(last_pattern + 1);
     for _ in 0..=last_pattern {
-        let mut events = vec![Event::default(); ROWS * channels];
+        let mut cells = vec![Cell::default(); ROWS * channels];
         if packed {
             let length = file.u16be() as usize;
             let mut body = file.chunk(length);
@@ -87,20 +88,26 @@ pub fn load(data: &[u8]) -> Result<Module> {
             for (row, mask) in mask.iter().enumerate() {
                 for channel in 0..channels {
                     if mask & (0x80 >> channel) != 0 {
-                        events[row * channels + channel] = read_cell(body.array::<4>());
+                        cells[row * channels + channel] = read_cell(body.array::<4>());
                     }
                 }
             }
         } else {
-            // Unpacked patterns are stored channel by channel.
+            // Unpacked patterns are stored channel by channel: the first of
+            // each pair the tracker mixes, then the second.
             let mut body = file.chunk(4 * ROWS * channels);
-            for channel in 0..channels {
+            for stored in 0..channels {
+                let channel = match stored {
+                    _ if channels != 8 => stored,
+                    0..4 => stored * 2,
+                    _ => stored * 2 - 7,
+                };
                 for row in 0..ROWS {
-                    events[row * channels + channel] = read_cell(body.array::<4>());
+                    cells[row * channels + channel] = read_cell(body.array::<4>());
                 }
             }
         }
-        patterns.push(Pattern { rows: ROWS, cells: events.into_iter().map(Event::to_mod).collect() });
+        patterns.push(Pattern { rows: ROWS, cells });
     }
 
     let mut padding = PADDING;
@@ -118,12 +125,6 @@ pub fn load(data: &[u8]) -> Result<Module> {
 
     let mut module = Module::new(Format::Mod);
     module.type_name = "digi".to_string();
-    // A pattern loop waits for any other channel's to finish.
-    module.one_loop_at_a_time = true;
-    // An arpeggio plays its notes outright, starting on the second.
-    module.arpeggio = crate::module::Arpeggio::HeldFromSecond;
-    // Vibrato and tremolo on DigiBooster's own wave.
-    module.oscillator = crate::module::Oscillator::DigiBooster;
     module.format_name = "DigiBooster".to_string();
     module.tracker = format!("Digi Booster {}.{}", version >> 4, version & 0x0F);
     module.title = title;
@@ -161,7 +162,7 @@ mod tests {
         volumes[0] = 40;
         file.extend(volumes);
         let mut finetunes = [0u8; 31];
-        finetunes[0] = 0x0F;
+        finetunes[0] = 0xFF;
         file.extend(finetunes);
         assert_eq!(file.len(), HEADER_BYTES);
         file.extend(b"a tune\0".iter().chain([0u8; 25].iter()));
@@ -194,8 +195,6 @@ mod tests {
         for packed in [false, true] {
             let module = load(&tiny(packed)).unwrap();
             assert_eq!((module.format, module.type_name.as_str()), (Format::Mod, "digi"));
-            assert_eq!(module.arpeggio, crate::module::Arpeggio::HeldFromSecond);
-            assert!(module.one_loop_at_a_time);
             assert_eq!((module.tracker.as_str(), module.title.as_str()), ("Digi Booster 1.6", "a tune"));
             assert_eq!((module.channels, module.orders.as_slice()), (2, &[0u16, 0][..]));
             assert_eq!(module.channel_settings[0].pan, 128);
@@ -204,14 +203,14 @@ mod tests {
             let cell = pattern.cells[0];
             assert_eq!((cell.note, cell.instrument, cell.effect, cell.param), (61, 1, 13, 0x32));
             let cell = pattern.cells[1];
-            assert_eq!((cell.note, cell.effect, cell.param), (NOTE_CUT, 0, 0));
+            assert_eq!((cell.note, cell.effect, cell.param), (0, 14, 0x40));
             // Backwards playback has an effect of its own.
             let cell = pattern.cells[2];
             assert_eq!((cell.effect, cell.param), (crate::module::EFFECT_REVERSE_SAMPLE, 1));
 
             assert_eq!(module.samples.len(), 31);
             let sample = &module.samples[0];
-            assert_eq!((sample.name.as_str(), sample.volume, sample.finetune, sample.c5_speed), ("kick", 40, -1, 8303));
+            assert_eq!((sample.name.as_str(), sample.volume, sample.finetune, sample.c5_speed), ("kick", 40, -2, 8243));
             assert_eq!(sample.data, [0x100, 0x200, 0x300, 0x400, 0x500, 0x600]);
             assert_eq!(sample.loop_, Loop { kind: LoopKind::Forward, start: 2, end: 6 });
         }

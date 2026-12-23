@@ -6,7 +6,7 @@ use crate::module::{Arpeggio, FirstTick, Format, GlideCarry, NewNoteAction, Osci
 use crate::quirks::Quirk;
 use crate::song::{Song, TEMPO_UNIT};
 use crate::wave::Layout;
-use crate::tables::{IT_VOLUME_PORTA, digibooster_waveform, hertz_linear_slide, hertz_slide, modplug_slide, retrigger_volume, waveform};
+use crate::tables::{IT_VOLUME_PORTA, hertz_linear_slide, hertz_slide, modplug_slide, retrigger_volume, waveform};
 
 /// An effect, whichever format wrote it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -355,6 +355,9 @@ impl Player {
         }
         if super::digitrakker::made(module) {
             return self.dt_row(song, channel, cell);
+        }
+        if super::digibooster::made(module) {
+            return self.digi_row(song, channel, cell, false);
         }
         if super::protracker::by_register(module, quirks) {
             return self.protracker_row(song, channel, cell);
@@ -1126,6 +1129,10 @@ impl Player {
         if super::screamtracker::made(&song.module) {
             return self.scream_first_tick(song, channel);
         }
+        if super::digibooster::made(&song.module) {
+            let cell = self.channels[channel].cell;
+            return self.digi_row(song, channel, cell, true);
+        }
         if super::protracker::by_register(&song.module, self.quirks) {
             return self.protracker_tick(song, channel);
         }
@@ -1149,6 +1156,9 @@ impl Player {
     pub(super) fn channel_tick(&mut self, song: &Song, channel: usize) {
         if super::screamtracker::made(&song.module) {
             return self.scream_tick(song, channel);
+        }
+        if super::digibooster::made(&song.module) {
+            return self.digi_tick(song, channel);
         }
         if super::protracker::by_register(&song.module, self.quirks) {
             return self.protracker_tick(song, channel);
@@ -1481,7 +1491,7 @@ impl Player {
 
     /// The sounding note plays its whole sample backwards from `from`
     /// frames before its end.
-    fn reverse_whole(&mut self, song: &Song, channel: usize, layout: Layout, from: u64) {
+    pub(super) fn reverse_whole(&mut self, song: &Song, channel: usize, layout: Layout, from: u64) {
         let voice = &mut self.voices[channel];
         let Some(prepared) = song.waves.get(voice.sample).filter(|prepared| prepared.has_reversed()) else { return };
         if !voice.active || prepared.frames == 0 {
@@ -1564,11 +1574,7 @@ impl Player {
             return;
         }
         let state = &mut self.channels[channel];
-        let wave = match module.oscillator {
-            // DigiBooster's wave, at half as many steps.
-            Oscillator::DigiBooster => digibooster_waveform(state.vibrato_position / 4),
-            Oscillator::Family => waveform(state.vibrato_wave, state.vibrato_position, &mut self.random),
-        };
+        let wave = waveform(state.vibrato_wave, state.vibrato_position, &mut self.random);
         let depth = state.vibrato_depth as i32;
         state.vibrato_delta = if module.format == Format::It {
             // Half as deep unless the song asks for "old effects".
@@ -1594,14 +1600,8 @@ impl Player {
             return;
         }
         let state = &mut self.channels[channel];
-        let digibooster = module.oscillator == Oscillator::DigiBooster;
-        let wave = if digibooster {
-            digibooster_waveform(state.tremolo_position / 4)
-        } else {
-            waveform(state.tremolo_wave, state.tremolo_position, &mut self.random)
-        };
-        // (DigiBooster's tremolo is half as deep.)
-        let divisor = if digibooster || (module.format == Format::It && !module.old_effects) { 64 } else { 32 };
+        let wave = waveform(state.tremolo_wave, state.tremolo_position, &mut self.random);
+        let divisor = if module.format == Format::It && !module.old_effects { 64 } else { 32 };
         state.tremolo_delta = wave * state.tremolo_depth as i32 / divisor;
         state.tremolo_position = state.tremolo_position.wrapping_add(state.tremolo_speed.wrapping_mul(4));
     }
