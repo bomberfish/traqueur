@@ -1,6 +1,6 @@
 //! The channel oscilloscopes drawn without a window, one video frame at a
 //! time, with tiny-skia: the same grid, triggered traces, auto-gain,
-//! colours, glow and labels as the window's scopes (`ui::app::scopes`),
+//! colours and labels as the window's scopes (`ui::app::scopes`),
 //! from the same [`crate::oscilloscope`] logic.
 //!
 //! Drawing comes in two steps so frames can be rasterised in parallel:
@@ -14,7 +14,7 @@ use tiny_skia::{Color, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Rect, Stro
 
 use crate::audio::ScopeStore;
 use crate::oscilloscope::{
-    ChannelView, GLOW_ALPHA, GLOW_WIDTH, Style, TRACE_WIDTH, cell_edges, channel_window, faded, grid, label_color,
+    ChannelView, Style, TRACE_WIDTH, cell_edges, channel_window, faded, grid, label_color,
     master_window, smooth_level, trace_points,
 };
 use crate::theme::Theme;
@@ -63,7 +63,7 @@ impl Labels {
 /// One thing to draw, in logical pixels.
 enum Shape {
     Quad { rect: [f32; 4], color: Hsla },
-    Trace { points: Vec<[f32; 2]>, color: Hsla, glow: bool },
+    Trace { points: Vec<[f32; 2]>, color: Hsla },
     /// Text with its baseline at `origin`, one advance per character.
     Text { text: String, origin: [f32; 2], color: Hsla },
 }
@@ -140,7 +140,6 @@ impl Frames {
         let t = &self.look.theme;
         let mut shapes = Vec::new();
         let [width, height] = self.size;
-        let glow = !t.is_light();
 
         if self.channels.is_empty() {
             // One wide scope of the mix.
@@ -161,7 +160,7 @@ impl Frames {
             let mut points = Vec::new();
             let view = &self.samples[offset..offset + window_len];
             trace_points([0.0, 0.0], [width, height], view, phase, 0.9, &mut points);
-            shapes.push(Shape::Trace { points, color: t.accent, glow });
+            shapes.push(Shape::Trace { points, color: t.accent });
             return Scene { background: t.bg, shapes };
         }
 
@@ -201,11 +200,11 @@ impl Frames {
                     let middle = snap(inner.0[1] + inner.1[1] / 2.0);
                     shapes.push(Shape::Quad { rect: [inner.0[0], middle, inner.1[0], 1.0], color });
                 }
-                Style::Trace { color, glow } => {
+                Style::Trace(color) => {
                     let mut points = Vec::new();
                     let samples = &self.samples[view.offset..view.offset + window_len];
                     trace_points(inner.0, inner.1, samples, view.phase, view.gain, &mut points);
-                    shapes.push(Shape::Trace { points, color, glow });
+                    shapes.push(Shape::Trace { points, color });
                 }
             }
 
@@ -246,7 +245,7 @@ impl Painter {
         for shape in &scene.shapes {
             match shape {
                 Shape::Quad { rect, color } => self.quad(*rect, *color),
-                Shape::Trace { points, color, glow } => self.trace(points, *color, *glow),
+                Shape::Trace { points, color } => self.trace(points, *color),
                 Shape::Text { text, origin, color } => self.text(text, *origin, *color),
             }
         }
@@ -262,9 +261,8 @@ impl Painter {
         self.pixmap.fill_rect(rect, &paint, Transform::from_scale(self.scale, self.scale), None);
     }
 
-    /// Strokes a polyline as GPUI strokes paths in the window, with a glow
-    /// under it if asked.
-    fn trace(&mut self, points: &[[f32; 2]], line: Hsla, glow: bool) {
+    /// Strokes a polyline as GPUI strokes paths in the window.
+    fn trace(&mut self, points: &[[f32; 2]], line: Hsla) {
         let Some((first, rest)) = points.split_first() else { return };
         let mut builder = PathBuilder::new();
         builder.move_to(first[0], first[1]);
@@ -281,12 +279,6 @@ impl Painter {
             ..Stroke::default()
         };
         let mut paint = Paint { anti_alias: true, ..Paint::default() };
-        if glow {
-            // A soft halo under the line, as a lit tube has.
-            paint.set_color(color(faded(line, GLOW_ALPHA)));
-            let halo = Stroke { width: GLOW_WIDTH, ..stroke.clone() };
-            self.pixmap.stroke_path(&path, &paint, &halo, transform, None);
-        }
         paint.set_color(color(line));
         self.pixmap.stroke_path(&path, &paint, &stroke, transform, None);
     }
@@ -550,8 +542,8 @@ mod tests {
         store.reset(1, 0);
         let left: Vec<f32> = (0..8192).map(|frame| (frame as f32 / 40.0).sin()).collect();
         store.write(0, &left, &left, &[], 8192);
-        let mut frames = Frames::new(320, 180, look(false), 12.0, 48_000, &[false, false], &[]);
+        let mut frames = Frames::new(1280, 720, look(false), 12.0, 48_000, &[false, false], &[]);
         let mut painter = frames.painter().unwrap();
-        assert!(lit(painter.paint(&frames.plan(&store, 4096, &[], 1.0 / 60.0)), 0, 0, 320, 180) > 300);
+        assert!(lit(painter.paint(&frames.plan(&store, 4096, &[], 1.0 / 60.0)), 0, 0, 1280, 720) > 2000);
     }
 }

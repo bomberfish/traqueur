@@ -15,9 +15,6 @@ pub const MASTER_SPAN: f32 = 0.030;
 
 /// Width of a trace, in logical pixels.
 pub const TRACE_WIDTH: f32 = 1.25;
-/// Width and opacity of the glow under a trace on dark themes.
-pub const GLOW_WIDTH: f32 = 4.0;
-pub const GLOW_ALPHA: f32 = 0.22;
 
 pub fn faded(color: Hsla, alpha: f32) -> Hsla {
     Hsla { a: color.a * alpha, ..color }
@@ -178,7 +175,7 @@ impl ChannelView {
 pub enum Style {
     /// A flat line across the middle of the cell.
     Hairline(Hsla),
-    Trace { color: Hsla, glow: bool },
+    Trace(Hsla),
 }
 
 impl Style {
@@ -189,10 +186,10 @@ impl Style {
         if silent {
             Style::Hairline(faded(if muted { t.fg_faint } else { color }, 0.35))
         } else if muted {
-            Style::Trace { color: faded(t.fg_faint, 0.8), glow: false }
+            Style::Trace(faded(t.fg_faint, 0.8))
         } else {
             let alpha = 0.8 + 0.2 * level.sqrt().min(1.0);
-            Style::Trace { color: faded(color, alpha), glow: !t.is_light() }
+            Style::Trace(faded(color, alpha))
         }
     }
 }

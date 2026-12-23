@@ -11,12 +11,12 @@ use super::chrome::snap;
 use super::*;
 use crate::dsp::{self, FFT_SIZE};
 use crate::oscilloscope::{
-    ChannelView, GLOW_ALPHA, GLOW_WIDTH, Style, TRACE_WIDTH, cell_edges, channel_window, faded, grid, label_color,
+    ChannelView, Style, TRACE_WIDTH, cell_edges, channel_window, faded, grid, label_color,
     master_window, trace_points,
 };
 
 /// Strokes `samples` as a waveform across `bounds`, scaled by `gain` (see
-/// [`trace_points`]), with a glow under it if asked.
+/// [`trace_points`]).
 fn paint_trace(
     window: &mut Window,
     bounds: Bounds<Pixels>,
@@ -24,7 +24,6 @@ fn paint_trace(
     phase: f32,
     gain: f32,
     color: Hsla,
-    glow: bool,
 ) {
     let mut points = Vec::new();
     trace_points(
@@ -38,21 +37,14 @@ fn paint_trace(
     if points.is_empty() {
         return;
     }
-    let stroke = |window: &mut Window, width: f32, color: Hsla| {
-        let mut builder = PathBuilder::stroke(px(width));
-        builder.move_to(point(px(points[0][0]), px(points[0][1])));
-        for [x, y] in &points[1..] {
-            builder.line_to(point(px(*x), px(*y)));
-        }
-        if let Ok(path) = builder.build() {
-            window.paint_path(path, color);
-        }
-    };
-    if glow {
-        // A soft halo under the line, as a lit tube has.
-        stroke(window, GLOW_WIDTH, faded(color, GLOW_ALPHA));
+    let mut builder = PathBuilder::stroke(px(TRACE_WIDTH));
+    builder.move_to(point(px(points[0][0]), px(points[0][1])));
+    for [x, y] in &points[1..] {
+        builder.line_to(point(px(*x), px(*y)));
     }
-    stroke(window, TRACE_WIDTH, color);
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
 }
 
 impl Traqueur {
@@ -82,7 +74,6 @@ impl Traqueur {
             move |bounds: Bounds<Pixels>, hitbox, window, _| {
                 let scale = window.scale_factor();
                 let rate = shared.rate();
-                let glow = !t.is_light();
                 let small = (t.font_size * 0.85).round();
                 let label_baseline = mono.baseline(small, small * 1.5, window);
                 let ch = mono.advance(small, window);
@@ -114,7 +105,7 @@ impl Traqueur {
                         Bounds::new(point(bounds.left(), middle), size(bounds.size.width, px(1.))),
                         faded(t.border, 0.7),
                     ));
-                    paint_trace(window, bounds, view, phase, 0.9, t.accent, glow);
+                    paint_trace(window, bounds, view, phase, 0.9, t.accent);
                     return;
                 }
 
@@ -188,9 +179,7 @@ impl Traqueur {
                                 color,
                             ));
                         }
-                        Style::Trace { color, glow } => {
-                            paint_trace(window, inner, samples, view.phase, view.gain, color, glow)
-                        }
+                        Style::Trace(color) => paint_trace(window, inner, samples, view.phase, view.gain, color),
                     }
 
                     let label = format!("{:02}", channel + 1);
@@ -255,7 +244,6 @@ impl Traqueur {
             move |bounds: Bounds<Pixels>, _, window, _| {
                 let scale = window.scale_factor();
                 let rate = shared.rate();
-                let glow = !t.is_light();
                 let mut visuals = visuals.borrow_mut();
                 let visuals = &mut *visuals;
                 let dt = visuals.dt;
@@ -419,7 +407,7 @@ impl Traqueur {
                         faded(t.border, 0.7),
                     ));
                     if playing && peak > 1e-4 {
-                        paint_trace(window, bounds, &samples[offset..offset + window_len], phase, gain, t.accent, glow);
+                        paint_trace(window, bounds, &samples[offset..offset + window_len], phase, gain, t.accent);
                     }
                 }
 
