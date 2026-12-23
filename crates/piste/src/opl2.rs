@@ -473,6 +473,9 @@ pub(crate) struct Opl2 {
     g: Globals,
     channels: [Channel; NUM_CHANNELS],
     operators: [Operator; NUM_OPERATORS],
+    /// Channels left out of the mix. (No chip has this: its quietest level
+    /// can still be heard.)
+    muted: [bool; NUM_CHANNELS],
     /// The last sixteen chip samples, stored twice over so that the newest
     /// sixteen always lie in one contiguous run starting at `history_pos`.
     history: [f32; SINC_TAPS * 2],
@@ -506,6 +509,7 @@ impl Opl2 {
             g: Globals::default(),
             channels: [Channel::default(); NUM_CHANNELS],
             operators,
+            muted: [false; NUM_CHANNELS],
             history: [0.0; SINC_TAPS * 2],
             history_pos: 0,
             resampling_frac: 0,
@@ -538,6 +542,12 @@ impl Opl2 {
     fn update_phase_step(&mut self, ch: usize) {
         let c = &mut self.channels[ch];
         c.phase_step = (c.freq as u32) << c.octave;
+    }
+
+    /// Leaves a channel out of the mix, or puts it back. It runs on either
+    /// way.
+    pub fn mute(&mut self, channel: usize, muted: bool) {
+        self.muted[channel] = muted;
     }
 
     /// Writes `value` to the chip's register `register`.
@@ -681,7 +691,10 @@ impl Opl2 {
     fn chip_sample(&mut self) -> f32 {
         let mut mix: i32 = 0;
         for ch in 0..NUM_CHANNELS {
-            mix += self.channel_output(ch) as i32;
+            let output = self.channel_output(ch) as i32;
+            if !self.muted[ch] {
+                mix += output;
+            }
         }
         let mix = mix.clamp(i16::MIN as i32, i16::MAX as i32);
 

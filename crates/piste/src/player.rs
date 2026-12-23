@@ -2491,18 +2491,14 @@ impl Player {
         let Some(mut adlib) = self.adlib.take() else { return };
         for (index, state) in self.channels.iter().enumerate() {
             let Some(opl_channel) = module.channel_settings.get(index).and_then(|setting| setting.adlib) else { continue };
-            let muted = self.muted.get(index).copied().unwrap_or(false);
+            let opl_channel = opl_channel as usize;
+            adlib.mute(opl_channel, self.muted.get(index).copied().unwrap_or(false));
             if screamtracker::made(module) {
-                let opl_channel = opl_channel as usize;
                 let settings = adlib.instrument_of(opl_channel).and_then(|index| module.samples.get(index)).and_then(|sample| sample.adlib.as_ref());
-                let volume = if muted { 0 } else { state.volume.clamp(0, 63) as u8 };
+                let volume = state.volume.clamp(0, 63) as u8;
                 adlib.flush(opl_channel, volume, settings);
                 continue;
             }
-            if muted {
-                adlib.volume_changed(opl_channel as usize);
-            }
-            let opl_channel = opl_channel as usize;
             if self.tick == 0 && state.cell.vol_cmd == VolCmd::Volume {
                 adlib.volume_changed(opl_channel);
             }
@@ -2523,7 +2519,7 @@ impl Player {
                 };
                 period.max(1.0) as u32
             };
-            let volume = if muted { 0 } else { state.volume.clamp(0, 63) as u8 };
+            let volume = state.volume.clamp(0, 63) as u8;
             let settings = adlib.instrument_of(opl_channel).and_then(|index| module.samples.get(index)).and_then(|sample| sample.adlib.as_ref());
             adlib.update(opl_channel, period, volume, settings);
         }
@@ -3290,8 +3286,12 @@ impl Player {
             if !voice.dying {
                 voice.final_volume = (level * 128.0).clamp(0.0, 128.0) as u8;
             }
+            // (An Ultrasound plays a muted channel all the same, or the time
+            // its volumes take would move the other channels' notes.)
+            let hushed = muted.get(voice.channel).copied().unwrap_or(false);
+            let carded = module.ultrasound.is_some() && sample.adlib.is_none();
             let silenced = voice.dying
-                || muted.get(voice.channel).copied().unwrap_or(false)
+                || (hushed && !carded)
                 || module.channel_settings.get(voice.channel).is_some_and(|setting| setting.muted);
             // (A Scream Tracker note slid up to a period of 0 stops.)
             // (Nor does one that has been cut, until its pitch changes.)
@@ -3376,13 +3376,16 @@ impl Player {
                     card_busy += ultrasound::LET_GO;
                 }
                 card_busy += if slides { ultrasound::RAMP } else { 0 };
-                if self.ramping && slides {
+                if self.ramping && slides && !hushed {
                     let (ratio, frames) = ultrasound::slide(card, from, volume, self.rate);
                     let start = ultrasound::gains(from as u32, balance);
                     let start = (start.0 * master / 32768.0, start.1 * master / 32768.0);
                     voice.gains.slide(start, (left, right), ratio, frames);
                 }
                 voice.volume_set = volume;
+                if hushed {
+                    (left, right) = (0.0, 0.0);
+                }
             }
             if xt {
                 (left, right) = self.xt_gains(&mut voice, silenced, separation, master / 32768.0);
@@ -4991,6 +4994,12 @@ mod tests {
         let peak = audio.iter().fold(0.0f32, |peak, value| peak.max(value.abs()));
         assert!(peak > 0.05, "{peak}");
         assert!(!player.voices[0].active);
+        // Muted, it is not heard at all, but runs on.
+        player.set_muted(0, true);
+        render(&mut player, 960);
+        let (audio, _) = render(&mut player, 960);
+        assert!(audio.iter().all(|value| value.abs() < 0.01));
+        player.set_muted(0, false);
         // Keyed off, the note dies away.
         render(&mut player, 960 * 12);
         let (audio, _) = render(&mut player, 960 * 6);

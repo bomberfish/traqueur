@@ -191,6 +191,11 @@ impl Adlib {
         self.channels[channel].instrument
     }
 
+    /// Silences a channel, or lets it be heard again.
+    pub fn mute(&mut self, channel: usize, muted: bool) {
+        self.opl.mute(channel, muted);
+    }
+
     /// Adds the chip's output to the buffers.
     pub fn render(&mut self, left: &mut [f32], right: &mut [f32]) {
         self.opl.render(left, right);
