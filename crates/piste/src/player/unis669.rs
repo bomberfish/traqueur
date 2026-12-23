@@ -43,6 +43,10 @@ const TOP: u16 = 65000;
 
 /// The card's timer: 33 times 320 microseconds.
 const TICK: f64 = 33.0 * 320e-6;
+/// What a call takes besides, in seconds. It matters where the waiting is
+/// within a hundredth of a tick: played on PCs of five speeds such rows were
+/// late 9 times in 15.
+const WORK: f64 = 60e-6;
 /// The card's rate, playing 14 voices.
 pub(super) const CARD_RATE: f64 = 44_100.0;
 
@@ -247,7 +251,7 @@ impl Player {
         self.tick += 1;
         // The timer's calls while it is still waiting are lost, so a row with
         // many notes takes longer.
-        let calls = (self.unis.busy / TICK).floor() + 1.0;
+        let calls = ((self.unis.busy + WORK) / TICK).floor() + 1.0;
         let exact = calls * TICK * self.rate as f64 / self.tempo_factor + self.unis.carry;
         let whole = exact.floor().max(1.0);
         self.unis.carry = exact - whole;

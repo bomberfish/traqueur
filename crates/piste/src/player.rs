@@ -667,6 +667,11 @@ fn native_rate(module: &Module) -> Option<u32> {
     if let Some(ultrasound) = module.ultrasound {
         return card(ultrasound.voices as u32);
     }
+    // Its drivers for the Sound Blaster 16 give a sample each 22 millionths
+    // of a second.
+    if impulse::exactly(module) && module.tracker.starts_with("Impulse Tracker") {
+        return Some(45_454);
+    }
     // (Scream Tracker 3 gives a Sound Blaster a byte each 23 millionths of a
     // second, and in stereo two of them make a frame.)
     module.mix_rate.map(|rate| if rate == 22_000 { 21_739 } else { rate })
@@ -4088,6 +4093,14 @@ mod tests {
             let left = render(&mut player, 4_800).0;
             (left, player.frames_into_row())
         };
+        // Impulse Tracker's own songs have its driver's rate, and others'
+        // none.
+        let mut impulse = module(Format::It, vec![note(61)]);
+        impulse.type_name = "it".into();
+        for (tracker, rate) in [("Impulse Tracker 2.14", Some(45_454)), ("OpenMPT 1.30", None)] {
+            impulse.tracker = tracker.into();
+            assert_eq!(super::native_rate(&impulse), rate);
+        }
         // Where the rate is not known nothing changes.
         assert_eq!(play(song(None), true, 0.0), play(song(None), false, 0.0));
         let (dull, dull_frames) = play(song(Some(22_000)), true, 0.0);

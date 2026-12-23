@@ -215,6 +215,13 @@ as level beside the recording's:
 | | 11 to 16 kHz | 0.34, +11.4 dB | 0.80, +5.3 dB |
 | Scream Tracker 3, Ultrasound (38,588 Hz) | 8 to 19 kHz | 0.41, +2.0 dB | 0.40, 0.0 dB |
 
+Impulse Tracker's Sound Blaster 16 driver mixes at 45,454 Hz, near enough to
+48,000 that it was long left out, but what it folds down is heard. Six songs of
+Impulse Tracker's recorded in 2.14 score 0.920 to 0.991 mixed at 48,000 Hz, and
+0.967 to 0.997 with the setting on. That driver does not smooth changes of
+volume and piste does; they differ by 29 dB or more below the song, and the
+scores by 0.0006 at most.
+
 The straight lines are the emulator's way, so that part of the match shows only
 that piste does the same. A real card holds each value until the next and then
 filters, each model its own way: held values alone were up to 19 dB too bright
@@ -272,8 +279,10 @@ how the Sound Blaster is mixed, measured on up to three songs and a few tests:
 
 All six write the same version number and name into a song, and nothing else
 was found in the files that tells them apart, so piste plays every song as 2.09
-does. One song on 2.06 still differs from piste without smoothing by 6%, for no
-reason yet known.
+does. (One song on 2.06 had seemed to differ from piste without smoothing by 6%.
+That was the setup it was recorded with. Again, with one that both versions play
+to the end: 0.997 on 2.06 against piste without smoothing, and 0.9985 on 2.09
+against piste with it.)
 
 ft2play and it2play were checked the same way on a few of the songs, and score
 the same as piste. The two in patch 3
@@ -966,6 +975,11 @@ once a millisecond, and the program, which waits for them, plays too slowly.
   steps. Effects last until a note or another effect.
 - A slide to a note starts the sample again, at the old pitch.
 - `h` starts a note again five times, and `g` moves it a step of 16 to a side.
+- The timer's calls are lost while it waits for the card. In one song three rows
+  wait for 99.6% of a tick: recorded on emulated PCs of five speeds, these and no
+  others lost a tick or did not, 9 times in 15. piste counts a little time for the
+  rest of the program's work, so they do. In a recording where all three did it
+  keeps step throughout, at 0.96. The other song has 0.968, and 0.983 below 2 kHz.
 - A note waits for its voice to fade out and for the volume to come back, so
   notes on a row start one after another. The timer's calls meanwhile are lost,
   which makes rows with many notes longer.
