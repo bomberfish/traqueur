@@ -43,7 +43,7 @@ use crate::load::reader::{LoadError, Pcm, Reader, Result};
 use crate::synth::{Change, Step, Synth};
 use crate::module::{
     Cell, ChannelSetting, EFFECT_PARAMETER_LOW, EFFECT_RETUNE, EFFECT_SYNTH_JUMP, EFFECT_TEMPO, Envelope, EnvelopePoint, FirstTick, Format, Instrument, Loop,
-    LoopKind, Module, NOTE_CUT, NOTE_MAX,
+    LoopKind, MedClock, Module, NOTE_CUT, NOTE_MAX,
     NOTE_MIN, ORDER_END, ORDER_SKIP, Pattern, Sample, VolCmd,
 };
 
@@ -404,6 +404,22 @@ fn tempo_to_bpm(tempo: u32, timing: &Timing) -> f64 {
         157.86
     } else {
         tempo as f64 / 0.264
+    }
+}
+
+impl Timing {
+    /// The clock the Amiga's players keep for this song. A software-mixed
+    /// song's ticks are lengths of its mix, which are not worked out here.
+    fn clock(&self) -> Option<MedClock> {
+        if self.eight_channel {
+            Some(MedClock::EightChannel)
+        } else if self.software_mixing {
+            None
+        } else if self.bpm_mode {
+            Some(MedClock::Beats(self.rows_per_beat))
+        } else {
+            Some(MedClock::Timer)
+        }
     }
 }
 
@@ -1313,6 +1329,7 @@ struct Settings {
     channels: Vec<ChannelSetting>,
     speed: u32,
     tempo: f64,
+    clock: Option<MedClock>,
     rows_per_beat: Option<u8>,
     global_volume: u8,
     mix_volume: u32,
@@ -1540,6 +1557,7 @@ fn read_songs(file: &mut Cursor, version: u8, channels: usize, song_count: usize
                 channels: settings,
                 speed: 6,
                 tempo: 125.0,
+                clock: None,
                 rows_per_beat: None,
                 global_volume: 128,
                 mix_volume: 48,
@@ -1584,6 +1602,7 @@ fn read_songs(file: &mut Cursor, version: u8, channels: usize, song_count: usize
             speed: song.tempo2.clamp(1, 32) as u32,
             tempo: tempo_to_bpm(song.tempo as u32, &timing),
             rows_per_beat: timing.bpm_mode.then_some(timing.rows_per_beat),
+            clock: timing.clock(),
             global_volume: if song.master_volume != 0 { song.master_volume.min(64) * 2 } else { 128 },
             mix_volume,
             fast_slides: song.flags & FLAG_ST_SLIDE == 0,
@@ -2003,6 +2022,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
         Some(settings) => {
             module.channel_settings = std::mem::take(&mut settings.channels);
             module.initial_speed = settings.speed;
+            module.med_clock = settings.clock;
             module.set_initial_tempo(settings.tempo);
             if let Some(rows) = settings.rows_per_beat {
                 module.rows_per_beat = rows;

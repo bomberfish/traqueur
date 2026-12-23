@@ -35,7 +35,7 @@ use voice::{EnvelopeCursor, Voice};
 
 use crate::mixer::{self, FRAC_BITS, Interpolation};
 use crate::module::{
-    Cell, DuplicateAction, DuplicateCheck, Format, Module, NOTE_CUT, NOTE_FADE, NOTE_OFF, NewNoteAction,
+    Cell, DuplicateAction, DuplicateCheck, Format, MedClock, Module, NOTE_CUT, NOTE_FADE, NOTE_OFF, NewNoteAction,
     ORDER_END, ORDER_SKIP, PanLaw, Pitch, Sample, VolCmd,
 };
 use crate::paula::Amiga;
@@ -1697,21 +1697,13 @@ impl Player {
         frames as u32
     }
 
-    /// An Amiga MOD's tick in frames, fractions and all: ProTracker's CIA timer counts
-    /// 709379 Hz down from 1773447 / tempo (truncated) and fires on the
-    /// count after zero; with VBlank timing it is the PAL screen's 49.92 Hz.
+    /// An Amiga song's tick in frames, fractions and all: its CIA timer counts
+    /// 709379 Hz down from a number and fires on the count after zero; with
+    /// VBlank timing it is the PAL screen's 49.92 Hz. For an Amiga MOD the
+    /// number is ProTracker's, 1773447 / tempo (truncated), as Digi
+    /// Booster's is.
     fn amiga_tick(&self) -> Option<f64> {
         let module = &self.song.module;
-        // Amiga MODs: ProTracker's own, or any four-channel one, as an
-        // Amiga played them all. (Not other formats under MOD rules, nor
-        // the PC's many-channel MODs.)
-        let amiga = module.format == Format::Mod
-            && module.pitch == Pitch::Family
-            && module.type_name == "mod"
-            && (module.channels == 4 || self.quirks.has(Quirk::TempoOnSecondTick));
-        if self.tempo_fraction != 0 {
-            return None;
-        }
         // Scream Tracker's own files on a Sound Blaster, which is sent a
         // million over 23 bytes a second, in mono and in stereo.
         if module.format == Format::S3m && module.mix_rate.is_some() {
@@ -1728,16 +1720,36 @@ impl Player {
             let count = 1_193_180 / hertz;
             return Some(self.rate as f64 * count as f64 * 132.0 / 157_500_000.0 / self.tempo_factor);
         }
-        if !amiga {
-            return None;
-        }
         const CIA_CLOCK: f64 = 28_375_160.0 / 40.0;
-        let hertz = if self.quirks.has(Quirk::VblankTiming) {
-            28_375_160.0 / 8.0 / (313.0 * 227.0)
-        } else {
-            CIA_CLOCK / ((1_773_447 / self.tempo.max(1)) + 1) as f64
+        const VBLANK: f64 = 28_375_160.0 / 8.0 / (313.0 * 227.0);
+        let cia = |count: u32| count as f64 + 1.0;
+        let tempo = self.tempo as f64 + self.tempo_fraction as f64 / TEMPO_UNIT as f64;
+        // How many of the CIA's counts a tick lasts.
+        let counts = match module.type_name.as_str() {
+            // Amiga MODs: ProTracker's own, or any four-channel one, as an
+            // Amiga played them all. (Not other formats under MOD rules, nor
+            // the PC's many-channel MODs.)
+            "mod" if module.format == Format::Mod
+                && module.pitch == Pitch::Family
+                && (module.channels == 4 || self.quirks.has(Quirk::TempoOnSecondTick))
+                && self.tempo_fraction == 0 =>
+            {
+                if self.quirks.has(Quirk::VblankTiming) {
+                    CIA_CLOCK / VBLANK
+                } else {
+                    cia(1_773_447 / self.tempo.max(1))
+                }
+            }
+            "digi" => cia(1_773_447 / self.tempo.max(1)),
+            // Oktalyzer keeps the screen's time.
+            "okt" => CIA_CLOCK / VBLANK * 125.0 / tempo.max(1.0),
+            // A SoundFX file holds the number itself; the tempo was made
+            // from it.
+            "sfx" | "sfx2" => cia((14_565.0 * 122.0 / tempo.max(1.0)).round() as u32),
+            "med" => med_counts(module.med_clock?, tempo),
+            _ => return None,
         };
-        Some(self.rate as f64 / (hertz * self.tempo_factor))
+        Some(self.rate as f64 * counts / (CIA_CLOCK * self.tempo_factor))
     }
 
     /// How many bytes Scream Tracker counts to a tick on a Sound Blaster.
@@ -3590,6 +3602,40 @@ impl GlobalLatch {
     }
 }
 
+/// The CIA counts in one of OctaMED's ticks, from the tempo the loader made of
+/// the song's own number: the number is found again, and the player's
+/// arithmetic done with it.
+fn med_counts(clock: MedClock, tempo: f64) -> f64 {
+    /// What its player sets the timer to for Soundtracker's tempos, 1 to 10.
+    const OLD: [u32; 10] = [2417, 4833, 7250, 9666, 12083, 14500, 16916, 19332, 21436, 24163];
+    let tempo = tempo.max(1.0);
+    match clock {
+        MedClock::Timer => {
+            // (Where an old tempo and a new one make the same beats per
+            // minute, their timer counts are all but the same too.)
+            let old = (1..=10u32).find(|&old| (6.0 * 1_773_447.0 / 14_500.0 / old as f64 - tempo).abs() <= 0.5);
+            let count = match old {
+                Some(old) => OLD[old as usize - 1],
+                None => 470_000 / ((tempo * 0.264).round() as u32).max(11),
+            };
+            count as f64 + 1.0
+        }
+        MedClock::Beats(lines) => {
+            let lines = lines.max(1) as u32;
+            let number = (tempo * 4.0 / lines as f64).round() as u32;
+            // The player runs on every fourth interrupt.
+            4.0 * ((1_773_447 / (number * lines).max(1)) as f64 + 1.0)
+        }
+        MedClock::EightChannel => {
+            // The tempos the loader names them by, and the mix buffer of each
+            // in bytes, played at period 227.
+            const TEMPOS: [u32; 10] = [179, 164, 152, 141, 131, 123, 116, 110, 104, 99];
+            let at = TEMPOS.iter().position(|&beats| tempo.round() as u32 >= beats).unwrap_or(9);
+            (220 + 20 * at) as f64 * 227.0 / 5.0
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3958,6 +4004,33 @@ mod tests {
         assert_eq!(protracker_arpeggio(113 * 4, 2, 0, true, true), 850 * 4);
         assert_eq!(protracker_arpeggio(113 * 4, 3, 0, true, true), 802 * 4);
         assert_eq!(protracker_arpeggio(protracker_period(83, -1, true), 2, -1, true, true), 65536 * 4);
+    }
+
+    #[test]
+    fn an_amiga_tick_lasts_as_long_as_its_timer_says() {
+        // The timer counts of a tick, at the CIA's 709379 Hz.
+        let counts = |type_name: &str, tempo: f64, clock: Option<MedClock>| {
+            let mut module = module(Format::Mod, vec![Cell::default(); 4]);
+            module.channels = 4;
+            module.channel_settings = vec![Default::default(); 4];
+            module.type_name = type_name.to_string();
+            module.med_clock = clock;
+            module.set_initial_tempo(tempo);
+            let mut player = Player::new(Song::new(module), 709_379);
+            player.next_tick() as f64
+        };
+        let near = |a: f64, b: f64| (a - b).abs() <= 1.0;
+        assert!(near(counts("digi", 146.0, None), 12_147.0));
+        // SoundFX's file says 5257.
+        assert!(near(counts("sfx", 14_565.0 * 122.0 / 5_257.0, None), 5_258.0));
+        // The screen's frame.
+        assert!(near(counts("okt", 125.0, None), 14_209.0));
+        // OctaMED: 470000 over tempo 33, Soundtracker's tempo 6, 100 beats
+        // a minute of 8 lines, and the eighth of the 8-channel tempos.
+        assert!(near(counts("med", 33.0 / 0.264, Some(MedClock::Timer)), 14_243.0));
+        assert!(near(counts("med", 6.0 * 1_773_447.0 / 14_500.0 / 6.0, Some(MedClock::Timer)), 14_501.0));
+        assert!(near(counts("med", 200.0, Some(MedClock::Beats(8))), 4.0 * 2_217.0));
+        assert!(near(counts("med", 110.0, Some(MedClock::EightChannel)), 360.0 * 227.0 / 5.0));
     }
 
     #[test]
