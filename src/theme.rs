@@ -114,11 +114,29 @@ pub const BUILTIN: &[(&str, Palette)] = &[
                  aqua: 0x00fff0, orange: 0xff7a00),
     ),
     (
+        // The same the other way up: black on white, its colours as saturated as
+        // before and dark enough to read.
+        "traqueur-light",
+        palette!(bg: 0xffffff, bg_alt: 0xf2f2f2, bg_hover: 0xe2e2e2, bg_sel: 0xcccccc, border: 0xbcbcbc,
+                 fg: 0x000000, fg_dim: 0x484848, fg_faint: 0x767676, accent: 0x000000,
+                 red: 0xe6004c, green: 0x168a00, yellow: 0x8a7500, blue: 0x0066e0,
+                 purple: 0xaa00d4, aqua: 0x008577, orange: 0xc85000),
+    ),
+    (
         "kanagawa",
         palette!(bg: 0x1f1f28, bg_alt: 0x16161d, bg_hover: 0x2a2a37, bg_sel: 0x2d4f67, border: 0x363646,
                  fg: 0xdcd7ba, fg_dim: 0xc8c093, fg_faint: 0x727169, accent: 0x7e9cd8,
                  red: 0xe46876, green: 0x98bb6c, yellow: 0xe6c384, blue: 0x7e9cd8, purple: 0x957fb8,
                  aqua: 0x7aa89f, orange: 0xffa066),
+    ),
+    (
+        // kanagawa.nvim's Lotus. Its own comment grey is too pale here, so text
+        // steps one ink darker throughout.
+        "kanagawa-lotus",
+        palette!(bg: 0xf2ecbc, bg_alt: 0xe5ddb0, bg_hover: 0xd5cea3, bg_sel: 0xb5cbd2, border: 0xc9cbd1,
+                 fg: 0x43436c, fg_dim: 0x545464, fg_faint: 0x716e61, accent: 0x4d699b,
+                 red: 0xc84053, green: 0x6f894e, yellow: 0x77713f, blue: 0x4d699b,
+                 purple: 0x624c83, aqua: 0x597b75, orange: 0xcc6d00),
     ),
     (
         "gruvbox-dark",
@@ -142,11 +160,28 @@ pub const BUILTIN: &[(&str, Palette)] = &[
                  aqua: 0x94e2d5, orange: 0xfab387),
     ),
     (
+        // Latte has no darker shades: its green, yellow and peach are darkened
+        // from 40a02b, df8e1d and fe640b.
+        "catppuccin-latte",
+        palette!(bg: 0xeff1f5, bg_alt: 0xe6e9ef, bg_hover: 0xccd0da, bg_sel: 0xbcc0cc, border: 0xacb0be,
+                 fg: 0x4c4f69, fg_dim: 0x6c6f85, fg_faint: 0x7c7f93, accent: 0x8839ef,
+                 red: 0xd20f39, green: 0x3f9d2a, yellow: 0xc07a19, blue: 0x1e66f5,
+                 purple: 0x8839ef, aqua: 0x179299, orange: 0xef5801),
+    ),
+    (
         "tokyo-night",
         palette!(bg: 0x1a1b26, bg_alt: 0x16161e, bg_hover: 0x292e42, bg_sel: 0x33467c, border: 0x292e42,
                  fg: 0xc0caf5, fg_dim: 0xa9b1d6, fg_faint: 0x5d668f, accent: 0x7aa2f7,
                  red: 0xf7768e, green: 0x9ece6a, yellow: 0xe0af68, blue: 0x7aa2f7, purple: 0xbb9af7,
                  aqua: 0x7dcfff, orange: 0xff9e64),
+    ),
+    (
+        // fg_dim is Day's fg_dark (6172b0) darkened, to stay above the faint text.
+        "tokyo-night-day",
+        palette!(bg: 0xe1e2e7, bg_alt: 0xd0d5e3, bg_hover: 0xc4c8da, bg_sel: 0xb7c1e3, border: 0xb4b5b9,
+                 fg: 0x3760bf, fg_dim: 0x515f99, fg_faint: 0x68709a, accent: 0x2e7de9,
+                 red: 0xf52a65, green: 0x587539, yellow: 0x8c6c3e, blue: 0x2e7de9,
+                 purple: 0x7847bd, aqua: 0x007197, orange: 0xb15c00),
     ),
     (
         "nord",
@@ -170,11 +205,38 @@ pub const BUILTIN: &[(&str, Palette)] = &[
                  aqua: 0x2aa198, orange: 0xcb4b16),
     ),
     (
+        // Text is one tone darker than Solarized assigns it. Hover, selection and
+        // border are ours, as are a slightly darker green, yellow and cyan.
+        "solarized-light",
+        palette!(bg: 0xfdf6e3, bg_alt: 0xeee8d5, bg_hover: 0xe4ddc8, bg_sel: 0xd9d2bc, border: 0xcdc6b0,
+                 fg: 0x073642, fg_dim: 0x586e75, fg_faint: 0x657b83, accent: 0x268bd2,
+                 red: 0xdc322f, green: 0x829600, yellow: 0xb38700, blue: 0x268bd2,
+                 purple: 0x6c71c4, aqua: 0x299d94, orange: 0xcb4b16),
+    ),
+    (
         "one-dark",
         palette!(bg: 0x282c34, bg_alt: 0x21252b, bg_hover: 0x2c313a, bg_sel: 0x3e4451, border: 0x3b4048,
                  fg: 0xabb2bf, fg_dim: 0x8b92a0, fg_faint: 0x6f7683, accent: 0x61afef,
                  red: 0xe06c75, green: 0x98c379, yellow: 0xe5c07b, blue: 0x61afef, purple: 0xc678dd,
                  aqua: 0x56b6c2, orange: 0xd19a66),
+    ),
+    (
+        // Atom's One Light. Its mono-3 is darkened for faint text. It has no yellow
+        // apart from a second orange, so that one is ours.
+        "one-light",
+        palette!(bg: 0xfafafa, bg_alt: 0xeaeaeb, bg_hover: 0xe2e2e3, bg_sel: 0xcbd2f9, border: 0xdbdbdc,
+                 fg: 0x383a42, fg_dim: 0x696c77, fg_faint: 0x84858d, accent: 0x4078f2,
+                 red: 0xe45649, green: 0x50a14f, yellow: 0x9a7b00, blue: 0x4078f2,
+                 purple: 0xa626a4, aqua: 0x0184bc, orange: 0xb76b01),
+    ),
+    (
+        // Green is the Neovim port's "leaf". Gold and rose (as orange) are darkened
+        // from ea9d34 and d7827e; border and fg_dim are ours.
+        "rose-pine-dawn",
+        palette!(bg: 0xfaf4ed, bg_alt: 0xf2e9e1, bg_hover: 0xdfdad9, bg_sel: 0xcecacd, border: 0xbcb8c0,
+                 fg: 0x464261, fg_dim: 0x5f5b7a, fg_faint: 0x797593, accent: 0x907aa9,
+                 red: 0xb4637a, green: 0x6d8f89, yellow: 0xc67b15, blue: 0x286983,
+                 purple: 0x907aa9, aqua: 0x56949f, orange: 0xd1716c),
     ),
     // --- after the trackers themselves ---------------------------------
     (
@@ -452,6 +514,18 @@ mod tests {
             ] {
                 let ratio = contrast(text, under);
                 assert!(ratio >= 3.0, "{name}: {what} is {ratio:.1}");
+            }
+        }
+    }
+
+    #[test]
+    fn hues_stand_out_on_light_backgrounds() {
+        // The pattern and the thin oscilloscope traces are drawn in these.
+        for (name, p) in BUILTIN.iter().filter(|(_, p)| contrast(p.bg, 0) > contrast(p.fg, 0)) {
+            for slot in &COLOR_NAMES[8..] {
+                let mut p = *p;
+                let ratio = contrast(*p.slot(slot).unwrap(), p.bg);
+                assert!(ratio >= 3.0, "{name}: {slot} is {ratio:.2}");
             }
         }
     }

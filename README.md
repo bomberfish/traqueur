@@ -285,11 +285,13 @@ fast = false             # encode sooner, for larger files and more work for the
 accent = "#ff8800"
 ```
 
-Themes: `traqueur` (white on black, the default), `kanagawa`,
-`gruvbox-dark`, `gruvbox-light`, `catppuccin-mocha`, `tokyo-night`,
-`nord`, `dracula`, `solarized-dark`, `one-dark`, and a set after the
-trackers themselves: `fasttracker`, `impulse`, `protracker`,
-`screamtracker`, `openmpt`, `milkytracker`, `renoise`. Define your own
+Themes: `traqueur` (white on black, the default), `traqueur-light`,
+`kanagawa`, `kanagawa-lotus`, `gruvbox-dark`, `gruvbox-light`,
+`catppuccin-mocha`, `catppuccin-latte`, `tokyo-night`, `tokyo-night-day`,
+`nord`, `dracula`, `solarized-dark`, `solarized-light`, `one-dark`,
+`one-light`, `rose-pine-dawn`, and a set after the trackers themselves:
+`fasttracker`, `impulse`, `protracker`, `screamtracker`, `openmpt`,
+`milkytracker`, `renoise`. Define your own
 under `[themes.<name>]` with the same keys as `[colors]`.
 
 ## How it is put together
