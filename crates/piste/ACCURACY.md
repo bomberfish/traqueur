@@ -548,6 +548,41 @@ What remains:
   the next finetune's (11 cents off), and one with a sample for each octave,
   far transposed, plays an octave low.
 
+### OctaMED songs mixed in software
+
+MMD2 and MMD3 songs may ask OctaMED Soundstudio to mix them, on up to 64
+tracks. Its author's player for them, `promixplayer.a`, was made to write down
+each track's frequency and volume in UADE, for 60 songs and half a minute of
+each: of some 354,000 track-ticks 25,000 agreed with piste, and now 332,700 do. As
+sound, spectra are 0.89 alike to UADE's from 0.74, and 56 of 59 songs closer.
+(`player/soundstudio.rs` has its pitches and its effects.)
+
+- It counts in hertz, from an equal-tempered table that loses a few on the
+  way, with finetunes added in hertz. Slides, glides and vibrato turn that into
+  a period, move it, and turn it back.
+- It takes the clock for an NTSC Amiga's wherever it runs, so on a PAL one, as
+  UADE is, pitches are 16 cents lower and ticks 0.9% longer than they say.
+- Its echo, on one side or crossing over, and its stereo separation were not
+  played at all. More than half of the songs have the echo on.
+- What it mixes for the left comes out on the right, and a song without its
+  stereo flag is in mono.
+- Commands `13` (a vibrato to one side), `21` and `22` (slides by a share of
+  the frequency) and `2F` (echo and separation) did nothing. Nor, in any OctaMED
+  song, did `FFE`, which stops it: 22 of the 60 end with one.
+
+Where piste does not follow it, as the tracker cannot have done the same:
+
+- it never stores a new tempo, and so plays on at the first one;
+- it cuts command numbers to five bits on every tick but the first, and plays
+  `20` to `22` as `00` to `02`, though it has code for them;
+- it plays an instrument meant for a sound card a semitone high;
+- it knows nothing of the finer volumes MED Soundstudio wrote on a PC, up to
+  127, which piste halves.
+
+What remains: a slide in a second command beside another is kept to a quarter
+of its fineness; and on an Amiga with a floating-point unit the table would be
+exact, up to three cents higher.
+
 ### MED before the modules
 
 MED's own files, `MED\x02` (1.12), `MED\x03` (2.00) and `MED\x04` (2.10 to

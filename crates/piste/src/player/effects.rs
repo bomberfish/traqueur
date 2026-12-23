@@ -1713,7 +1713,7 @@ pub(super) fn bend(period: i32, amount: i32, rule: Slides) -> i32 {
 
 /// OctaMED's vibrato, in Paula's periods: by its command `4`, or half as deep
 /// by `14`.
-fn med_vibrato(position: u8, depth: u8, shallow: bool) -> i32 {
+pub(super) fn med_vibrato(position: u8, depth: u8, shallow: bool) -> i32 {
     const SINE: [i32; 17] = [0, 25, 49, 71, 90, 106, 117, 125, 127, 125, 117, 106, 90, 71, 49, 25, 0];
     let at = (position >> 3) as usize & 31;
     let wave = if at <= 16 { SINE[at] } else { -SINE[at - 16] };
@@ -1721,7 +1721,7 @@ fn med_vibrato(position: u8, depth: u8, shallow: bool) -> i32 {
 }
 
 /// How far up MED's arpeggio, or OctaMED's, is on a tick.
-fn med_arpeggio(kind: Arpeggio, parameter: u8, tick: u32) -> i32 {
+pub(super) fn med_arpeggio(kind: Arpeggio, parameter: u8, tick: u32) -> i32 {
     let (high, low) = ((parameter >> 4) as i32, (parameter & 15) as i32);
     match (tick % 3, kind) {
         (2, _) => 0,

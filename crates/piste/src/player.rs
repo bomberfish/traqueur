@@ -23,6 +23,7 @@ mod soundblaster;
 mod screamtracker2;
 mod oktalyzer;
 mod soundfx;
+mod soundstudio;
 mod synth;
 mod ultratracker;
 mod unis669;
@@ -93,6 +94,7 @@ struct Channel {
     med: MedHold,
     soundfx: soundfx::State,
     oktalyzer: oktalyzer::State,
+    mixed: soundstudio::State,
     /// The cell on the current row and its decoded effect.
     cell: Cell,
     fx: Fx,
@@ -511,6 +513,8 @@ pub struct Player {
     audition: Option<usize>,
     /// The song's echo, if it has one.
     echo: Option<echo::Echo>,
+    /// ...or OctaMED Soundstudio's.
+    med_mix: Option<soundstudio::Effects>,
     /// Scream Tracker's AdLib chip, for songs with AdLib channels.
     adlib: Option<Box<adlib::Adlib>>,
     /// States passed while seeking, in order of time, to seek from again.
@@ -769,6 +773,7 @@ impl Player {
             impulse_seed: crate::tables::IMPULSE_SEED,
             audition: None,
             echo: None,
+            med_mix: None,
             adlib: None,
             checkpoints: Vec::new(),
             checkpoint_spacing: CHECKPOINT_SPACING,
@@ -1089,7 +1094,7 @@ impl Player {
     /// AdLib chip cannot be copied: their songs are always replayed.)
     fn keep_checkpoint(&mut self) {
         let due = self.checkpoints.last().map_or(0.0, |state| state.seconds) + self.checkpoint_spacing;
-        if self.seconds < due || self.echo.is_some() || self.adlib.is_some() {
+        if self.seconds < due || self.echo.is_some() || self.med_mix.is_some() || self.adlib.is_some() {
             return;
         }
         if self.checkpoints.len() == CHECKPOINTS {
@@ -1190,6 +1195,7 @@ impl Player {
             impulse_seed: self.impulse_seed,
             audition: self.audition,
             echo: None,
+            med_mix: None,
             adlib: None,
             checkpoints: Vec::new(),
             checkpoint_spacing: CHECKPOINT_SPACING,
@@ -1295,6 +1301,7 @@ impl Player {
             && module.channel_settings.iter().any(|channel| channel.adlib.is_some())
             && module.samples.iter().any(|sample| sample.adlib.is_some());
         self.adlib = adlib.then(|| Box::new(adlib::Adlib::new(self.rate)));
+        self.med_mix = module.med_mix.as_ref().map(soundstudio::Effects::new).filter(|effects| !effects.idle());
         self.echo = module.echo.as_ref().map(|settings| {
             let mut echo = echo::Echo::new(settings, module.channels, CHUNK);
             echo.clear(self.rate);
@@ -1623,6 +1630,9 @@ impl Player {
         if let Some(echo) = self.echo.as_mut() {
             echo.process(self.rate, left, right);
         }
+        if let Some(effects) = self.med_mix.as_mut() {
+            effects.process(self.rate, left, right);
+        }
         if let Some(mixing) = &self.sound_blaster {
             mixing.bring_down(separation, left, right);
         }
@@ -1777,6 +1787,11 @@ impl Player {
                 self.med_pairs(module);
             }
         }
+        if soundstudio::made(module) {
+            for channel in 0..self.channels.len() {
+                self.soundstudio_tick(module, channel);
+            }
+        }
         if soundfx::made(module) {
             for channel in 0..self.channels.len() {
                 self.soundfx_tick(module, channel);
@@ -1843,7 +1858,6 @@ impl Player {
             let count = 1_193_180 / hertz;
             return Some(self.rate as f64 * count as f64 * 132.0 / 157_500_000.0 / self.tempo_factor);
         }
-        const CIA_CLOCK: f64 = 28_375_160.0 / 40.0;
         const VBLANK: f64 = 28_375_160.0 / 8.0 / (313.0 * 227.0);
         let cia = |count: u32| count as f64 + 1.0;
         let tempo = self.tempo as f64 + self.tempo_fraction as f64 / TEMPO_UNIT as f64;
@@ -2228,6 +2242,9 @@ impl Player {
 
     /// Playback rate in Hz for a period.
     fn frequency(&self, module: &Module, period: f64, c5_speed: u32) -> f64 {
+        if period < 0.0 && soundstudio::made(module) {
+            return -period * soundstudio::PAL;
+        }
         match module.pitch {
             Pitch::Family => {}
             _ if period <= 0.0 => return 0.0,
@@ -2522,6 +2539,9 @@ impl Player {
         state.c5_speed = c5_speed;
         state.finetune = finetune;
         state.period = period;
+        if soundstudio::made(module) {
+            state.mixed.start(note, finetune);
+        }
         // (ProTracker keeps the glide's target from before.)
         if !self.quirks.has(Quirk::GlideTargetSticks) {
             state.target_period = period;
@@ -3393,7 +3413,8 @@ impl Player {
                     period = 0.0;
                 }
             }
-            let period = if linear || self.hertz(module) || module.format == Format::Xm { period } else { period.max(1.0) };
+            let in_hertz = self.hertz(module) || period < 0.0 && soundstudio::made(module);
+            let period = if linear || in_hertz || module.format == Format::Xm { period } else { period.max(1.0) };
             // Scream Tracker limits only the pitch heard, not the channel's.
             let period = if module.format == Format::S3m && self.quirks.has(Quirk::St3PeriodLimits) {
                 // As a sixteen-bit speed: 0 stops the note, and below 0 is
@@ -3875,6 +3896,9 @@ impl GlobalLatch {
     }
 }
 
+/// How often an Amiga's CIA timer counts in a second.
+const CIA_CLOCK: f64 = 28_375_160.0 / 40.0;
+
 /// The CIA counts in one of OctaMED's ticks, from the tempo the loader made of
 /// the song's own number: the number is found again, and the player's
 /// arithmetic done with it.
@@ -3903,6 +3927,9 @@ fn med_counts(clock: MedClock, tempo: f64) -> f64 {
             let number = (tempo / 4.0).round().max(1.0) as u32;
             (625_000 / number) as f64 * 0.709379
         }
+        // Of 709376 a second; by beats, ten seconds over beats and lines.
+        MedClock::Mixed(None) => (470_000 / ((tempo * 0.264).round() as u32).max(8)) as f64 * CIA_CLOCK / 709_376.0 / soundstudio::PAL,
+        MedClock::Mixed(Some(_)) => CIA_CLOCK * 2.5 / tempo / soundstudio::PAL,
         MedClock::EightChannel => {
             // The tempos the loader names them by, and the mix buffer of each
             // in bytes, played at period 227.
@@ -4310,6 +4337,9 @@ mod tests {
         assert!(near(counts("med", 6.0 * 1_773_447.0 / 14_500.0 / 6.0, Some(MedClock::Timer)), 14_501.0));
         assert!(near(counts("med", 200.0, Some(MedClock::Beats(8))), 4.0 * 2_217.0));
         assert!(near(counts("med", 110.0, Some(MedClock::EightChannel)), 360.0 * 227.0 / 5.0));
+        // Mixed: 470000 / 33 of 709376ths of a second, and 130 beats of 4.
+        assert!(near(counts("med", 33.0 / 0.264, Some(MedClock::Mixed(None))), 14_242.0 / soundstudio::PAL));
+        assert!(near(counts("med", 130.0, Some(MedClock::Mixed(Some(4)))), 28_375_160.0 / 40.0 / 52.0 / soundstudio::PAL));
     }
 
     #[test]

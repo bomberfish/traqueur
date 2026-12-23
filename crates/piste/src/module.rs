@@ -576,6 +576,24 @@ pub struct Echo {
     pub channels: Vec<bool>,
 }
 
+/// What OctaMED Soundstudio does to all it has mixed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MedMix {
+    /// 0 for no echo, 1 for one that stays on its side, 2 for one that comes
+    /// back on the other.
+    pub echo: u8,
+    /// How often an echo is halved.
+    pub echo_depth: u8,
+    /// Its delay in milliseconds.
+    pub echo_length: u16,
+    /// -4..=4: below 0 each side has some of the other added to it, half of it
+    /// at -4, and above 0 taken from it, half at 4.
+    pub separation: i8,
+    /// In stereo: its player has what it mixes for the left on the Amiga's
+    /// right, and the other way about.
+    pub stereo: bool,
+}
+
 /// How Scream Tracker 3 drove a Gravis Ultrasound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ultrasound {
@@ -850,6 +868,13 @@ pub const EFFECT_MED_SHALLOW_VIBRATO: u8 = 73;
 /// OctaMED's `FF4` and `FF5`, for triplets: the note waits until a third of
 /// the row is over, or with a parameter of 2, two.
 pub const EFFECT_MED_TRIPLET: u8 = 74;
+/// OctaMED Soundstudio's commands `21` and `22`: on every tick the pitch goes
+/// up, or down, by the parameter's 2048ths of itself.
+pub const EFFECT_MED_SHARE_UP: u8 = 75;
+pub const EFFECT_MED_SHARE_DOWN: u8 = 76;
+/// Its command `2F`, which changes a [`MedMix`]: `E1` to `E6` the depth of
+/// the echo, from the faintest, and `DC` to `D4` the separation, -4 to 4.
+pub const EFFECT_MED_MIX: u8 = 77;
 
 /// What OctaMED's tempo counts, which says how its player times a tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -865,6 +890,10 @@ pub enum MedClock {
     /// MED 1.12's: a tick is 625000 / tempo microseconds, and the module's
     /// tempo is four times the song's.
     Microseconds,
+    /// Lengths of OctaMED Soundstudio's own mix: by a tempo as the timer's, or
+    /// by beats per minute with this many lines to the beat. Such songs count
+    /// pitch in hertz.
+    Mixed(Option<u8>),
 }
 
 #[derive(Clone, Debug)]
@@ -1031,6 +1060,8 @@ pub struct Module {
     pub native_interpolation: crate::mixer::Interpolation,
     /// IT: the song's own MIDI macros, when it brings any.
     pub macros: Option<Macros>,
+    /// OctaMED Soundstudio's echo and stereo separation.
+    pub med_mix: Option<MedMix>,
     /// An echo some channels play through.
     pub echo: Option<Echo>,
     /// The quirks of the tracker that made the file.
@@ -1134,6 +1165,7 @@ impl Module {
                 Format::Xm | Format::It => crate::mixer::Interpolation::Linear,
             },
             macros: None,
+            med_mix: None,
             echo: None,
             quirks: crate::quirks::Quirks::of(format),
             rows_per_beat: 4,

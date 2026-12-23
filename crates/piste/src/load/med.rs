@@ -97,6 +97,7 @@ const FLAG_8_CHANNEL: u8 = 0x40;
 const FLAG2_BEAT_MASK: u8 = 0x1F;
 const FLAG2_BPM: u8 = 0x20;
 const FLAG2_MIX: u8 = 0x80;
+const FLAG3_STEREO: u32 = 0x01;
 const FLAG3_FREE_PAN: u32 = 0x02;
 
 // Instrument types: negative ones are synthesised.
@@ -421,13 +422,12 @@ fn tempo_to_bpm(tempo: u32, timing: &Timing) -> f64 {
 }
 
 impl Timing {
-    /// The clock the Amiga's players keep for this song. A software-mixed
-    /// song's ticks are lengths of its mix, which are not worked out here.
+    /// The clock the Amiga's players keep for this song.
     fn clock(&self) -> Option<MedClock> {
         if self.eight_channel {
             Some(MedClock::EightChannel)
         } else if self.software_mixing {
-            None
+            Some(MedClock::Mixed(self.bpm_mode.then_some(self.rows_per_beat)))
         } else if self.bpm_mode {
             Some(MedClock::Beats(self.rows_per_beat))
         } else {
@@ -479,6 +479,10 @@ enum Fx {
     OffsetPercentage,
     SynthJump,
     Triplet,
+    OldVibrato,
+    ShareUp,
+    ShareDown,
+    Mix,
     TonePortaDuration,
     Hold,
 }
@@ -493,6 +497,9 @@ impl Fx {
             Fx::SynthJump => 2,
             // (As the other delays.)
             Fx::Triplet => Fx::Extended.weight(),
+            Fx::OldVibrato => Fx::Vibrato.weight(),
+            Fx::Mix => Fx::Panning.weight(),
+            Fx::ShareUp | Fx::ShareDown => Fx::PortaUp.weight(),
             Fx::Tremolo => 3,
             Fx::Vibrato | Fx::ShallowVibrato => 4,
             Fx::ExtraFinePorta => 5,
@@ -841,6 +848,8 @@ fn convert_effect(cell: &mut Entry, command: u8, param: u8, param2: u8, context:
             // The Amiga's filter, off and on.
             0xF8 | 0xF9 => (Fx::Extended, 0xF9 - param),
             0xFD => (Fx::TonePortaDuration, 0),
+            // The song stops: it goes on past its last block.
+            0xFE => (Fx::PositionJump, 0xFF),
             0xFF => {
                 if !cell.has_note() {
                     cell.note = NOTE_CUT;
@@ -853,6 +862,8 @@ fn convert_effect(cell: &mut Entry, command: u8, param: u8, param2: u8, context:
         // Fine slides.
         0x11 => (Fx::Extended, 0x10 | low),
         0x12 => (Fx::Extended, 0x20 | low),
+        // Up by so much, for three ticks.
+        0x13 if param != 0 => (Fx::OldVibrato, param),
         // Vibrato as deep as ProTracker's.
         0x14 => (Fx::ShallowVibrato, param),
         0x15 => (Fx::Extended, 0x50 | (param & 0x0F)),
@@ -871,6 +882,9 @@ fn convert_effect(cell: &mut Entry, command: u8, param: u8, param2: u8, context:
         0x1F if param & 0x0F != 0 => (Fx::Extended, 0x90 | param),
         // Play the sample backwards.
         0x20 if param == 0 && param2 == 0 && cell.has_note() => (Fx::ExtraFinePorta, 0x9F),
+        0x21 if timing.software_mixing => (Fx::ShareUp, param),
+        0x22 if timing.software_mixing => (Fx::ShareDown, param),
+        0x2F if timing.software_mixing => (Fx::Mix, param),
         0x29 if param2 > 0 => (Fx::OffsetPercentage, (param as u32 * 0x100 / param2 as u32).min(255) as u8),
         0x2E if param <= 0x10 || param >= 0xF0 => {
             // -16..=16, left to right.
@@ -1589,6 +1603,10 @@ fn read_songs(file: &mut Cursor, version: u8, channels: usize, song_count: usize
                     setting.pan = (pan * 8).min(255) as u8;
                 }
             }
+            if !hardware_mixing && (pans == 0 || be32(&song.body, 20) & FLAG3_STEREO == 0) {
+                // Mixed in mono, or with nowhere said for the tracks to be.
+                settings.iter_mut().for_each(|setting| setting.pan = 128);
+            }
             sections_missing = !file.seek(be32(&song.body, 4) as u64) || !file.can_read(song.length as usize * 2);
             if !sections_missing {
                 jumps = read_sections(file, &song, first_block, &mut orders);
@@ -1970,6 +1988,10 @@ fn effect(entry: &Entry, below: Option<&Entry>, extended: bool) -> (u8, u8) {
         Fx::ExtraParam => (EFFECT_PARAMETER_LOW, param),
         Fx::SynthJump => (EFFECT_SYNTH_JUMP, param),
         Fx::Triplet => (crate::module::EFFECT_MED_TRIPLET, param),
+        Fx::OldVibrato => (crate::module::EFFECT_MED_VIBRATO, param),
+        Fx::ShareUp => (crate::module::EFFECT_MED_SHARE_UP, param),
+        Fx::Mix => (crate::module::EFFECT_MED_MIX, param),
+        Fx::ShareDown => (crate::module::EFFECT_MED_SHARE_DOWN, param),
         Fx::Hold => (EFFECT_HOLD, param),
         Fx::ExtraFinePorta | Fx::Midi | Fx::ChannelVolume | Fx::OffsetPercentage => (0, 0),
     }
@@ -2063,6 +2085,18 @@ pub fn load(data: &[u8]) -> Result<Module> {
     module.warnings = std::mem::take(&mut songs.warnings);
     if song_count > 1 {
         module.warnings.push(format!("The file holds {song_count} songs: only the first is played"));
+    }
+
+    if version >= 2 && !hardware_mixing {
+        let [echo, depth, length_high, length_low, separation] = std::array::from_fn(|at| song.body[28 + at]);
+        let stereo = be32(&song.body, 20) & FLAG3_STEREO != 0;
+        module.med_mix = Some(crate::module::MedMix {
+            echo,
+            echo_depth: depth.min(15),
+            echo_length: u16::from_be_bytes([length_high, length_low]),
+            separation: if stereo { (separation as i8).clamp(-4, 4) } else { 0 },
+            stereo,
+        });
     }
 
     // The first song's settings.
@@ -2810,6 +2844,36 @@ mod tests {
     }
 
     #[test]
+    fn a_mixed_song_keeps_its_echo_and_its_sides() {
+        let song = TestSong {
+            flags2: FLAG2_MIX,
+            sequences: vec![(vec![0], Vec::new())],
+            sections: vec![0],
+            pans: vec![-16, 16, 0, 8],
+            blocks: vec![TestBlock { tracks: 4, rows: 2, cells: vec![(0, 0, [13, 1, 0x21, 5]), (0, 1, [0, 0, 0x2F, 0xE2]), (1, 0, [0, 0, 0x0F, 0xFE])] }],
+            ..TestSong::default()
+        };
+        let sample = TestSample { data: vec![1; 8], ..TestSample::default() };
+        let mut file = TestFile { version: 3, songs: vec![song], samples: vec![sample] }.build();
+        let at = be32(&file, 8) as usize;
+        file[at + 536..at + 541].copy_from_slice(&[2, 3, 0x01, 0x2C, 0xFE]);
+        file[at + 531] |= 1;
+        let module = load(&file).unwrap();
+        assert_eq!(module.med_clock, Some(MedClock::Mixed(None)));
+        assert_eq!(module.med_mix, Some(crate::module::MedMix { echo: 2, echo_depth: 3, echo_length: 300, separation: -2, stereo: true }));
+        assert_eq!(cell(&module, 0, 0, 0).effect, crate::module::EFFECT_MED_SHARE_UP);
+        assert_eq!((cell(&module, 0, 0, 1).effect, cell(&module, 0, 0, 1).param), (crate::module::EFFECT_MED_MIX, 0xE2));
+        // The song stops: off to where there is nothing.
+        assert_eq!(cell(&module, 0, 1, 0), effect_cell(11, 0xFF));
+        assert_eq!((module.channel_settings[0].pan, module.channel_settings[1].pan), (0, 255));
+        // Without the flag for it, all in the middle.
+        file[at + 531] &= !1;
+        let module = load(&file).unwrap();
+        assert!(module.channel_settings.iter().all(|channel| channel.pan == 128));
+        assert!(!module.med_mix.unwrap().stereo);
+    }
+
+    #[test]
     fn tempo_conversion() {
         let load_with = |tempo: u16, tempo2: u8, flags: u8, flags2: u8| {
             let song = TestSong { tempo, tempo2, flags, flags2, orders: vec![0], ..TestSong::default() };
@@ -2990,7 +3054,10 @@ mod tests {
             ..TestSong::default()
         };
         let sample = TestSample { data: vec![1, 2, 3, 4], volume: 64, ..TestSample::default() };
-        let module = load(&TestFile { version: 3, songs: vec![song], samples: vec![sample] }.build()).unwrap();
+        let mut file = TestFile { version: 3, songs: vec![song], samples: vec![sample] }.build();
+        let flags3 = be32(&file, 8) as usize + 531;
+        file[flags3] |= FLAG3_STEREO as u8;
+        let module = load(&file).unwrap();
         assert_eq!(module.tracker, "OctaMED Soundstudio (MMD3)");
         assert_eq!(module.orders, [0, 1, ORDER_SKIP, ORDER_SKIP, ORDER_END]);
         // MED Soundstudio's notes start two octaves lower.
