@@ -201,9 +201,51 @@ pub fn trigger(samples: &[f32], window: usize, scratch: &mut Vec<f32>, memory: &
     (best, phase)
 }
 
+/// Smooths `samples` with two passes of an average over `radius` to either
+/// side, which moves nothing sideways. Fewer are averaged at the ends.
+pub fn smooth(samples: &mut [f32], radius: usize, scratch: &mut Vec<f32>) {
+    for _ in 0..2 {
+        scratch.clear();
+        scratch.extend_from_slice(samples);
+        let mut sum: f64 = scratch.iter().take(radius).map(|&sample| sample as f64).sum();
+        let mut count = scratch.len().min(radius);
+        for (index, out) in samples.iter_mut().enumerate() {
+            if let Some(&next) = scratch.get(index + radius) {
+                sum += next as f64;
+                count += 1;
+            }
+            if index > radius {
+                sum -= scratch[index - radius - 1] as f64;
+                count -= 1;
+            }
+            *out = (sum / count as f64) as f32;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smoothing_is_even_and_keeps_a_level() {
+        let mut scratch = Vec::new();
+        let mut level = vec![0.5; 20];
+        smooth(&mut level, 3, &mut scratch);
+        assert!(level.iter().all(|value| (value - 0.5).abs() < 1e-6));
+        let mut click = vec![0.0; 21];
+        click[10] = 9.0;
+        smooth(&mut click, 1, &mut scratch);
+        for (value, wanted) in click[7..14].iter().zip([0.0, 1.0, 2.0, 3.0, 2.0, 1.0, 0.0]) {
+            assert!((value - wanted).abs() < 1e-6, "{click:?}");
+        }
+        // Wider than what there is.
+        for length in 0..4 {
+            let mut short = vec![1.0; length];
+            smooth(&mut short, 10, &mut scratch);
+            assert_eq!(short, vec![1.0; length]);
+        }
+    }
 
     #[test]
     fn trigger_locks_onto_a_sine() {

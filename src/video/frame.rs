@@ -14,7 +14,7 @@ use gpui::{
 };
 
 use crate::audio::ScopeStore;
-use crate::oscilloscope::{Canvas, LabelGrid, Scopes, Shape, View, paint, smooth_level};
+use crate::oscilloscope::{Canvas, LabelGrid, Pen, Scopes, Shape, View, paint, smooth_level};
 use crate::theme::Theme;
 
 /// A frame is laid out this many logical pixels along its shorter side and
@@ -31,6 +31,7 @@ pub struct Look {
     pub coloured: bool,
     /// Each channel's left above its right, in a module with stereo samples.
     pub stereo: bool,
+    pub pen: Pen,
 }
 
 /// The channel numbers in the corners, in the app's bundled font.
@@ -112,6 +113,7 @@ impl Frames {
             theme: &self.look.theme,
             coloured: self.look.coloured,
             stereo: self.look.stereo,
+            pen: self.look.pen,
             origin: [0.0, 0.0],
             size,
             scale: *scale,
@@ -287,7 +289,7 @@ mod tests {
     fn look(coloured: bool) -> Look {
         let config = Config::default();
         let (palette, _) = resolve_palette(&config);
-        Look { theme: Theme::build_for(&config, palette, "".into(), false), coloured, stereo: false }
+        Look { theme: Theme::build_for(&config, palette, "".into(), false), coloured, stereo: false, pen: Pen::new(&config.ui) }
     }
 
     /// A store holding `channels` sines of different pitches, the second

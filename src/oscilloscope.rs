@@ -4,9 +4,10 @@
 //! [`Scopes::plan`] and [`paint`]; each only has its own [`Canvas`], which
 //! passes shapes on to GPUI's renderer.
 
-use gpui::{Hsla, Path, PathBuilder, point, px};
+use gpui::{Hsla, LineJoin, Path, PathBuilder, PathStyle, StrokeOptions, point, px};
 
 use crate::audio::ScopeStore;
+use crate::config::UiConfig;
 use crate::dsp;
 use crate::theme::Theme;
 
@@ -15,8 +16,36 @@ pub const CHANNEL_SPAN: f32 = 0.022;
 /// Seconds of signal shown in the master scope.
 pub const MASTER_SPAN: f32 = 0.030;
 
-/// Width of a trace, in logical pixels.
-pub const TRACE_WIDTH: f32 = 1.25;
+/// The widths a trace can have, in logical pixels.
+pub const TRACE_WIDTHS: (f32, f32) = (0.5, 6.0);
+/// Seconds to each side of a sample that full smoothing takes in.
+const SMOOTHING_REACH: f32 = 0.0008;
+
+/// How the waves are drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pen {
+    /// Width of the line, in logical pixels.
+    pub width: f32,
+    /// How much to smooth the waves first, in percent.
+    pub smoothing: u32,
+}
+
+impl Pen {
+    pub fn new(config: &UiConfig) -> Pen {
+        let (least, most) = TRACE_WIDTHS;
+        // (Written this way round, not a number is the least.)
+        Pen { width: config.trace_width.max(least).min(most), smoothing: config.trace_smoothing.min(100) }
+    }
+
+    /// Smooths `samples` at `rate` as the pen is set to, for drawing only.
+    pub fn smooth(&self, samples: &mut [f32], rate: u32, scratch: &mut Vec<f32>) {
+        if self.smoothing > 0 {
+            // Two passes, each reaching half as far.
+            let reach = SMOOTHING_REACH / 2.0 * self.smoothing as f32 / 100.0;
+            dsp::smooth(samples, ((rate as f32 * reach).round() as usize).max(1), scratch);
+        }
+    }
+}
 
 pub fn faded(color: Hsla, alpha: f32) -> Hsla {
     Hsla { a: color.a * alpha, ..color }
@@ -74,19 +103,21 @@ pub fn cell_edges(
 }
 
 /// The polyline of `samples` drawn as a waveform across the box at
-/// `origin` of `size`, scaled by `gain`, into `points`. Empty when the box
-/// or the signal is too small to draw.
+/// `origin` of `size`, scaled by `gain`, into `points`, with room for a line
+/// of `line` wide. Empty when the box or the signal is too small to draw.
 ///
 /// Each pixel column gets the minimum and maximum of the samples under it,
 /// so narrow scopes still show the envelope instead of aliasing. `phase` is
 /// the fraction of a sample by which the trace is nudged sideways, so that
 /// a triggered wave sits still to better than a sample.
+#[allow(clippy::too_many_arguments)]
 pub fn trace_points(
     origin: [f32; 2],
     size: [f32; 2],
     samples: &[f32],
     phase: f32,
     gain: f32,
+    line: f32,
     points: &mut Vec<[f32; 2]>,
 ) {
     points.clear();
@@ -95,7 +126,7 @@ pub fn trace_points(
         return;
     }
     let middle = origin[1] + size[1] / 2.0;
-    let half = size[1] / 2.0 - 1.5;
+    let half = (size[1] / 2.0 - (line / 2.0 + 0.875)).max(0.0);
     let level = |sample: f32| middle - half * (sample * gain).clamp(-1.0, 1.0);
 
     // One column per 1.5 px keeps the vertex count down without visibly
@@ -217,7 +248,8 @@ pub fn smooth_level(level: &mut f32, target: f32, dt: f32) {
 pub enum Shape {
     /// A rectangle (left, top, width, height), its edges on device pixels.
     Quad { rect: [f32; 4], color: Hsla },
-    Trace { points: Vec<[f32; 2]>, color: Hsla },
+    /// A line of `width` through `points`.
+    Trace { points: Vec<[f32; 2]>, width: f32, color: Hsla },
     /// Text with its baseline at `origin`, one advance per character.
     Text { text: String, origin: [f32; 2], color: Hsla },
 }
@@ -237,6 +269,7 @@ pub struct View<'a> {
     pub coloured: bool,
     /// Each channel's left above its right, where the store has them.
     pub stereo: bool,
+    pub pen: Pen,
     /// The area to fill, in logical pixels, and device pixels to one.
     pub origin: [f32; 2],
     pub size: [f32; 2],
@@ -291,14 +324,15 @@ impl Scopes {
             for (left, right) in self.samples.iter_mut().zip(&self.samples_right) {
                 *left = (*left + *right) * 0.5;
             }
+            view.pen.smooth(&mut self.samples, view.rate, &mut self.scratch);
             let (offset, phase) =
                 dsp::trigger(&self.samples, window_len, &mut self.scratch, &mut self.master_memory);
             let middle = snap(view.origin[1] + height / 2.0);
             shapes.push(Shape::Quad { rect: [view.origin[0], middle, width, 1.0], color: faded(t.border, 0.7) });
             let mut points = Vec::new();
             let samples = &self.samples[offset..offset + window_len];
-            trace_points(view.origin, view.size, samples, phase, 0.9, &mut points);
-            shapes.push(Shape::Trace { points, color: t.accent });
+            trace_points(view.origin, view.size, samples, phase, 0.9, view.pen.width, &mut points);
+            shapes.push(Shape::Trace { points, width: view.pen.width, color: t.accent });
             return shapes;
         }
 
@@ -328,6 +362,9 @@ impl Scopes {
             self.samples_right.resize(total, 0.0);
             store.read_channel(channel, 0, end, &mut self.samples);
             store.read_channel(channel, 1, end, &mut self.samples_right);
+            for side in [&mut self.samples, &mut self.samples_right] {
+                view.pen.smooth(side, view.rate, &mut self.scratch);
+            }
             self.middle.clear();
             self.middle.extend(self.samples.iter().zip(&self.samples_right).map(|(left, right)| (left + right) * 0.5));
             let both = [&self.samples[..], &self.samples_right[..]];
@@ -360,8 +397,8 @@ impl Scopes {
                     }
                     Style::Trace(color) => {
                         let mut points = Vec::new();
-                        trace_points(origin, size, samples, shown.phase, shown.gain, &mut points);
-                        shapes.push(Shape::Trace { points, color });
+                        trace_points(origin, size, samples, shown.phase, shown.gain, view.pen.width, &mut points);
+                        shapes.push(Shape::Trace { points, width: view.pen.width, color });
                     }
                 }
             }
@@ -393,8 +430,8 @@ pub fn paint(shapes: &[Shape], canvas: &mut impl Canvas) {
     for shape in shapes {
         match shape {
             Shape::Quad { rect, color } => canvas.quad(*rect, *color),
-            Shape::Trace { points, color } => {
-                if let Some(path) = trace_path(points) {
+            Shape::Trace { points, width, color } => {
+                if let Some(path) = trace_path(points, *width) {
                     canvas.path(path, *color);
                 }
             }
@@ -403,10 +440,13 @@ pub fn paint(shapes: &[Shape], canvas: &mut impl Canvas) {
     }
 }
 
-/// The outline of the line through `points`, if there are any.
-pub fn trace_path(points: &[[f32; 2]]) -> Option<Path> {
+/// The outline of the line of `width` through `points`, if there are any.
+pub fn trace_path(points: &[[f32; 2]], width: f32) -> Option<Path> {
     let (first, rest) = points.split_first()?;
-    let mut builder = PathBuilder::stroke(px(TRACE_WIDTH));
+    // Sharp corners stick out of a wide line.
+    let line_join = if width > 1.5 { LineJoin::Round } else { LineJoin::Miter };
+    let options = StrokeOptions { line_width: width, line_join, ..StrokeOptions::default() };
+    let mut builder = PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(options));
     builder.move_to(point(px(first[0]), px(first[1])));
     for [x, y] in rest {
         builder.line_to(point(px(*x), px(*y)));
@@ -432,14 +472,42 @@ mod tests {
     fn a_trace_spans_its_box() {
         let samples: Vec<f32> = (0..1000).map(|i| (i as f32 * 0.05).sin()).collect();
         let mut points = Vec::new();
-        trace_points([10.0, 20.0], [300.0, 100.0], &samples, 0.0, 1.0, &mut points);
+        trace_points([10.0, 20.0], [300.0, 100.0], &samples, 0.0, 1.0, 1.25, &mut points);
         assert!(points.len() >= 200);
         for [x, y] in &points {
             assert!((10.0..=310.0).contains(x) && (20.0..=120.0).contains(y), "{x}, {y}");
         }
         let top = points.iter().fold(f32::MAX, |top, point| top.min(point[1]));
         assert!(top < 22.0, "a full-scale wave reaches the top: {top}");
-        trace_points([0.0, 0.0], [3.0, 100.0], &samples, 0.0, 1.0, &mut points);
+        // A wider line keeps its edge inside the box too.
+        trace_points([10.0, 20.0], [300.0, 100.0], &samples, 0.0, 1.0, 6.0, &mut points);
+        assert!(points.iter().all(|[_, y]| (23.0..=117.0).contains(y)));
+        trace_points([0.0, 0.0], [3.0, 100.0], &samples, 0.0, 1.0, 1.25, &mut points);
         assert!(points.is_empty());
+    }
+
+    #[test]
+    fn a_pen_keeps_within_its_limits() {
+        let pen = |trace_width, trace_smoothing| Pen::new(&UiConfig { trace_width, trace_smoothing, ..UiConfig::default() });
+        assert_eq!(pen(1.25, 0), Pen::new(&UiConfig::default()));
+        assert_eq!(pen(99.0, 400), Pen { width: 6.0, smoothing: 100 });
+        assert_eq!((pen(-1.0, 0).width, pen(f32::NAN, 0).width), (0.5, 0.5));
+    }
+
+    #[test]
+    fn smoothing_takes_the_roughness_and_leaves_the_wave() {
+        let tone = |hertz: f32| -> Vec<f32> {
+            (0..4800).map(|i| (i as f32 / 48_000.0 * hertz * std::f32::consts::TAU).sin()).collect()
+        };
+        let left = |hertz: f32, smoothing: u32| {
+            let mut samples = tone(hertz);
+            Pen { width: 1.0, smoothing }.smooth(&mut samples, 48_000, &mut Vec::new());
+            samples[1000..3800].iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()))
+        };
+        assert!(left(100.0, 100) > 0.95 && left(8000.0, 100) < 0.05);
+        assert!(left(8000.0, 10) < left(8000.0, 0) && left(8000.0, 10) > left(8000.0, 100));
+        let mut samples = tone(8000.0);
+        Pen { width: 1.0, smoothing: 0 }.smooth(&mut samples, 48_000, &mut Vec::new());
+        assert_eq!(samples, tone(8000.0));
     }
 }

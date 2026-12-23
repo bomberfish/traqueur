@@ -82,6 +82,10 @@ pub struct UiConfig {
     pub scopes: bool,
     /// Their left and right apart, in modules with stereo samples.
     pub stereo_scopes: bool,
+    /// Width of the lines all the scopes draw, in pixels.
+    pub trace_width: f32,
+    /// How much the waves are smoothed for drawing, in percent.
+    pub trace_smoothing: u32,
     /// Share of the centre column given to the oscilloscopes.
     pub scope_share: f32,
     /// Spectrum, master scope and vectorscope in the details pane.
@@ -123,6 +127,8 @@ impl Default for UiConfig {
             detail_width: 290.0,
             scopes: true,
             stereo_scopes: false,
+            trace_width: 1.25,
+            trace_smoothing: 0,
             scope_share: 0.34,
             master: true,
             smooth_scroll: true,

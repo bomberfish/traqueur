@@ -28,7 +28,7 @@ use piste::{Player, Song};
 
 use crate::audio::{RenderSettings, ScopeStore};
 use crate::config::{Config, VIDEO_KBPS, VideoConfig, VideoQuality};
-use crate::oscilloscope::Shape;
+use crate::oscilloscope::{Pen, Shape};
 use crate::theme::{Theme, resolve_palette};
 use crate::track::TrackInfo;
 pub use frame::{Format, Frames, Look, Painter};
@@ -84,7 +84,7 @@ impl Job {
             settings,
             mutes,
             used: track.used.clone(),
-            look: Look { theme, coloured: config.ui.channel_colours, stereo: config.ui.stereo_scopes },
+            look: Look { theme, coloured: config.ui.channel_colours, stereo: config.ui.stereo_scopes, pen: Pen::new(&config.ui) },
             font_size: config.ui.font_size,
             options: config.video.clone(),
             #[cfg(not(target_family = "wasm"))]

@@ -11,7 +11,7 @@ use super::chrome::snap;
 use super::*;
 use crate::dsp::{self, FFT_SIZE};
 use crate::oscilloscope::{
-    Canvas, LabelGrid, View, faded, grid, master_window, paint, trace_path, trace_points,
+    Canvas, LabelGrid, Pen, View, faded, grid, master_window, paint, trace_path, trace_points,
 };
 
 /// Draws scopes in the window.
@@ -62,6 +62,7 @@ impl Traqueur {
         let mutes = self.mutes.clone();
         let coloured = self.cfg.config.ui.channel_colours;
         let stereo = self.cfg.config.ui.stereo_scopes;
+        let pen = Pen::new(&self.cfg.config.ui);
         let playing = self.is_playing();
         let generation = track.generation;
         let channels: Vec<usize> = (0..track.channels).filter(|channel| track.used[*channel]).collect();
@@ -88,6 +89,7 @@ impl Traqueur {
                         theme: &t,
                         coloured,
                         stereo,
+                        pen,
                         origin,
                         size: area,
                         scale,
@@ -142,6 +144,7 @@ impl Traqueur {
         let visuals = self.visuals.clone();
         let playing = self.is_playing();
         let coloured = self.cfg.config.ui.meter_colours;
+        let pen = Pen::new(&self.cfg.config.ui);
         let height = t.row * 9.5;
 
         canvas(
@@ -284,14 +287,16 @@ impl Traqueur {
                 );
 
                 let window_len = master_window(rate).min(FFT_SIZE / 2);
-                let tail = &left[FFT_SIZE - window_len * 2..];
-                let tail_right = &right[FFT_SIZE - window_len * 2..];
-                visuals.scratch.clear();
-                let mono: Vec<f32> = tail.iter().zip(tail_right).map(|(l, r)| (l + r) * 0.5).collect();
+                let [tail, tail_right] = [&left, &right].map(|side| {
+                    let mut tail = side[FFT_SIZE - window_len * 2..].to_vec();
+                    pen.smooth(&mut tail, rate, &mut visuals.scratch);
+                    tail
+                });
+                let mono: Vec<f32> = tail.iter().zip(&tail_right).map(|(l, r)| (l + r) * 0.5).collect();
                 let (offset, phase) = dsp::trigger(&mono, window_len, &mut visuals.scratch, &mut visuals.master_memory);
                 let peak = tail
                     .iter()
-                    .chain(tail_right)
+                    .chain(&tail_right)
                     .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
                 if peak > visuals.master_peak {
                     visuals.master_peak = peak;
@@ -305,7 +310,7 @@ impl Traqueur {
                     point(scope.left(), scope.top() + scope.size.height / 2.0),
                     half.size,
                 );
-                for (bounds, samples) in [(half, tail), (lower_half, tail_right)] {
+                for (bounds, samples) in [(half, &tail), (lower_half, &tail_right)] {
                     let middle = snap(bounds.top() + bounds.size.height / 2.0, scale);
                     window.paint_quad(fill(
                         Bounds::new(point(bounds.left(), middle), size(bounds.size.width, px(1.))),
@@ -314,8 +319,8 @@ impl Traqueur {
                     if playing && peak > 1e-4 {
                         let (origin, area) = numbers(bounds);
                         let mut points = Vec::new();
-                        trace_points(origin, area, &samples[offset..offset + window_len], phase, gain, &mut points);
-                        if let Some(path) = trace_path(&points) {
+                        trace_points(origin, area, &samples[offset..offset + window_len], phase, gain, pen.width, &mut points);
+                        if let Some(path) = trace_path(&points, pen.width) {
                             window.paint_path(path, t.accent);
                         }
                     }

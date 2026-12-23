@@ -238,6 +238,23 @@ impl Traqueur {
                 ),
             )
             .child(
+                line("waveforms", t)
+                    .child(stepper("width", format!("{:.2}", config.ui.trace_width), t, cx, |config, delta| {
+                        let (least, most) = crate::oscilloscope::TRACE_WIDTHS;
+                        config.ui.trace_width = (config.ui.trace_width + delta * 0.25).max(least).min(most);
+                    }))
+                    .child(stepper(
+                        "smoothing",
+                        format!("{}%", config.ui.trace_smoothing),
+                        t,
+                        cx,
+                        |config, delta| {
+                            let smoothing = config.ui.trace_smoothing.min(100) as i32 + delta as i32 * 10;
+                            config.ui.trace_smoothing = smoothing.clamp(0, 100) as u32;
+                        },
+                    )),
+            )
+            .child(
                 line("colours", t).child(
                     chips()
                         .child(toggle(

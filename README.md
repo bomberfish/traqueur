@@ -169,7 +169,9 @@ is off unless you turn it on.
 Drop files or folders on the window, or open them with the keys below.
 Click a channel's oscilloscope or header to mute it, right-click to solo.
 "stereo scopes" in the settings draws each channel's left above its right
-in modules with stereo samples, in the window and in exported videos.
+in modules with stereo samples, and "waveforms" sets how wide the scopes'
+lines are and how much their waves are smoothed. Exported videos follow
+both; the sound is not touched.
 Drag on the overview strip to seek and on the volume bar to set the
 level. Click a sample or instrument in the details pane to hear it.
 
@@ -259,6 +261,8 @@ radius = 0
 square_corners = true
 smooth_scroll = true
 channel_colours = false  # each channel its own colour
+trace_width = 1.25       # the scopes' lines, 0.5 to 6 pixels
+trace_smoothing = 0      # smooth the scopes' waves, 0 to 100 percent
 stereo_scopes = false    # each channel's left above its right, if any sample is stereo
 meter_colours = false    # spectrum and level meters green, yellow, red
 hex_rows = false
