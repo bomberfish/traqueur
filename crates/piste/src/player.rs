@@ -64,7 +64,6 @@ const CHUNK: usize = 512;
 /// libopenmpt numbers XM notes an octave above FastTracker's own.
 const XM_NOTE_OFFSET: i32 = 12;
 
-/// Per-channel sequencer state: what the pattern has asked of the channel.
 /// OctaMED's hold and decay on a channel.
 #[derive(Clone, Copy, Default)]
 struct MedHold {
@@ -84,6 +83,7 @@ struct MedHold {
     given: i32,
 }
 
+/// Per-channel sequencer state: what the pattern has asked of the channel.
 #[derive(Clone, Default)]
 struct Channel {
     med: MedHold,

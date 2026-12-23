@@ -427,7 +427,12 @@ What that found:
 - OctaMED's hold and decay, which its player counts itself, and command `08`;
 - in its five to eight channel mode, instrument volumes are not read, and two
   channels have one volume;
-- a SoundFX slide took the volume of a command for its speed.
+- a SoundFX slide took the volume of a command for its speed;
+- Ultimate Soundtracker 1.8 to 2.0 was told by its sample names having no disk
+  names, where it always wrote them (libopenmpt has the test the same wrong way
+  round, under a comment that has it right). In `1db121fd` effect 1 is thus an
+  arpeggio, not a slide. In these versions tempo 120 is the timer's too, 121
+  beats a minute.
 
 Where the two still differ, and piste is left as it is:
 
@@ -435,11 +440,7 @@ Where the two still differ, and piste is left as it is:
   routine. Its levels differ, and it starts `426f418a` past an `F00`;
 - it runs Ultimate Soundtracker 1.0 to 1.21 songs off the timer at 121 beats
   a minute, where they were played on the screen's 50 Hz. At its tempo, the
-  three songs tried are the same throughout. It does the same for 1.8 and
-  2.0, which did use the timer: there it may be right and piste, which plays
-  125, wrong;
-- in `1db121fd` it reads effect 1 as an arpeggio, piste (as libopenmpt does)
-  as a slide up. The parameters look like an arpeggio's;
+  three songs tried are the same throughout;
 - Oktalyzer's and OctaMED's 5-8 channel ticks differ by 0.01% and 0.15%, the
   latter because UADE mixes at the higher of the player's two rates.
 

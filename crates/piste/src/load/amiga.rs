@@ -802,6 +802,12 @@ impl Soundtracker {
     }
 }
 
+/// Beats per minute from Soundtracker's tempo, by the timer value it derives:
+/// (709379 * 125 / 50) / ((240 - tempo) * 122), fraction and all.
+fn soundtracker_tempo(tempo: u8) -> f64 {
+    709_379.0 * 125.0 / 50.0 / ((240 - tempo as u32) * 122) as f64
+}
+
 /// Bytes that should not appear in a name: control and non-ASCII ones.
 fn invalid_chars(name: &[u8]) -> u32 {
     name.iter().filter(|byte| **byte != 0 && !(32..128).contains(*byte)).count() as u32
@@ -878,11 +884,11 @@ fn load_soundtracker(data: &[u8]) -> Result<Module> {
 
     let mut version = Soundtracker::Ust1_00;
     // Ultimate Soundtracker 1.8 and D.O.C. SoundTracker IX always write
-    // sample names with the disk's name in them.
-    let no_disk_names = !headers.iter().any(|header| {
-        let name = header.name;
-        (name.starts_with(b"st-") || name.starts_with(b"ST-")) && name.get(5) == Some(&b':')
-    });
+    // sample names with the disk's name in them. (libopenmpt says so too,
+    // but has the test the wrong way round.)
+    let mut named = headers.iter().map(|header| header.name).filter(|name| name[0] != 0).peekable();
+    let disk_names = named.peek().is_some()
+        && named.all(|name| (name.starts_with(b"st-") || name.starts_with(b"ST-")) && name.get(5) == Some(&b':'));
     let mut shapes = Vec::with_capacity(15);
     for header in &headers {
         let mut shape = header.shape(true);
@@ -942,13 +948,11 @@ fn load_soundtracker(data: &[u8]) -> Result<Module> {
     }
     let mut initial_tempo = 125.0;
     if tempo_byte != 0x78 {
-        // From the timer value Soundtracker derives to beats per minute:
-        // (709379 * 125 / 50) / ((240 - tempo) * 122), fraction and all.
-        initial_tempo = 709_379.0 * 125.0 / 50.0 / ((240 - tempo_byte as u32) * 122) as f64;
+        initial_tempo = soundtracker_tempo(tempo_byte);
         version = if version > Soundtracker::Ust1_80 {
-            version.max(if no_disk_names { Soundtracker::StIX } else { Soundtracker::Mst1_00 })
+            version.max(if disk_names { Soundtracker::StIX } else { Soundtracker::Mst1_00 })
         } else {
-            version.max(if no_disk_names { Soundtracker::Ust1_80 } else { Soundtracker::St2_00Exterminator })
+            version.max(if disk_names { Soundtracker::Ust1_80 } else { Soundtracker::St2_00Exterminator })
         };
     }
 
@@ -1000,13 +1004,13 @@ fn load_soundtracker(data: &[u8]) -> Result<Module> {
                     if param > 0x1F && version == Soundtracker::Ust1_80 {
                         // Too large for a slide: Ultimate Soundtracker's
                         // arpeggio or two-way slide.
-                        version = if no_disk_names { Soundtracker::Ust1_80 } else { Soundtracker::Ust1_00 };
+                        version = if disk_names { Soundtracker::Ust1_80 } else { Soundtracker::Ust1_00 };
                     } else if effect == 1 && param > 0 && param < 3 {
                         // Not an arpeggio.
                         version = version.max(Soundtracker::St2_00Exterminator);
                     } else if effect == 1 && matches!(param, 0x37 | 0x47) && version <= Soundtracker::St2_00Exterminator {
                         // Very much an arpeggio.
-                        version = if no_disk_names { Soundtracker::Ust1_80 } else { Soundtracker::Ust1_00 };
+                        version = if disk_names { Soundtracker::Ust1_80 } else { Soundtracker::Ust1_00 };
                     }
                 }
                 0x0B => version = Soundtracker::St2_00,
@@ -1041,6 +1045,11 @@ fn load_soundtracker(data: &[u8]) -> Result<Module> {
     // Ultimate Soundtracker has no effect 0. (One or two can be slips.)
     if version <= Soundtracker::Ust1_80 && zeros > ones.max(2) {
         version = Soundtracker::St2_00Exterminator;
+    }
+
+    // (To the one that brought in tempos, 120 is one like any other.)
+    if version == Soundtracker::Ust1_80 {
+        initial_tempo = soundtracker_tempo(tempo_byte);
     }
 
     let mut patterns = Vec::with_capacity(pattern_count);
@@ -1513,7 +1522,7 @@ mod tests {
             15,
             b"",
             // The loop start is in bytes here: 4..8.
-            (header("st-01:strings", 4, 0, 64, 4, 2), vec![1, 2, 3, 4, 5, 6, 7, 8]),
+            (header("strings", 4, 0, 64, 4, 2), vec![1, 2, 3, 4, 5, 6, 7, 8]),
             (2, 0x78, &[0, 1]),
             4,
             &[
@@ -1546,14 +1555,31 @@ mod tests {
         assert_eq!(module.cell(1, 0, 1).unwrap().note, 73);
         // What precedes the loop is never played, and is dropped.
         let sample = &module.samples[0];
-        assert_eq!(sample.name, "st-01:strings");
+        assert_eq!(sample.name, "strings");
         assert_eq!(sample.data, [0x500, 0x600, 0x700, 0x800]);
         assert_eq!(sample.loop_, Loop { kind: LoopKind::Forward, start: 0, end: 4 });
         assert_eq!((sample.finetune, sample.c5_speed, sample.volume), (0, 8363, 64));
     }
 
     #[test]
-    fn soundtracker_tempo() {
+    fn ultimate_soundtracker_1_8_is_told_by_its_disk_names() {
+        let mut file = soundtracker();
+        file[20..33].copy_from_slice(b"st-01:strings");
+        // Tempo 120 is the timer's 14640, a little slower than the screen.
+        let module = load(&file).unwrap();
+        assert_eq!((module.tracker.as_str(), module.initial_tempo), ("Ultimate Soundtracker 1.8-2.0", 121));
+        // With a tempo of its own, effect 1 is the arpeggio still.
+        (file[471], file[603]) = (184, 0x29);
+        let module = load(&file).unwrap();
+        assert_eq!(module.tracker, "Ultimate Soundtracker 1.8-2.0");
+        assert_eq!(module.cell(0, 0, 0).map(|cell| (cell.effect, cell.param)), Some((0, 0x29)));
+        // With one name that has no disk, it is a later tracker's.
+        file[50..53].copy_from_slice(b"abc");
+        assert_eq!(load(&file).unwrap().tracker, "SoundTracker 2.0 / D.O.C. SoundTracker II");
+    }
+
+    #[test]
+    fn soundtracker_tempos_come_from_the_timer() {
         let mut file = soundtracker();
         file[471] = 200;
         // (709379 * 125 / 50) / ((240 - 200) * 122) = 363.4
