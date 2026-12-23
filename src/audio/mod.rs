@@ -116,6 +116,8 @@ pub struct LoadedTrack {
     pub generation: u64,
     pub player: Player,
     pub channels: usize,
+    /// Its channels are tapped in stereo, for having stereo samples.
+    pub stereo: bool,
 }
 
 impl Deck for LoadedTrack {
@@ -642,8 +644,8 @@ impl Renderer {
         match command {
             Command::Load { track, flush, play } => {
                 self.taps.clear();
-                self.taps.resize(track.channels * BLOCK, 0.0);
-                self.shared.scopes.lock().reset(track.generation, track.channels);
+                self.taps.resize(track.channels * if track.stereo { 2 } else { 1 } * BLOCK, 0.0);
+                self.shared.scopes.lock().reset(track.generation, track.channels, track.stereo);
                 self.decks.set_current(Some(track));
                 self.scrub = None;
                 self.mutes.clear();
@@ -662,7 +664,7 @@ impl Renderer {
                 self.shared.playing.store(false, Ordering::Release);
                 self.shared.ended.store(false, Ordering::Release);
                 self.flush();
-                self.shared.scopes.lock().reset(0, 0);
+                self.shared.scopes.lock().reset(0, 0, false);
             }
             Command::Play => {
                 if self.shared.ended.load(Ordering::Relaxed) {
@@ -815,10 +817,10 @@ impl Renderer {
         if rendered.handed_over {
             // The incoming song is on show from here: its scopes, its mutes.
             if let Some(track) = self.decks.current() {
-                let (generation, channels) = (track.generation, track.channels);
+                let (generation, channels, stereo) = (track.generation, track.channels, track.stereo);
                 self.taps.clear();
-                self.taps.resize(channels * BLOCK, 0.0);
-                self.shared.scopes.lock().reset(generation, channels);
+                self.taps.resize(channels * if stereo { 2 } else { 1 } * BLOCK, 0.0);
+                self.shared.scopes.lock().reset(generation, channels, stereo);
                 self.mutes.clear();
                 let _ = self.events.unbounded_send(Event::Advanced(generation));
             }

@@ -29,6 +29,8 @@ pub struct Look {
     pub theme: Theme,
     /// Each channel in its own colour rather than the accent.
     pub coloured: bool,
+    /// Each channel's left above its right, in a module with stereo samples.
+    pub stereo: bool,
 }
 
 /// The channel numbers in the corners, in the app's bundled font.
@@ -109,6 +111,7 @@ impl Frames {
         let view = View {
             theme: &self.look.theme,
             coloured: self.look.coloured,
+            stereo: self.look.stereo,
             origin: [0.0, 0.0],
             size,
             scale: *scale,
@@ -284,14 +287,14 @@ mod tests {
     fn look(coloured: bool) -> Look {
         let config = Config::default();
         let (palette, _) = resolve_palette(&config);
-        Look { theme: Theme::build_for(&config, palette, "".into(), false), coloured }
+        Look { theme: Theme::build_for(&config, palette, "".into(), false), coloured, stereo: false }
     }
 
     /// A store holding `channels` sines of different pitches, the second
     /// silent, `frames` long.
     fn store(channels: usize, frames: usize) -> ScopeStore {
         let mut store = ScopeStore::new();
-        store.reset(1, channels);
+        store.reset(1, channels, false);
         let mut taps = vec![0.0; channels * frames];
         for channel in 0..channels {
             if channel == 1 {
@@ -369,6 +372,37 @@ mod tests {
     }
 
     #[test]
+    fn a_channel_in_stereo_has_its_left_above_its_right() {
+        let wave = |level: f32| (0..8192).map(move |frame| (frame as f32 / 15.0).sin() * level);
+        // Louder on the left; on the left alone; and opposite.
+        let taps: Vec<f32> = [0.5, 0.25, 0.5, 0.0, 0.5, -0.5].into_iter().flat_map(wave).collect();
+        let mut store = ScopeStore::new();
+        store.reset(1, 3, true);
+        store.write(0, &[0.0; 8192], &[0.0; 8192], &taps, 8192);
+        // The heights each trace covers, from the top of the picture.
+        let traces = |stereo: bool| -> Vec<[f32; 2]> {
+            let look = Look { stereo, ..look(false) };
+            let mut frames = Frames::new(300, 300, look, 12.0, 48_000, &[true; 3], &[]);
+            let shapes = frames.plan(&store, 4096, &[0.5; 3], 1.0 / 60.0);
+            let covered = |points: &Vec<[f32; 2]>| {
+                points.iter().fold([f32::MAX, f32::MIN], |[top, bottom], [_, y]| [top.min(*y), bottom.max(*y)])
+            };
+            shapes.iter().filter_map(|shape| match shape {
+                Shape::Trace { points, .. } => Some(covered(points)),
+                _ => None,
+            }).collect()
+        };
+        let heights = traces(true);
+        assert_eq!(heights.len(), 5, "a silent side is a hairline");
+        let tall = |index: usize| heights[index][1] - heights[index][0];
+        assert!(heights[0][1] < heights[1][0], "{heights:?}");
+        assert!((tall(0) / tall(1) - 2.0).abs() < 0.1, "one gain for both: {heights:?}");
+        assert!(heights[3][1] < heights[4][0] && (tall(3) - tall(4)).abs() < 1.0, "{heights:?}");
+        // Together, the opposite sides are silence.
+        assert_eq!(traces(false).len(), 2);
+    }
+
+    #[test]
     fn channel_colours_and_mutes_show() {
         let used = [true, true, true];
         let mut frames = Frames::new(480, 270, look(true), 12.0, 48_000, &used, &[false, false, true]);
@@ -398,7 +432,7 @@ mod tests {
     #[test]
     fn a_module_without_notes_shows_the_master_bus() {
         let mut store = ScopeStore::new();
-        store.reset(1, 0);
+        store.reset(1, 0, false);
         let left: Vec<f32> = (0..8192).map(|frame| (frame as f32 / 40.0).sin()).collect();
         store.write(0, &left, &left, &[], 8192);
         let mut frames = Frames::new(1280, 720, look(false), 12.0, 48_000, &[false, false], &[]);

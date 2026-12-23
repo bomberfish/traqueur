@@ -13,26 +13,27 @@ fn main() {
     let block = 256;
     let seconds = song.duration().min(120.0);
 
-    let run = |tapped: bool| {
+    let run = |planes: usize| {
         let mut player = Player::new(song.clone(), rate);
         player.set_repeat(true);
         if std::env::var_os("NO_AMIGA").is_some() {
             player.set_amiga(piste::Amiga::Off);
         }
         let (mut left, mut right) = (vec![0f32; block], vec![0f32; block]);
-        let mut taps = vec![0f32; channels * block];
+        let mut taps = vec![0f32; channels * planes * block];
         let started = Instant::now();
         let mut peak = 0f32;
         for _ in 0..(rate as f64 * seconds / block as f64) as usize {
-            player.render(&mut left, &mut right, tapped.then_some(&mut taps[..]));
+            player.render(&mut left, &mut right, (planes > 0).then_some(&mut taps[..]));
             peak = left.iter().fold(peak, |peak, sample| peak.max(sample.abs()));
         }
         (started.elapsed(), peak)
     };
-    let (plain, peak) = run(false);
-    let (tapped, _) = run(true);
+    let (plain, peak) = run(0);
+    let (tapped, _) = run(1);
+    let (stereo, _) = run(2);
     println!(
-        "{channels} ch, {seconds:.0}s of audio: {plain:?} plain ({:.0}x real time), {tapped:?} with taps; peak {peak:.3}",
+        "{channels} ch, {seconds:.0}s of audio: {plain:?} plain ({:.0}x real time), {tapped:?} with taps, {stereo:?} in stereo; peak {peak:.3}",
         seconds / plain.as_secs_f64()
     );
 }

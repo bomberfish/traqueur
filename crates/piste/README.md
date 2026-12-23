@@ -31,7 +31,7 @@ The same API goes as deep as an app wants; traqueur has no other.
 
 | For | Use |
 | --- | --- |
-| Separate left and right, and each channel's own signal | `Player::render` with taps |
+| Separate left and right, and each channel's own signal, mono or stereo | `Player::render` with taps |
 | Where the song is, exact to the frame | `order`, `row`, `tick`, `rows_begun`, `frames_into_row` |
 | What is playing: notes, instruments, volume, panning, pitch | `channel_voice`, `voices_sounding`, `channel_level` |
 | Seeking, muting, speed, pitch, interpolation, Amiga sound | `seek_seconds`, `set_muted`, `set_tempo_factor`, ... |

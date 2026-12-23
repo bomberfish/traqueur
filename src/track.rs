@@ -317,7 +317,12 @@ pub fn load(path: &Path, generation: u64) -> Result<Loaded, String> {
     };
 
     Ok(Loaded {
-        track: Box::new(LoadedTrack { generation, player: Player::new(song, 48_000), channels: info.channels }),
+        track: Box::new(LoadedTrack {
+            generation,
+            stereo: song.has_stereo_samples(),
+            player: Player::new(song, 48_000),
+            channels: info.channels,
+        }),
         info: Arc::new(info),
     })
 }

@@ -38,7 +38,7 @@ use std::sync::Arc;
 use effects::{Fx, Slides};
 use voice::{EnvelopeCursor, Voice};
 
-use crate::mixer::{self, FRAC_BITS, Interpolation};
+use crate::mixer::{self, FRAC_BITS, Interpolation, Tap};
 use crate::module::{
     Cell, DuplicateAction, DuplicateCheck, EFFECT_HOLD, Format, MedClock, Module, NOTE_CUT, NOTE_FADE, NOTE_OFF, NewNoteAction,
     ORDER_END, ORDER_SKIP, PanLaw, Pitch, Sample, VolCmd,
@@ -1449,8 +1449,10 @@ impl Player {
     }
 
     /// Renders up to `left.len()` frames into `left` and `right`. With
-    /// `taps`, also writes each channel's own mono signal: one plane of
-    /// `left.len()` frames per channel. Returns the frames rendered, which
+    /// `taps`, also writes each channel's own signal, in planes of
+    /// `left.len()` frames: with one for each channel, in mono; with two
+    /// for each, its left and then its right as they go into the mix (see
+    /// [`Song::has_stereo_samples`]). Returns the frames rendered, which
     /// falls short only when the song ends.
     pub fn render(&mut self, left: &mut [f32], right: &mut [f32], taps: Option<&mut [f32]>) -> usize {
         let count = match self.upsampler.take() {
@@ -1595,10 +1597,17 @@ impl Player {
             }
             let tap = match taps.as_deref_mut() {
                 Some(taps) if voice.channel < channels => {
-                    let start = voice.channel * stride + offset + wait;
-                    taps.get_mut(start..start + count)
+                    let part = offset + wait..offset + wait + count;
+                    if taps.len() == channels * 2 * stride {
+                        let planes = &mut taps[voice.channel * 2 * stride..][..2 * stride];
+                        let (left, right) = planes.split_at_mut(stride);
+                        Tap::Stereo(&mut left[part.clone()], &mut right[part])
+                    } else {
+                        let start = voice.channel * stride;
+                        taps.get_mut(start + part.start..start + part.end).map_or(Tap::None, Tap::Mono)
+                    }
                 }
-                _ => None,
+                _ => Tap::None,
             };
             // A voice sent through the echo goes there, not to the output.
             let (left, right) = match self.echo.as_mut() {
@@ -4584,6 +4593,37 @@ mod tests {
             assert!((taps[index] - (left[index] + right[index]) * 0.5).abs() < 1e-6);
         }
         assert!(taps.iter().any(|sample| sample.abs() > 0.01));
+    }
+
+    #[test]
+    fn taps_come_in_stereo_too() {
+        let mut stereo = module(Format::It, vec![note(61), note(61)]);
+        (stereo.channels, stereo.channel_settings) = (2, vec![Default::default(); 2]);
+        stereo.patterns[0].cells = [note(61), Cell::default()].repeat(stereo.patterns[0].rows);
+        let sample = &mut stereo.samples[0];
+        sample.right = sample.data.iter().map(|value| value / -2).collect();
+        let song = Song::new(stereo);
+        assert!(song.has_stereo_samples());
+        // At the song's own rate too, through the upsampler.
+        for native in [false, true] {
+            let frames = 4096;
+            let render = |planes: usize| {
+                let mut player = Player::new(song.clone(), 48_000);
+                player.set_native_rate(native);
+                let (mut left, mut right, mut taps) = (vec![0.0; frames], vec![0.0; frames], vec![0.0; planes * frames]);
+                player.render(&mut left, &mut right, Some(&mut taps));
+                (left, right, taps)
+            };
+            let (left, right, taps) = render(4);
+            assert_eq!((&taps[..frames], &taps[frames..frames * 2]), (&left[..], &right[..]));
+            assert!(taps[frames * 2..].iter().all(|&sample| sample == 0.0), "the second channel is silent");
+            assert!(left.iter().any(|sample| sample.abs() > 0.01) && left != right);
+            let (_, _, mono) = render(2);
+            for index in 0..frames {
+                assert!((mono[index] - (left[index] + right[index]) * 0.5).abs() < 1e-6);
+            }
+        }
+        assert!(!Song::new(module(Format::It, vec![note(61)])).has_stereo_samples());
     }
 
     #[test]

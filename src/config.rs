@@ -80,6 +80,8 @@ pub struct UiConfig {
     pub detail_width: f32,
     /// Per-channel oscilloscopes above the pattern.
     pub scopes: bool,
+    /// Their left and right apart, in modules with stereo samples.
+    pub stereo_scopes: bool,
     /// Share of the centre column given to the oscilloscopes.
     pub scope_share: f32,
     /// Spectrum, master scope and vectorscope in the details pane.
@@ -120,6 +122,7 @@ impl Default for UiConfig {
             detail: true,
             detail_width: 290.0,
             scopes: true,
+            stereo_scopes: false,
             scope_share: 0.34,
             master: true,
             smooth_scroll: true,

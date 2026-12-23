@@ -61,6 +61,7 @@ impl Traqueur {
         let visuals = self.visuals.clone();
         let mutes = self.mutes.clone();
         let coloured = self.cfg.config.ui.channel_colours;
+        let stereo = self.cfg.config.ui.stereo_scopes;
         let playing = self.is_playing();
         let generation = track.generation;
         let channels: Vec<usize> = (0..track.channels).filter(|channel| track.used[*channel]).collect();
@@ -86,6 +87,7 @@ impl Traqueur {
                     let view = View {
                         theme: &t,
                         coloured,
+                        stereo,
                         origin,
                         size: area,
                         scale,

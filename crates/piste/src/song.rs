@@ -120,6 +120,12 @@ impl Song {
         song
     }
 
+    /// Whether any sample is in stereo, for which a channel's own signal is
+    /// worth having in stereo (see [`Player::render`]).
+    pub fn has_stereo_samples(&self) -> bool {
+        self.waves.iter().any(|wave| wave.main.is_stereo())
+    }
+
     /// Frames in a sample as it was loaded.
     pub fn sample_frames(&self, sample: usize) -> u32 {
         self.waves.get(sample).map_or(0, |wave| wave.frames)

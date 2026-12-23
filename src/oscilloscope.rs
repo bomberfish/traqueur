@@ -135,16 +135,17 @@ pub struct ChannelView {
     /// Sub-sample nudge for [`trace_points`].
     pub phase: f32,
     pub gain: f32,
-    /// Loudest sample in the window.
-    pub peak: f32,
 }
 
 impl ChannelView {
     /// Triggers on `samples` (twice `window` long, centred on what is
-    /// heard) and works out the gain, updating the channel's trigger
-    /// `memory` and peak `follower`. `dt` is the time since the last frame.
+    /// heard) and works out the gain that fits all of `sides`, the waves to
+    /// be drawn, updating the channel's trigger `memory` and peak
+    /// `follower`. `dt` is the time since the last frame.
+    #[allow(clippy::too_many_arguments)]
     pub fn analyse(
         samples: &[f32],
+        sides: &[&[f32]],
         window: usize,
         scratch: &mut Vec<f32>,
         memory: &mut Vec<f32>,
@@ -153,24 +154,29 @@ impl ChannelView {
         dt: f32,
     ) -> ChannelView {
         let (offset, phase) = dsp::trigger(samples, window, scratch, memory);
-        let view = &samples[offset..offset + window];
 
         // Auto-gain: follow the peak up at once and down slowly, so each
         // channel fills its cell without pumping.
-        let peak = view.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        let peak = sides.iter().map(|side| loudest(&side[offset..offset + window])).fold(0.0, f32::max);
         if peak > *follower {
             *follower = peak;
         } else if playing {
             *follower += (peak - *follower) * (dt * 0.9).min(1.0);
         }
         let gain = 0.9 / follower.max(0.02);
-        ChannelView { offset, phase, gain, peak }
+        ChannelView { offset, phase, gain }
     }
 
-    /// Too quiet to draw as a wave: a hairline stands in.
-    pub fn silent(&self) -> bool {
-        self.peak * self.gain < 0.01
+    /// Whether a wave as loud as `peak` is too quiet to draw as one: a
+    /// hairline stands in.
+    pub fn silent(&self, peak: f32) -> bool {
+        peak * self.gain < 0.01
     }
+}
+
+/// The loudest of `samples`.
+fn loudest(samples: &[f32]) -> f32 {
+    samples.iter().fold(0.0, |peak, sample| peak.max(sample.abs()))
 }
 
 /// How a channel's scope is drawn.
@@ -229,6 +235,8 @@ pub struct View<'a> {
     pub theme: &'a Theme,
     /// Each channel in its own colour rather than the accent.
     pub coloured: bool,
+    /// Each channel's left above its right, where the store has them.
+    pub stereo: bool,
     /// The area to fill, in logical pixels, and device pixels to one.
     pub origin: [f32; 2],
     pub size: [f32; 2],
@@ -258,6 +266,8 @@ pub struct Scopes {
     master_memory: Vec<f32>,
     samples: Vec<f32>,
     samples_right: Vec<f32>,
+    /// Both sides of a channel together, which its trigger goes by.
+    middle: Vec<f32>,
     scratch: Vec<f32>,
 }
 
@@ -303,6 +313,7 @@ impl Scopes {
         // Centre the window on what is being heard; the engine has already
         // rendered a little past the playhead.
         let end = (view.playhead + (total / 2) as u64).min(store.end);
+        let stereo = view.stereo && store.in_stereo();
         for (index, channel) in view.channels.iter().copied().enumerate() {
             let [left, top, right, bottom] = cell_edges(index, columns, rows, view.origin, view.size, snap);
             let (cell_width, cell_height) = (right - left, bottom - top);
@@ -314,9 +325,20 @@ impl Scopes {
             shapes.push(Shape::Quad { rect: [left, bottom - 1.0, cell_width, 1.0], color: t.border });
 
             self.samples.resize(total, 0.0);
-            store.read_channel(channel, end, &mut self.samples);
+            self.samples_right.resize(total, 0.0);
+            store.read_channel(channel, 0, end, &mut self.samples);
+            store.read_channel(channel, 1, end, &mut self.samples_right);
+            self.middle.clear();
+            self.middle.extend(self.samples.iter().zip(&self.samples_right).map(|(left, right)| (left + right) * 0.5));
+            let both = [&self.samples[..], &self.samples_right[..]];
+            let sides = if stereo { &both[..] } else { &[&self.middle[..]][..] };
+            // Both sides are held by one trigger and scaled by one gain, so
+            // that they can be compared. (Opposite sides cancel out, and
+            // leave nothing between them to go by.)
+            let opposite = stereo && loudest(&self.middle) < 0.05 * loudest(&self.samples);
             let shown = ChannelView::analyse(
-                &self.samples,
+                if opposite { &self.samples } else { &self.middle },
+                sides,
                 window_len,
                 &mut self.scratch,
                 &mut self.memory[channel],
@@ -325,17 +347,22 @@ impl Scopes {
                 view.dt,
             );
             let (origin, size) = ([left + 1.0, top + 1.0], [cell_width - 3.0, cell_height - 3.0]);
-            match Style::channel(t, channel, view.coloured, muted, shown.silent(), level) {
-                Style::Hairline(color) => {
-                    // Silence: a hairline, cheaper than a path.
-                    let middle = snap(origin[1] + size[1] / 2.0);
-                    shapes.push(Shape::Quad { rect: [origin[0], middle, size[0], 1.0], color });
-                }
-                Style::Trace(color) => {
-                    let mut points = Vec::new();
-                    let samples = &self.samples[shown.offset..shown.offset + window_len];
-                    trace_points(origin, size, samples, shown.phase, shown.gain, &mut points);
-                    shapes.push(Shape::Trace { points, color });
+            let size = [size[0], size[1] / sides.len() as f32];
+            for (side, samples) in sides.iter().enumerate() {
+                let origin = [origin[0], origin[1] + size[1] * side as f32];
+                let samples = &samples[shown.offset..shown.offset + window_len];
+                let silent = shown.silent(loudest(samples));
+                match Style::channel(t, channel, view.coloured, muted, silent, level) {
+                    Style::Hairline(color) => {
+                        // Silence: a hairline, cheaper than a path.
+                        let middle = snap(origin[1] + size[1] / 2.0);
+                        shapes.push(Shape::Quad { rect: [origin[0], middle, size[0], 1.0], color });
+                    }
+                    Style::Trace(color) => {
+                        let mut points = Vec::new();
+                        trace_points(origin, size, samples, shown.phase, shown.gain, &mut points);
+                        shapes.push(Shape::Trace { points, color });
+                    }
                 }
             }
 

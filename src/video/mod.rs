@@ -84,7 +84,7 @@ impl Job {
             settings,
             mutes,
             used: track.used.clone(),
-            look: Look { theme, coloured: config.ui.channel_colours },
+            look: Look { theme, coloured: config.ui.channel_colours, stereo: config.ui.stereo_scopes },
             font_size: config.ui.font_size,
             options: config.video.clone(),
             #[cfg(not(target_family = "wasm"))]
@@ -145,7 +145,8 @@ impl Reel {
         let options = &job.options;
         let channels = job.used.len();
         let mut store = ScopeStore::new();
-        store.reset(1, channels);
+        let stereo = job.look.stereo && job.song.has_stereo_samples();
+        store.reset(1, channels, stereo);
         Reel {
             planner: Frames::new(
                 options.width,
@@ -160,7 +161,7 @@ impl Reel {
             store,
             left: vec![0.0; BLOCK],
             right: vec![0.0; BLOCK],
-            taps: vec![0.0; channels * BLOCK],
+            taps: vec![0.0; channels * if stereo { 2 } else { 1 } * BLOCK],
             channels,
             levels: VecDeque::new(),
             written: 0,

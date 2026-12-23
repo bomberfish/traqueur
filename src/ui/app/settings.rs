@@ -216,6 +216,14 @@ impl Traqueur {
                         .child(toggle("scopes", config.ui.scopes, None, t, cx, |config| {
                             config.ui.scopes = !config.ui.scopes
                         }))
+                        .child(toggle(
+                            "stereo scopes",
+                            config.ui.stereo_scopes,
+                            Some("show each channel's left above its right, in modules with stereo samples"),
+                            t,
+                            cx,
+                            |config| config.ui.stereo_scopes = !config.ui.stereo_scopes,
+                        ))
                         .child(toggle("details", config.ui.detail, None, t, cx, |config| {
                             config.ui.detail = !config.ui.detail
                         }))
