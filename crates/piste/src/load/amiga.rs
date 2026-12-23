@@ -824,6 +824,16 @@ fn clean_name(name: &[u8]) -> Option<bool> {
     Some(!text.is_empty())
 }
 
+/// A 15-sample file as ProTracker would have saved it: 16 empty samples more,
+/// and its signature.
+fn with_31_samples(data: &[u8]) -> Vec<u8> {
+    let (samples, rest) = data.split_at(20 + 15 * 30);
+    let (orders, rest) = rest.split_at(130);
+    let mut empty = [0; 30];
+    empty[29] = 1;
+    [samples, &empty.repeat(16), orders, b"M.K.", rest].concat()
+}
+
 /// The 15-sample Soundtracker format. It has no signature, so the file is
 /// only accepted if its headers and patterns are all plausible.
 ///
@@ -943,7 +953,10 @@ fn load_soundtracker(data: &[u8]) -> Result<Module> {
 
     // 120 is the fixed tempo of the versions that have none; one known
     // song has a stray value that must be ignored.
-    if tempo_byte == 0 || title_bytes.starts_with(b"jjk55\0") {
+    // And 127 is no tempo but the restart position ProTracker writes, unless
+    // the names are of the trackers that do have tempos.
+    let restart_filler = tempo_byte == 0x7F && !disk_names;
+    if tempo_byte == 0 || restart_filler || title_bytes.starts_with(b"jjk55\0") {
         tempo_byte = 0x78;
     }
     let mut initial_tempo = 125.0;
@@ -975,6 +988,8 @@ fn load_soundtracker(data: &[u8]) -> Result<Module> {
     // Arpeggios by the later versions' number, and anything by Ultimate
     // Soundtracker's.
     let (mut zeros, mut ones) = (0u32, 0u32);
+    // NoiseTracker's vibratos, and volume slides up and down by its number.
+    let (mut vibratos, mut slides_up, mut slides_down, mut modulations) = (0u32, 0u32, 0u32, 0u32);
     for index in 0..pattern_count {
         let pattern = pattern_at(index);
         // Unused patterns may be garbage without harm.
@@ -999,6 +1014,10 @@ fn load_soundtracker(data: &[u8]) -> Result<Module> {
             }
             zeros += (effect == 0 && param > 2) as u32;
             ones += (effect == 1) as u32;
+            vibratos += (effect == 4 && param >> 4 != 0 && param & 0x0F != 0) as u32;
+            slides_up += (effect == 0x0A && param != 0 && param & 0x0F == 0) as u32;
+            slides_down += (effect == 0x0A && param != 0 && param >> 4 == 0) as u32;
+            modulations += matches!(effect, 5..=9) as u32;
             match effect {
                 1 | 2 => {
                     if param > 0x1F && version == Soundtracker::Ust1_80 {
@@ -1040,6 +1059,17 @@ fn load_soundtracker(data: &[u8]) -> Result<Module> {
     // A flood of Dxx is unlikely to be pattern breaks after all.
     if total_breaks > pattern_count as u32 + 32 && version == Soundtracker::St2_00 {
         version = Soundtracker::Mst1_00;
+    }
+
+    // NoiseTracker and ProTracker songs with only 15 samples: their effects
+    // are ProTracker's already, and their loops start in words.
+    let later_effects = modulations == 0 && (vibratos > 3 || (slides_up > 0 && slides_down > 0));
+    if (restart_filler || later_effects)
+        // (Volume slides by the old number are an older song's, saved again.)
+        && (slides == 0 || version == Soundtracker::St2_00)
+        && let Ok(module) = load_signed(&with_31_samples(data))
+    {
+        return Ok(module);
     }
 
     // Ultimate Soundtracker has no effect 0. (One or two can be slips.)
@@ -1639,6 +1669,30 @@ mod tests {
         assert_eq!(slip.tracker, "Ultimate Soundtracker 1.0-1.21");
         let effect = |row| slip.cell(0, row, 0).map(|cell| (cell.effect, cell.param)).unwrap_or_default();
         assert_eq!((effect(0), effect(1)), ((0, 0x37), (0, 0)));
+    }
+
+    #[test]
+    fn noisetracker_s_15_sample_songs_are_told_by_what_only_it_wrote() {
+        // 127 is ProTracker's restart position, not a tempo.
+        let mut file = soundtracker();
+        file[471] = 127;
+        let module = load(&file).unwrap();
+        assert_eq!((module.initial_tempo, module.samples.len()), (125, 31));
+        // The loop starts in words, and effect 1 is a slide up.
+        assert_eq!(module.samples[0].data.len(), 8);
+        assert_eq!(module.cell(0, 0, 0).map(|cell| (cell.effect, cell.param)), Some((1, 0x37)));
+        // Not so with the names of the trackers that had tempos.
+        file[20..33].copy_from_slice(b"st-01:strings");
+        assert_eq!(load(&file).unwrap().initial_tempo, 128);
+        // Vibratos, or volume slides both ways.
+        let effect = |module: &Module| module.cell(0, 0, 0).map(|cell| (cell.effect, cell.param)).unwrap();
+        assert_eq!(effect(&soundtracker_with(&[(4, 0x82); 4])), (4, 0x82));
+        assert_eq!(effect(&soundtracker_with(&[(0x0A, 0x10), (0x0A, 0x01)])), (0x0A, 0x10));
+        assert_eq!(effect(&soundtracker_with(&[(4, 0x82); 3])), (0, 0));
+        // Not in a song that still slides by the older number.
+        let mut older = [(0x0D, 1); 60];
+        (older[0], older[1]) = ((0x0A, 0x10), (0x0A, 0x01));
+        assert_eq!(effect(&soundtracker_with(&older)), (0, 0));
     }
 
     #[test]

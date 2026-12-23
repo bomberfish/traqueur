@@ -477,6 +477,17 @@ What the rest found:
   arpeggio, not a slide. In these versions tempo 120 is the timer's too, 121
   beats a minute.
 
+- 127 where Soundtracker keeps its tempo is no tempo but ProTracker's empty
+  restart position: 15-sample songs that had been through NoiseTracker or
+  ProTracker played 2.9% fast, without their vibratos, glides and volume
+  slides. In several of them a well-known sample's loop start is half what the
+  sample disks give, so it counts words, not bytes. Such songs, and those with
+  tempo 120 but NoiseTracker's vibratos (`482`) or its volume slides both ways
+  (`A10`, `A01`), are now loaded as ProTracker's. Of 1,957 songs on Modland, 30
+  play otherwise in their first half minute; of 29 long enough to compare, the
+  25 that UADE does not take for Ultimate Soundtracker's come closer to it, 15
+  of them from under 0.8 to over 0.95.
+
 Where the two still differ, and piste is left as it is:
 
 - in Soundtracker's songs an arpeggio's last note sounds on until the next row
@@ -488,6 +499,10 @@ Where the two still differ, and piste is left as it is:
 - it runs Ultimate Soundtracker 1.0 to 1.21 songs off the timer at 121 beats
   a minute, where they were played on the screen's 50 Hz. At its tempo, the
   three songs tried are the same throughout;
+- it never reads a 15-sample song's tempo unless it takes it for Ultimate
+  Soundtracker's, which it guesses from the effects. D.O.C. SoundTracker IX
+  read it too, and songs with a disk's name on every sample and a tempo such as
+  106 or 145 are played at it here;
 - Oktalyzer's and OctaMED's 5-8 channel ticks differ by 0.01% and 0.15%, the
   latter because UADE mixes at the higher of the player's two rates.
 
