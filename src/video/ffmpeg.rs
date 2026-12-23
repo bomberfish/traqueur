@@ -472,6 +472,16 @@ mod tests {
     }
 
     #[test]
+    fn hevc_has_the_tag_apple_s_players_want() {
+        for encoder in ["libx265", "hevc_videotoolbox", "hevc_nvenc"] {
+            for (format, tagged) in [(VideoFormat::Mp4, true), (VideoFormat::Mov, true), (VideoFormat::Mkv, false)] {
+                let args = encoder_args(encoder, &VideoConfig { codec: VideoCodec::Hevc, format, ..VideoConfig::default() });
+                assert_eq!(has(&args, ["-tag:v", "hvc1"]), tagged, "{encoder} {format:?}");
+            }
+        }
+    }
+
+    #[test]
     fn arguments_suit_each_encoder() {
         let options = VideoConfig::default();
         assert_eq!(bit_rate(&options), 9953);

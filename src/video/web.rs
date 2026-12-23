@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 
 use futures::FutureExt;
 use muxide::api::{AacProfile, AudioCodec, Muxer, MuxerBuilder};
-use piste::export::{AAC_FRAME, Kind, OPUS_FRAME, adts_header};
+use piste::export::{AAC_FRAME, Kind, OPUS_FRAME, adts_header, declare_delay};
 use web_codecs::{Dimensions, EncodedFrame, VideoEncodeOptions, VideoEncoded, VideoEncoderConfig};
 use web_sys::{VideoFrame, VideoFrameInit};
 
@@ -168,12 +168,12 @@ pub(crate) async fn export(job: Job, name: String, progress: Arc<Progress>) -> R
 
     // Of the packets with nothing but the encoder's delay in them the last
     // stays: a decoder needs it to make out the one after, where the song
-    // begins. The picture waits for as long as that makes the sound late.
+    // begins. The file says how much of that is not to be heard.
     let aac = kind == Kind::Aac;
     let packet = if aac { AAC_FRAME } else { OPUS_FRAME } as u64;
     let early = (sound.delay as u64 / packet).saturating_sub(1);
     let late = sound.delay as u64 - early * packet;
-    let frames = ((sound.frames + late) * options.fps as u64).div_ceil(RATE as u64).max(1);
+    let frames = (sound.frames * options.fps as u64).div_ceil(RATE as u64).max(1);
     let wanted = (sound.frames + sound.delay as u64).div_ceil(packet).saturating_sub(early);
     let packets: Vec<_> = sound.packets.into_iter().skip(early as usize).take(wanted as usize).collect();
 
@@ -206,7 +206,6 @@ pub(crate) async fn export(job: Job, name: String, progress: Arc<Progress>) -> R
 
     let (mut encoder, mut encoded) = config.init().map_err(said)?;
     let mut reel = Reel::new(&job);
-    reel.late = late;
     let mut painter = Painter::new(reel.format()).await?;
     for index in 0..frames {
         let canvas = painter.paint(&reel.shapes(index))?;
@@ -246,6 +245,10 @@ pub(crate) async fn export(job: Job, name: String, progress: Arc<Progress>) -> R
     let mut file = packer.muxer.into_writer().into_inner();
     if options.codec == VideoCodec::Vp9 {
         name_vp9_colours(&mut file);
+    }
+    // (Opus has it in its own header.)
+    if aac {
+        declare_delay(&mut file, late as u32, sound.frames, RATE).ok_or("the file came out in a way unknown here")?;
     }
     download(&name, &[crate::export::web::blob(&file)?])?;
     Ok(seconds)

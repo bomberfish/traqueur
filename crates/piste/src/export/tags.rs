@@ -121,6 +121,15 @@ where
             save(&tag, file)?;
         }
         Kind::Aac => {
+            if let Some((delay, _, frames)) = finished.gapless {
+                let mut whole = Vec::new();
+                file.rewind()?;
+                file.read_to_end(&mut whole)?;
+                if super::declare_delay(&mut whole, delay, frames, super::RATE).is_some() {
+                    file.rewind()?;
+                    file.write_all(&whole)?;
+                }
+            }
             let mut tag = Ilst::from(generic(TagType::Mp4Ilst, metadata));
             let mut freeform = |name: &str, value: String| {
                 let ident = AtomIdent::Freeform { mean: "com.apple.iTunes".into(), name: name.to_string().into() };

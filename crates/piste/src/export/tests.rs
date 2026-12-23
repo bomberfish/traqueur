@@ -174,6 +174,14 @@ fn aac_in_m4a() {
         assert!(moov < mdat);
         let offset = u32::from_be_bytes(bytes[stco + 12..stco + 16].try_into().unwrap()) as usize;
         assert_eq!(offset, mdat + 4);
+        // Where the sound begins is said for players without that tag too,
+        // with what Apple's want beside it.
+        let word = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+        let (elst, delay) = (find(b"elst"), u32::from_str_radix(fields[1], 16).unwrap());
+        assert!(delay >= 1024);
+        assert_eq!((word(elst + 12), word(elst + 16)), ((LENGTH * 1000.0).ceil() as u32, delay));
+        assert_eq!(&bytes[find(b"sbgp") + 8..][..4], b"roll");
+        assert_eq!(word(find(b"tkhd") + 24), word(elst + 12));
         std::fs::remove_file(&path).unwrap();
     }
 }

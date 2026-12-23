@@ -12,6 +12,7 @@
 //! [`OpusFile`]). There [`Exporter`] works a block at a time, in memory.
 
 mod codecs;
+mod mp4;
 mod packets;
 mod tags;
 #[cfg(test)]
@@ -26,6 +27,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::player::Player;
 use crate::song::Song;
+pub use mp4::declare_delay;
 pub use packets::{AAC_FRAME, AacFile, OPUS_FRAME, OpusFile, adts_header};
 
 /// Every export is rendered at this rate. Opus needs it, and the other
