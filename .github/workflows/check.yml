@@ -37,6 +37,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked -p piste --release
 
+  # (Mesa's drivers include llvmpipe, a graphics card in software, which the
+  # tests that draw video frames use.)
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -48,7 +50,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake pkg-config libasound2-dev libfontconfig-dev libwayland-dev \
-            libx11-xcb-dev libxkbcommon-x11-dev
+            libx11-xcb-dev libxkbcommon-x11-dev mesa-vulkan-drivers
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked --workspace

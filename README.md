@@ -49,7 +49,9 @@ quality, which can be a constant or variable bit rate or a rate factor of
 your own. Encoding is done by the graphics chip where one does the codec
 (VideoToolbox on macOS; NVENC, Quick Sync, AMF or VA-API elsewhere, each
 tried out first), or in software, with x264's presets from `ultrafast` to
-`veryslow` and the nearest to them for the other encoders.
+`veryslow` and the nearest to them for the other encoders. The
+frames are drawn by wgpu, which needs a graphics driver: a software one,
+such as Mesa's llvmpipe, will do, only slowly.
 
 ### In a browser
 
