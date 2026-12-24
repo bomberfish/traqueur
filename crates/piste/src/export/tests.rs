@@ -130,6 +130,11 @@ fn flac() {
         // The stream header holds the exact number of samples.
         assert_eq!(properties.duration().as_secs_f64(), seconds);
         check_vorbis_extras(file.vorbis_comments().unwrap());
+        // The smallest and largest block, in the stream header: the same,
+        // or players would take the blocks to be numbered by sample.
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[..4], b"fLaC");
+        assert_eq!(bytes[8..10], bytes[10..12]);
         std::fs::remove_file(&path).unwrap();
     }
 }
@@ -137,9 +142,17 @@ fn flac() {
 #[test]
 fn mp3() {
     for quality in [Mp3::Vbr(0), Mp3::Cbr(192)] {
-        let (path, _) = export_as(Encoding::Mp3(quality));
+        let (path, seconds) = export_as(Encoding::Mp3(quality));
         let file = lofty::mpeg::MpegFile::read_from(&mut File::open(&path).unwrap(), ParseOptions::new()).unwrap();
         check_id3v2_extras(file.id3v2().unwrap());
+        // The LAME header has the frames of the file, and how much of them
+        // is not sound: between them, the length to the sample.
+        let bytes = std::fs::read(&path).unwrap();
+        let at = bytes.windows(4).position(|four| four == b"Xing" || four == b"Info").unwrap();
+        let big = |at: usize, count: usize| bytes[at..at + count].iter().fold(0usize, |sum, byte| sum << 8 | *byte as usize);
+        let (frames, unheard) = (big(at + 8, 4), big(at + 141, 3));
+        let samples = frames * 1152 - (unheard >> 12) - (unheard & 0xFFF);
+        assert_eq!(samples, (seconds * RATE as f64).round() as usize);
         if let Mp3::Cbr(kbps) = quality {
             // Worked out from the file's size, so a little over.
             assert!(file.properties().audio_bitrate().abs_diff(kbps) <= 4, "{}", file.properties().audio_bitrate());
@@ -241,6 +254,18 @@ fn cancelling_stops_and_removes_the_file() {
         assert!(matches!(result, Err(Error::Cancelled)), "{kind:?}: {result:?}");
         assert_eq!(calls, 1);
         assert!(!path.exists(), "{kind:?}");
+
+        // What was there before is still there.
+        std::fs::write(&path, b"before").unwrap();
+        let metadata = Metadata::from_song(&song);
+        let result = export(&mut player, &path, &kind.default_encoding(), &metadata, &mut |_| {}, &cancel);
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"before");
+        std::fs::remove_file(&path).unwrap();
+        let left = std::fs::read_dir(path.parent().unwrap()).unwrap().flatten();
+        let unfinished = left.filter(|entry| entry.path().extension().is_some_and(|end| end == "part"));
+        // (Other tests are exporting at the same time.)
+        assert!(unfinished.count() < 8);
     }
 }
 

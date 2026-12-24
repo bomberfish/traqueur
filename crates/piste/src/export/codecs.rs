@@ -212,6 +212,10 @@ impl Encoder for FlacEncoder {
         }
         let digest = self.buffer.1.md5_digest();
         self.info.set_md5_digest(&digest);
+        // The shorter last block does not count: with it the smallest and
+        // largest would differ, which says that every block's size varies,
+        // and that they are numbered by sample rather than by block.
+        self.info.set_block_sizes(self.block_size, self.block_size).map_err(encoder_error)?;
         let header = flac_header(&self.info)?;
         self.out.seek(SeekFrom::Start(0))?;
         self.out.write_all(&header)?;
@@ -316,7 +320,8 @@ impl Encoder for Mp3Encoder {
     fn finish(mut self: Box<Self>) -> Result<Finished, Error> {
         self.buffer.clear();
         self.buffer.reserve(7200);
-        self.lame.flush_to_vec::<mp3lame_encoder::FlushNoGap>(&mut self.buffer).map_err(encoder_error)?;
+        // (The other kind of flush leaves the last samples in the encoder.)
+        self.lame.flush_to_vec::<mp3lame_encoder::FlushGap>(&mut self.buffer).map_err(encoder_error)?;
         self.out.write_all(&self.buffer)?;
         // The header frame at the start was a placeholder until now.
         let mut header = Vec::with_capacity(self.lame.lame_tag_size());

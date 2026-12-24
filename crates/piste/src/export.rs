@@ -21,8 +21,8 @@ mod tests;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Cursor, Seek, SeekFrom, Write};
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::player::Player;
@@ -316,7 +316,8 @@ impl From<io::Error> for Error {
 /// muted channels, repeat and so on) but renders at [`RATE`]; output stops
 /// when the song ends or at [`MAX_SECONDS`]. `progress` is told the share
 /// done, from 0.0 to 1.0, after each block. Setting `cancel` stops the
-/// export and removes the unfinished file, as does any failure.
+/// export and removes the unfinished file, as does any failure; a file that
+/// was at `path` before is only replaced once the new one is whole.
 pub fn export(
     player: &mut Player,
     path: &Path,
@@ -325,16 +326,71 @@ pub fn export(
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
 ) -> Result<f64, Error> {
-    let file = File::create(path)?;
-    let result = export_to(player, Box::new(file), encoding, metadata, progress, cancel).and_then(|(seconds, finished)| {
-        let mut file = File::options().read(true).write(true).open(path)?;
-        tags::write(&mut file, encoding.kind(), metadata, &finished)?;
-        Ok(seconds)
-    });
-    if result.is_err() {
-        let _ = std::fs::remove_file(path);
+    let unfinished = Unfinished::new(path)?;
+    let file = File::create(unfinished.path())?;
+    let (seconds, finished) = export_to(player, Box::new(file), encoding, metadata, progress, cancel)?;
+    let mut file = File::options().read(true).write(true).open(unfinished.path())?;
+    tags::write(&mut file, encoding.kind(), metadata, &finished)?;
+    drop(file);
+    unfinished.keep()?;
+    Ok(seconds)
+}
+
+/// A file being made under a name of its own beside where it is to go, and
+/// put there once it is whole: until then, whatever has the name is left as
+/// it is. Dropped before that, it is deleted.
+pub struct Unfinished {
+    target: PathBuf,
+    path: PathBuf,
+}
+
+impl Unfinished {
+    pub fn new(target: &Path) -> io::Result<Unfinished> {
+        static NUMBER: AtomicU32 = AtomicU32::new(0);
+        let existing = std::fs::metadata(target).ok();
+        // (Through a link, to the file itself.)
+        let target = existing.as_ref().and_then(|_| target.canonicalize().ok()).unwrap_or_else(|| target.to_path_buf());
+        if existing.as_ref().is_some_and(|existing| !existing.is_file()) {
+            // Not something to put a file in the place of, such as a pipe.
+            return Ok(Unfinished { path: target.clone(), target });
+        }
+        if existing.as_ref().is_some_and(|existing| existing.permissions().readonly()) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+        let path = target.with_file_name(format!(".piste-{}-{number}.part", std::process::id()));
+        match File::create(&path) {
+            Ok(_) => Ok(Unfinished { target, path }),
+            // A folder that takes no new files, but has one to write to.
+            Err(_) if existing.is_some() => Ok(Unfinished { path: target.clone(), target }),
+            Err(error) => Err(error),
+        }
     }
-    result
+
+    /// Where to write it.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// It is whole: puts it where it was to go.
+    pub fn keep(mut self) -> io::Result<()> {
+        if self.path != self.target {
+            if let Ok(before) = std::fs::metadata(&self.target) {
+                std::fs::set_permissions(&self.path, before.permissions())?;
+            }
+            std::fs::rename(&self.path, &self.target)?;
+            self.path = self.target.clone();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if self.path != self.target {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 fn export_to(

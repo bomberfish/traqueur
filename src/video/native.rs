@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use ffmpeg_sidecar::command::FfmpegCommand;
 use ffmpeg_sidecar::event::{FfmpegEvent, LogLevel};
-use piste::export::{Depth, Encoding, Metadata, Wav};
+use piste::export::{Depth, Encoding, Metadata, Unfinished, Wav};
 
 use super::yuv::{Chroma, to_yuv};
 use super::{AUDIO_SHARE, Job, Painter, RATE, Reel, ffmpeg, new_player};
@@ -31,14 +31,12 @@ pub struct Report {
     pub elapsed: Duration,
 }
 
-/// Deletes a file when dropped, unless kept.
-struct Doomed(PathBuf, bool);
+/// Deletes a file when dropped.
+struct Doomed(PathBuf);
 
 impl Drop for Doomed {
     fn drop(&mut self) {
-        if !self.1 {
-            let _ = std::fs::remove_file(&self.0);
-        }
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -85,16 +83,16 @@ pub fn export(job: &Job, path: &Path, progress: &AtomicU32, cancel: &AtomicBool)
     }
 
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let wav = Doomed(std::env::temp_dir().join(format!("traqueur-{}-{nonce}.wav", std::process::id())), false);
+    let wav = Doomed(std::env::temp_dir().join(format!("traqueur-{}-{nonce}.wav", std::process::id())));
     let audio_frames = soundtrack(job, &wav.0, progress, cancel)?;
     let frames = (audio_frames * options.fps as u64).div_ceil(RATE as u64).max(1);
 
     let mut failures = Vec::new();
     for encoder in &encoders {
-        let mut output = Doomed(path.to_path_buf(), false);
-        match encode(job, encoder, &listed, &wav.0, path, frames, progress, cancel) {
+        let output = Unfinished::new(path).map_err(|error| error.to_string())?;
+        match encode(job, encoder, &listed, &wav.0, output.path(), frames, progress, cancel) {
             Ok(()) => {
-                output.1 = true;
+                output.keep().map_err(|error| error.to_string())?;
                 return Ok(Report {
                     seconds: audio_frames as f64 / RATE as f64,
                     frames,
