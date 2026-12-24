@@ -165,7 +165,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
     let format_version = (header.u8()?, header.u8()?);
     let _tracker_id = header.u16le()?;
     let tracker_major = header.u8()?;
-    let _tracker_minor = header.u8()?;
+    let tracker_minor = header.u8()?;
     let pan_map = header.bytes(32)?;
     let master_volume = header.u8()?;
     let speed = header.u8()?;
@@ -191,7 +191,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
     let mut module = Module::new(rules.family);
     module.type_name = "gdm".to_string();
     module.format_name = "General Digital Music".to_string();
-    module.tracker = format!("BWSB 2GDM {}.{}", tracker_major, format_version.1);
+    module.tracker = format!("BWSB 2GDM {}.{}", tracker_major, tracker_minor);
     module.title = decode_text(title);
     module.channels = channels;
     for pan in &pan_map[..channels] {
@@ -413,7 +413,7 @@ mod tests {
     fn loads_a_small_file() {
         let module = load(&demo(3)).unwrap();
         assert_eq!((module.type_name.as_str(), module.format), ("gdm", Format::S3m));
-        assert_eq!(module.tracker, "BWSB 2GDM 1.0");
+        assert_eq!(module.tracker, "BWSB 2GDM 1.6");
         assert_eq!(module.title, "demo");
         assert_eq!(module.message, "hi\nyou");
         assert_eq!(module.orders, vec![0, ORDER_SKIP, 0]);

@@ -17,9 +17,10 @@ use crate::load::unpack::MAX_UNPACKED;
 use crate::load::{LoadError, Result};
 use crate::module::{
     AutoVibrato, Cell, ChannelSetting, DuplicateAction, DuplicateCheck, Envelope, EnvelopePoint, Format, Instrument,
-    Loop, LoopKind, Module, NOTE_CUT, NOTE_FADE, NOTE_MAX, NOTE_OFF, NewNoteAction, ORDER_END, ORDER_SKIP, Pattern,
+    Loop, LoopKind, Macros, Module, NOTE_CUT, NOTE_FADE, NOTE_MAX, NOTE_OFF, NewNoteAction, ORDER_END, ORDER_SKIP, Pattern,
     Sample, VolCmd,
 };
+use crate::quirks::Quirk;
 
 const SIGNATURE: &[u8] = b"MO3";
 const MAX_VERSION: u8 = 5;
@@ -686,6 +687,22 @@ fn c_string<'a>(reader: &mut Reader<'a>) -> Result<&'a [u8]> {
     Ok(text)
 }
 
+/// Impulse Tracker's MIDI macros, kept as what each sets: a parameter of the
+/// filter for `Z00`..`Z7F`, and one with its value for the rest. 0 is none,
+/// and with nothing but those the song has no macros of its own.
+fn read_macros(raw: &[u8]) -> Option<Macros> {
+    let mut macros = Macros { parametric: vec![String::new(); 16], fixed: vec![String::new(); 128] };
+    let empty = macros.clone();
+    let (parametric, fixed) = raw.split_at(raw.len().min(16));
+    for (macro_, target) in macros.parametric.iter_mut().zip(parametric).filter(|(_, target)| **target != 0) {
+        *macro_ = format!("F0F0{:02X}z", target - 1);
+    }
+    for (macro_, pair) in macros.fixed.iter_mut().zip(fixed.chunks_exact(2)).filter(|(_, pair)| pair[1] != 0) {
+        *macro_ = format!("F0F0{:02X}{:02X}", pair[1] - 1, pair[0]);
+    }
+    Some(macros).filter(|macros| *macros != empty && *macros != Macros::default())
+}
+
 /// A message: lines end in CR, LF or both.
 fn decode_message(bytes: &[u8]) -> String {
     let mut lines = Vec::new();
@@ -954,11 +971,11 @@ pub fn load(data: &[u8]) -> Result<Module> {
     let tempo = song.u8()?;
     let flags = song.u32le()?;
     let global_volume = song.u8()?;
-    let _pan_separation = song.u8()?;
+    let pan_separation = song.u8()?;
     let sample_volume = song.i8()?;
     let channel_volume = song.bytes(64)?;
     let channel_pan = song.bytes(64)?;
-    let _macros = song.bytes(16 + 256)?;
+    let macros = song.bytes(16 + 256)?;
     if channels == 0 || channels > MAX_CHANNELS {
         return Err(LoadError::Invalid("MO3 channel count out of range"));
     }
@@ -1015,9 +1032,12 @@ pub fn load(data: &[u8]) -> Result<Module> {
         warnings.push("Made from a MultiTracker song: played by ProTracker's rules.".to_string());
     }
     if origin == Origin::Mod && flags & SONG_VBLANK != 0 {
-        warnings.push(
-            "The song expects vertical-blank timing: its tempo effects are speeds, which is not supported.".to_string(),
-        );
+        // Its tempo effects are speeds.
+        module.quirks.set(Quirk::VblankTiming);
+    }
+    if origin == Origin::It {
+        module.pan_separation = pan_separation.min(128);
+        module.macros = read_macros(macros);
     }
 
     // The header has settings for 64 channels.
@@ -1554,7 +1574,7 @@ mod tests {
             }
             out.extend_from_slice(&[3, 140]); // speed, tempo
             out.extend_from_slice(&self.flags.to_le_bytes());
-            out.extend_from_slice(&[100, 128, 0]); // global volume, separation, sample volume
+            out.extend_from_slice(&[100, 96, 0]); // global volume, separation, sample volume
             let mut channel_volume = [64u8; 64];
             channel_volume[1] = 32;
             out.extend_from_slice(&channel_volume);
@@ -1562,7 +1582,10 @@ mod tests {
             channel_pan[0] = 0;
             channel_pan[1] = 127;
             out.extend_from_slice(&channel_pan);
-            out.extend_from_slice(&[0; 16 + 256]);
+            // SF1 is for the resonance; Z80 puts the cutoff at 0x40.
+            let mut macros = [0u8; 16 + 256];
+            (macros[0], macros[1], macros[16], macros[17]) = (1, 2, 0x40, 1);
+            out.extend_from_slice(&macros);
             out.extend_from_slice(&self.orders);
             for (_, tracks) in &self.patterns {
                 for track in tracks {
@@ -1860,6 +1883,10 @@ mod tests {
         assert_eq!(module.channels, 2);
         assert_eq!((module.initial_speed, module.initial_tempo), (3, 140));
         assert_eq!((module.global_volume, module.mix_volume), (100, 52));
+        assert_eq!(module.pan_separation, 96);
+        let macros = module.macros.unwrap();
+        assert_eq!((macros.parametric[0].as_str(), macros.parametric[1].as_str()), ("F0F000z", "F0F001z"));
+        assert_eq!((macros.fixed[0].as_str(), macros.fixed[1].as_str()), ("F0F00040", ""));
         assert!(module.linear_slides && module.use_instruments);
         // The flags say what the song is *not*.
         assert!(!module.old_effects && module.compatible_gxx);

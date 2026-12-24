@@ -140,7 +140,7 @@ fn read_envelopes(mut chunk: Cursor, instruments: &mut [Instrument], panning: bo
             let mut value = raw.u16be() as u32;
             if scale {
                 // Version 3 stores panning as -128..=128.
-                value = (value + 128) / 4;
+                value = ((value as u16 as i16 as i32 + 128) / 4).max(0) as u32;
             }
             // The first point is at tick 0, and ticks never run backwards.
             let tick = if index == 0 { 0 } else { tick.max(last_tick) };

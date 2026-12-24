@@ -938,6 +938,10 @@ Heard in the small songs, as well as read:
   break past row 63 plays one empty row.
 - To start a note it first ramps the channel's last one down, and waits for
   that. So the more notes start at once, the later the last of them.
+- A ping-pong loop plays its last frame twice as it turns, like its first:
+  Impulse Tracker's, which piste had lent it, turn a frame sooner. Over a long
+  note that is heard as pitch. Two songs that lean on such loops went from 0.914
+  and 0.920 to 0.990 and 0.975.
 
 Read, but not picked out in a recording: offsets count bytes in 16-bit samples
 too.
@@ -1074,6 +1078,11 @@ and 0.991, 0.926 and 0.769 with their best start. The last two are the same
 song, whose fast arpeggios on very short loops part at the least difference.
 Version 2.2 has the same rule in its code, but would not start in the emulator.
 Its two songs were compared with 3.2 only.
+
+Its ping-pong loops turn as PolyTracker's do, not as Impulse Tracker's: a song
+with many went from 0.972 to 0.996. (piste has Imago Orpheus and the other
+formats that play by Impulse Tracker's rules do the same, which no recording
+has shown yet.)
 
 What remains:
 

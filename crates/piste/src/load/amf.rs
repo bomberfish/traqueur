@@ -228,7 +228,8 @@ fn dsmi_effect(event: &mut Event, command: u8, value: u8) {
                 if down {
                     param = negated(param) & 0x0F;
                 }
-                param |= 0xF0;
+                // The extra-fine kind moves a quarter as far.
+                param |= if command == 0x16 { 0xE0 } else { 0xF0 };
             }
         }
         // Note delay and note cut.
@@ -606,7 +607,7 @@ mod tests {
         assert_eq!(effect(0x11, 0xFD), (Cmd::VolumeSlide, 0xF3));
         assert_eq!(effect(0x11, 0x03), (Cmd::VolumeSlide, 0x3F));
         assert_eq!(effect(0x12, 0xFE), (Cmd::PortaUp, 0xF2));
-        assert_eq!(effect(0x16, 0x02), (Cmd::PortaDown, 0xF2));
+        assert_eq!(effect(0x16, 0x02), (Cmd::PortaDown, 0xE2));
         assert_eq!(effect(0x13, 0x03), (Cmd::S3mEx, 0xD3));
         assert_eq!(effect(0x17, 100), (Cmd::Panning, 0xA4));
         assert_eq!(effect(0x17, 0), (Cmd::Panning, 64));

@@ -190,6 +190,11 @@ impl Gains {
         self.ramp == 0 && self.left == 0.0 && self.right == 0.0
     }
 
+    /// -1 if one side is against the other, as in surround, or else 1.
+    fn alike(&self) -> f32 {
+        if self.target_left * self.target_right < 0.0 || self.left * self.right < 0.0 { -1.0 } else { 1.0 }
+    }
+
     /// Aims for new gains, reaching them over `frames`.
     pub fn aim(&mut self, left: f32, right: f32, frames: u32) {
         if left == self.target_left && right == self.target_right && self.ramp > 0 {
@@ -255,7 +260,8 @@ impl Gains {
 /// oscilloscope.
 pub(crate) enum Tap<'a> {
     None,
-    /// Both sides together, at half their sum.
+    /// Both sides together, at half their sum; of a voice in surround, which
+    /// has one side against the other, at half their difference.
     Mono(&'a mut [f32]),
     /// Each side as it goes into the mix.
     Stereo(&'a mut [f32], &'a mut [f32]),
@@ -263,10 +269,10 @@ pub(crate) enum Tap<'a> {
 
 impl Tap<'_> {
     #[inline(always)]
-    fn add(&mut self, index: usize, from_left: f32, from_right: f32) {
+    fn add(&mut self, index: usize, from_left: f32, from_right: f32, alike: f32) {
         match self {
             Tap::None => {}
-            Tap::Mono(both) => both[index] += (from_left + from_right) * 0.5,
+            Tap::Mono(both) => both[index] += (from_left + from_right * alike) * 0.5,
             Tap::Stereo(left, right) => {
                 left[index] += from_left;
                 right[index] += from_right;
@@ -296,6 +302,7 @@ fn accumulate_ramped<const RATIO: bool>(
 ) {
     let frames = source.len().min(left.len()).min(right.len());
     let ramped = (gains.ramp as usize).min(frames);
+    let alike = gains.alike();
 
     if ramped > 0 {
         let (ratio, step_left, step_right) = gains.step();
@@ -305,7 +312,7 @@ fn accumulate_ramped<const RATIO: bool>(
             let (from_left, from_right) = (sample * gain_left, sample * gain_right);
             left[index] += from_left;
             right[index] += from_right;
-            tap.add(index, from_left, from_right);
+            tap.add(index, from_left, from_right, alike);
             if RATIO {
                 gain_left = gain_left * ratio + step_left;
                 gain_right = gain_right * ratio + step_right;
@@ -339,12 +346,21 @@ fn accumulate_ramped<const RATIO: bool>(
         add(right, gain_right);
         match tap {
             Tap::None => {}
-            Tap::Mono(both) => add(both, (gain_left + gain_right) * 0.5),
+            Tap::Mono(both) => add(both, (gain_left + gain_right * alike) * 0.5),
             Tap::Stereo(left, right) => {
                 add(left, gain_left);
                 add(right, gain_right);
             }
         }
+    }
+}
+
+/// Brings the two sides of a stereo source together, to `separation` of
+/// their difference.
+pub(crate) fn narrow(left: &mut [f32], right: &mut [f32], separation: f32) {
+    for (left, right) in left.iter_mut().zip(right) {
+        let (middle, apart) = ((*left + *right) * 0.5, (*left - *right) * 0.5 * separation);
+        (*left, *right) = (middle + apart, middle - apart);
     }
 }
 
@@ -360,16 +376,21 @@ pub(crate) fn accumulate_stereo(
 ) {
     let frames = source_left.len().min(source_right.len()).min(left.len()).min(right.len());
     let ramped = (gains.ramp as usize).min(frames);
+    let alike = gains.alike();
     let (ratio, step_left, step_right) = gains.step();
     let (mut gain_left, mut gain_right) = (gains.left, gains.right);
     for index in 0..frames {
         let (from_left, from_right) = (source_left[index] * gain_left, source_right[index] * gain_right);
         left[index] += from_left;
         right[index] += from_right;
-        tap.add(index, from_left, from_right);
+        tap.add(index, from_left, from_right, alike);
         if index < ramped {
             gain_left = gain_left * ratio + step_left;
             gain_right = gain_right * ratio + step_right;
+            if index as u32 + 1 == gains.ramp {
+                // There: exactly, from the next frame on.
+                (gain_left, gain_right) = (gains.target_left, gains.target_right);
+            }
         }
     }
     if ramped > 0 {
@@ -571,6 +592,13 @@ mod tests {
         assert_eq!(left[4], 1000.0);
         assert_eq!(right[4], -1500.0);
         assert_eq!(tap[4], -250.0);
+
+        // A ramp that ends part of the way through is at its end from there.
+        let mut sliding = Gains::default();
+        sliding.slide((0.1, 0.1), (1.0, 1.0), 1.5, 4);
+        let (mut ramp_left, mut ramp_right) = (vec![0.0; 8], vec![0.0; 8]);
+        accumulate_stereo(&[1.0; 8], &[1.0; 8], &mut sliding, &mut ramp_left, &mut ramp_right, Tap::None);
+        assert_eq!((ramp_left[4], ramp_right[7]), (1.0, 1.0));
 
         // Tapped in stereo, each side is what went into the mix.
         let (mut tap_left, mut tap_right) = (vec![0.0; 8], vec![0.0; 8]);

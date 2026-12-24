@@ -690,6 +690,14 @@ struct Writer {
 }
 
 impl Block {
+    /// Has the block's jumps go `by` places further on; returns whether it
+    /// has any.
+    fn move_jumps(&mut self, by: usize) -> bool {
+        // (255 is a command to stop.)
+        let jumps = self.cells.iter_mut().filter(|cell| cell.fx == Fx::PositionJump && cell.param != 0xFF);
+        jumps.map(|cell| cell.param = (cell.param as usize + by).min(0xFE) as u8).count() > 0
+    }
+
     fn write_effect(&mut self, channels: usize, writer: Writer) -> bool {
         let Writer { mut fx, mut param, mut row, channel, forwards } = writer;
         if self.cells.is_empty() || row >= self.rows || channels == 0 || channel.is_some_and(|channel| channel >= channels) {
@@ -1478,9 +1486,11 @@ impl Songs {
 }
 
 /// The play sequences of an MMD2 or MMD3 song: one per section, joined by
-/// "skip" markers. Returns the orders that jump, and where to.
-fn read_sections(file: &mut Cursor, song: &SongHeader, base: u16, orders: &mut Vec<u16>) -> BTreeMap<usize, u16> {
+/// "skip" markers. Returns the orders that jump, and where to, and the order
+/// each section starts at. (Places within a section are counted from there.)
+fn read_sections(file: &mut Cursor, song: &SongHeader, base: u16, orders: &mut Vec<u16>) -> (BTreeMap<usize, usize>, Vec<usize>) {
     let mut jumps = BTreeMap::new();
+    let mut starts = Vec::new();
     let sequences = be32(&song.body, 0);
     let sequence_count = be16(&song.body, 14);
     let mut sections = *file;
@@ -1507,6 +1517,7 @@ fn read_sections(file: &mut Cursor, song: &SongHeader, base: u16, orders: &mut V
             orders.push(ORDER_SKIP);
         }
         let start = orders.len();
+        starts.push(start);
         let entries = if file.can_read(length) { length } else { length.min(file.left()) };
         work += entries + 1;
         for _ in 0..entries {
@@ -1529,7 +1540,7 @@ fn read_sections(file: &mut Cursor, song: &SongHeader, base: u16, orders: &mut V
                 match command {
                     1 => orders[order] = ORDER_END,
                     2 => {
-                        jumps.insert(order, extra.u16());
+                        jumps.insert(order, start + extra.u16() as usize);
                         orders[order] = ORDER_SKIP;
                     }
                     _ => {}
@@ -1537,7 +1548,7 @@ fn read_sections(file: &mut Cursor, song: &SongHeader, base: u16, orders: &mut V
             }
         }
     }
-    jumps
+    (jumps, starts)
 }
 
 /// Reads every song's order list, settings and blocks.
@@ -1558,7 +1569,7 @@ fn read_songs(file: &mut Cursor, version: u8, channels: usize, song_count: usize
     for _ in 0..song_count {
         let (header, expansion, song) = read_song(file);
         let mut orders = Vec::new();
-        let mut jumps = BTreeMap::new();
+        let (mut jumps, mut sections) = (BTreeMap::new(), Vec::new());
         // Left, right, right, left, as on the Amiga.
         let mut settings: Vec<ChannelSetting> = (0..channels)
             .map(|channel| ChannelSetting { pan: if matches!(channel % 4, 1 | 2) { 192 } else { 64 }, ..Default::default() })
@@ -1608,7 +1619,7 @@ fn read_songs(file: &mut Cursor, version: u8, channels: usize, song_count: usize
             }
             sections_missing = !file.seek(be32(&song.body, 4) as u64) || !file.can_read(song.length as usize * 2);
             if !sections_missing {
-                jumps = read_sections(file, &song, first_block, &mut orders);
+                (jumps, sections) = read_sections(file, &song, first_block, &mut orders);
             }
         }
         for order in &orders {
@@ -1768,6 +1779,29 @@ fn read_songs(file: &mut Cursor, version: u8, channels: usize, song_count: usize
             songs.blocks[base + index] = Some(block);
         }
 
+        // Blocks that jump mean a place in their own section: past the first,
+        // each section has copies of them that count from the start.
+        sections.push(usize::MAX);
+        for pair in sections.windows(2).filter(|pair| pair[0] > 0) {
+            let orders = songs.orders.last().map_or(Vec::new(), |orders| orders[pair[0]..pair[1].min(orders.len())].to_vec());
+            let mut moved: BTreeMap<u16, u16> = BTreeMap::new();
+            for (order, block) in (pair[0]..).zip(orders) {
+                if let Some(copy) = moved.get(&block) {
+                    songs.set_order(order, *copy);
+                    continue;
+                }
+                let Some(mut copy) = songs.blocks.get(block as usize).cloned().flatten() else { continue };
+                if !copy.move_jumps(pair[0]) {
+                    continue;
+                }
+                if let Some(copied) = songs.insert(copy) {
+                    songs.set_order(order, copied);
+                    moved.insert(block, copied);
+                    block_count = block_count.max((copied as usize + 1).saturating_sub(base));
+                }
+            }
+        }
+
         // An order that jumps: the jump goes at the end of the block
         // before it, in a copy if the block plays elsewhere too, or else
         // in a one-row block of its own.
@@ -1776,7 +1810,7 @@ fn read_songs(file: &mut Cursor, version: u8, channels: usize, song_count: usize
             let block = match previous {
                 Some(previous) if songs.is_block(previous) => songs.make_unique(from - 1),
                 _ => {
-                    if to as usize == from + 1 {
+                    if to == from + 1 {
                         continue;
                     }
                     let inserted = songs.insert(Block { rows: 1, cells: vec![Entry::default(); channels] });
@@ -3063,6 +3097,28 @@ mod tests {
         assert_eq!(channels.iter().map(|channel| channel.pan).collect::<Vec<_>>(), [0, 255, 128, 192]);
         assert_eq!(channels.iter().map(|channel| channel.volume).collect::<Vec<_>>(), [64, 50, 0, 64]);
         assert_eq!(module.mix_volume, 48);
+    }
+
+    #[test]
+    fn jumps_count_from_the_start_of_their_section() {
+        let block = |note, command: [u8; 2]| TestBlock { tracks: 4, rows: 4, cells: vec![(0, 0, [note, 1, command[0], command[1]])] };
+        // The second section's third entry jumps to its second, by a command
+        // in the sequence.
+        let jump = vec![0, 2, 2, 2, 0, 1, 0xFF, 0xFF, 0, 0];
+        let song = TestSong {
+            sequences: vec![(vec![0, 1], vec![]), (vec![1, 1, 0], jump)],
+            sections: vec![0, 1],
+            blocks: vec![block(1, [0, 0]), block(2, [0x0B, 1])],
+            ..TestSong::default()
+        };
+        let sample = TestSample { data: vec![1, 2, 3, 4], volume: 64, ..TestSample::default() };
+        let module = load(&TestFile { version: 2, songs: vec![song], samples: vec![sample] }.build()).unwrap();
+        // In the first section a jump to 1 is one to order 1; the second
+        // begins at order 3.
+        assert_eq!((module.orders[2], module.orders[5]), (ORDER_SKIP, ORDER_SKIP));
+        let target = |order: usize, row| cell(&module, module.orders[order] as usize, row, 0).param;
+        assert_eq!((target(1, 0), target(3, 0), target(4, 0)), (1, 4, 4));
+        assert_eq!(cell(&module, module.orders[4] as usize, 3, 0), effect_cell(11, 4));
     }
 
     #[test]

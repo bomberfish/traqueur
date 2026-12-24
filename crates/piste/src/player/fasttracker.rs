@@ -514,7 +514,7 @@ impl Voice {
     /// Starts the envelopes over. FastTracker 2 takes the fade-out speed
     /// from `instrument` here, and keeps it whatever instrument the voice
     /// goes on to play.
-    fn restart_envelopes(&mut self, instrument: Option<&Instrument>) {
+    pub(super) fn restart_envelopes(&mut self, instrument: Option<&Instrument>) {
         self.volume_envelope = EnvelopeCursor::default();
         self.panning_envelope = EnvelopeCursor::default();
         self.fade_step = instrument.map(|instrument| instrument.fadeout);

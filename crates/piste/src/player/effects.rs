@@ -1377,6 +1377,8 @@ impl Player {
                     }
                 }
             }
+            // (Scream Tracker takes no notice of it.)
+            Fx::NoteCut(0) if format == Format::S3m => {}
             Fx::NoteCut(at) => {
                 // Impulse Tracker treats a cut on tick 0 as one on tick 1,
                 // and stops the note for good: a volume command after it

@@ -237,6 +237,8 @@ pub(crate) struct Channel {
     started: bool,
     ring: [f32; RING],
     at: usize,
+    /// Output samples until the last correction is over.
+    settling: usize,
     pub requests: Requests,
     /// When a note just started will be heard, or 0 once it is.
     starts: u64,
@@ -252,6 +254,7 @@ impl Default for Channel {
             started: false,
             ring: [0.0; RING],
             at: 0,
+            settling: 0,
             requests: Requests::default(),
             starts: 0,
             coming: [0; 2],
@@ -337,7 +340,7 @@ impl Channel {
 
     /// Renders `wave` from `cursor` as Paula would, each fetched value
     /// multiplied by `level`, into `out`. Returns the frames produced
-    /// before the wave ran out.
+    /// before the wave ran out and the output settled.
     pub fn render(&mut self, wave: &Wave, cursor: &mut Cursor, level: f32, out: &mut [f32]) -> usize {
         if self.easy(cursor) {
             self.render_wave::<true>(wave, cursor, level, out)
@@ -367,12 +370,13 @@ impl Channel {
         let mut asked = None;
         let Requests { mut now, step, .. } = self.requests;
         for slot in out.iter_mut() {
-            if !looping && cursor.position >= limit {
+            if !looping && cursor.position >= limit && self.settling == 0 {
                 break;
             }
             *slot = self.hold + self.ring[self.at];
             self.ring[self.at] = 0.0;
             self.at = (self.at + 1) % RING;
+            self.settling = self.settling.saturating_sub(1);
             produced += 1;
             if !EASY && self.starts != 0 {
                 let first = cursor.position;
@@ -440,6 +444,12 @@ impl Channel {
         }
     }
 
+    /// Whether it has come to rest at nothing: until then a voice at no volume
+    /// is still to be heard, for the few samples it takes.
+    pub fn settled(&self) -> bool {
+        self.hold == 0.0 && self.settling == 0
+    }
+
     /// The next value fetched is a new note's, and sounds as soon as its
     /// data has come.
     pub fn restart(&mut self) {
@@ -493,6 +503,7 @@ impl Channel {
             *slot = self.hold + self.ring[self.at];
             self.ring[self.at] = 0.0;
             self.at = (self.at + 1) % RING;
+            self.settling = self.settling.saturating_sub(1);
             if !EASY && self.starts != 0 {
                 let first = cursor.position;
                 if let Some(ago) = self.start(cursor) {
@@ -643,6 +654,7 @@ impl Channel {
         }
         let phase = (ago.clamp(0.0, 0.999_999) * OVERSAMPLE as f64) as usize;
         let correction = &phases[phase.min(OVERSAMPLE)];
+        self.settling = SPAN;
         let (head, tail) = correction.split_at((RING - self.at).min(SPAN));
         for (slot, value) in self.ring[self.at..].iter_mut().zip(head) {
             *slot += size * value;
@@ -907,8 +919,10 @@ mod tests {
         let mut cursor = Cursor { position: 0, increment: 1 << FRAC_BITS };
         let mut out = vec![0.0; 64];
         let produced = channel.render(&wave, &mut cursor, 1.0, &mut out);
-        assert_eq!(produced, 10);
-        assert_eq!(&out[10..], &[0.0; 54]);
+        // Ten samples, and then as long as the last step takes to settle.
+        assert_eq!(produced, 10 + SPAN);
+        assert!(channel.settled() && out[24..].iter().all(|value| value.abs() < 5_000.0 * 0.1));
+        assert_eq!(&out[produced..], &vec![0.0; 64 - produced]);
     }
 
     #[test]

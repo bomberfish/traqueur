@@ -88,14 +88,13 @@ pub(super) struct Clock {
     looping: bool,
     /// Frames spent on the tick so far, and whether any voice waits for them.
     spent: f64,
-    waiting: bool,
 }
 
 impl Default for Clock {
     fn default() -> Clock {
         Clock {
             phase: 0, carry: 0.0, main: LOUDEST, main_before: LOUDEST, again: 0, repeated: false, coming: 0,
-            loop_row: 0, loop_left: 0, looping: false, spent: 0.0, waiting: false,
+            loop_row: 0, loop_left: 0, looping: false, spent: 0.0,
         }
     }
 }
@@ -717,7 +716,10 @@ impl Player {
         let far = (to as f32 - from as f32) * 16.0;
         let pace = RAMP * (self.poly_card_rate() / self.rate as f64) as f32;
         let quietest = (from as f32 - to as f32) / 16.0;
-        let start = if voice.fresh { (gains.0 * quietest.exp2(), gains.1 * quietest.exp2()) } else { (voice.gains.left, voice.gains.right) };
+        // (Nothing times any ratio is nothing: from silence it starts as low
+        // as the card would have it.)
+        let silent = voice.gains.left == 0.0 && voice.gains.right == 0.0;
+        let start = if voice.fresh || silent { (gains.0 * quietest.exp2(), gains.1 * quietest.exp2()) } else { (voice.gains.left, voice.gains.right) };
         voice.gains.slide(start, gains, (pace * far.signum() / 256.0).exp2(), (far.abs() / pace).ceil() as u32);
     }
 
@@ -739,17 +741,6 @@ impl Player {
     /// Notes whether any voice waits for its turn.
     pub(super) fn poly_wait(&mut self) {
         // (Many notes at once can take longer than a tick.)
-        self.poly.waiting = self.voices.iter().any(|voice| voice.active && (voice.wait > 0 || voice.turn > 0));
-    }
-
-    /// How many of some frames there are before a waiting voice's turn.
-    pub(super) fn poly_frames_to_start(&self, frames: usize) -> usize {
-        if !self.poly.waiting {
-            return frames;
-        }
-        let voices = self.voices.iter().filter(|voice| voice.active);
-        let waits = voices.flat_map(|voice| [voice.wait, voice.turn]).filter(|&wait| wait > 0);
-        waits.min().map_or(frames, |wait| frames.min(wait as usize))
     }
 
     /// How loud a channel is, 1 being the loudest.

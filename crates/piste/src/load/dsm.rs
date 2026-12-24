@@ -71,6 +71,7 @@ pub fn load(data: &[u8]) -> Result<Module> {
         .iter()
         .map(|pan| ChannelSetting {
             pan: if *pan <= 0x80 { (*pan as u32 * 2).min(255) as u8 } else { 128 },
+            surround: *pan == 0xA4,
             ..ChannelSetting::default()
         })
         .collect();

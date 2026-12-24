@@ -61,6 +61,11 @@ impl Adlib {
         adlib
     }
 
+    /// Renders at another rate from now on.
+    pub fn set_rate(&mut self, rate: u32) {
+        self.opl.set_output_rate(rate);
+    }
+
     fn write(&mut self, register: u8, value: u8) {
         if self.registers[register as usize] != value {
             self.registers[register as usize] = value;

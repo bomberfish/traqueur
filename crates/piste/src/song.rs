@@ -42,8 +42,10 @@ impl Song {
         let suspect = module.quirks.has(Quirk::VblankSuspect);
         module.quirks.unset(Quirk::VblankSuspect);
         // Impulse Tracker's ping-pong loops turn a frame early; ModPlug
-        // Tracker played its own files with the usual kind.
-        let turn = if module.format == Format::It && !module.quirks.has(Quirk::ModPlugPingPong) && module.ultratracker.is_none() {
+        // Tracker played its own files with the usual kind. (So, as far as is
+        // known, did the trackers whose formats play by its rules here.)
+        let own = matches!(module.type_name.as_str(), "it" | "mo3");
+        let turn = if module.format == Format::It && own && !module.quirks.has(Quirk::ModPlugPingPong) {
             Turn::OnLastFrame
         } else {
             Turn::AtEnd
@@ -183,7 +185,8 @@ fn sanitise(module: &mut Module) {
     module.initial_tempo = module.initial_tempo.clamp(1, 65_535);
     module.initial_tempo_fraction = module.initial_tempo_fraction.min(TEMPO_UNIT - 1);
     module.global_volume = module.global_volume.min(128);
-    module.mix_volume = module.mix_volume.min(128);
+    // (Scream Tracker's mono mix goes to twice as much.)
+    module.mix_volume = module.mix_volume.min(if module.type_name == "s3m" { 254 } else { 128 });
     module.pan_separation = module.pan_separation.min(128);
     if module.rows_per_beat == 0 {
         module.rows_per_beat = 4;

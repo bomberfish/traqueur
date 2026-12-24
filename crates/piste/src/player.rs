@@ -61,6 +61,11 @@ const BLASTER_START: i32 = -54;
 /// how many are kept before every other one is dropped.
 const CHECKPOINT_SPACING: f64 = 2.0;
 const CHECKPOINTS: usize = 128;
+/// How much of a song its AdLib chip plays before the place sought, in
+/// seconds.
+const ADLIB_RUN_UP: f64 = 4.0;
+/// What the random numbers start from, for every playing to be the same.
+const RANDOM_SEED: u32 = 0x1234_5678;
 /// Voices kept beyond one per channel, for notes still ringing after their
 /// channel has moved on (new-note actions, fade-outs).
 const BACKGROUND_VOICES: usize = 128;
@@ -454,6 +459,9 @@ pub struct Player {
     jump_order: Option<usize>,
     break_row: Option<usize>,
     loop_jump: Option<usize>,
+    /// The rows up to this one are being played again by a loop that is over
+    /// already (see [`finish_row`](Self::finish_row)).
+    again_to: Option<usize>,
     /// Where a song Scream Tracker saved goes next.
     scream_flow: screamtracker::Flow,
     /// The same for one that plays as ProTracker does.
@@ -749,6 +757,7 @@ impl Player {
             jump_order: None,
             break_row: None,
             loop_jump: None,
+            again_to: None,
             scream_flow: Default::default(),
             protracker_flow: Default::default(),
             digi_flow: Default::default(),
@@ -781,7 +790,7 @@ impl Player {
             rows_begun: 0,
             row_frames: 0,
             seconds: 0.0,
-            random: 0x1234_5678,
+            random: RANDOM_SEED,
             scream_random: 0,
             impulse_seed: crate::tables::IMPULSE_SEED,
             audition: None,
@@ -874,8 +883,8 @@ impl Player {
         }
         self.forget_checkpoints();
         self.rate = rate;
-        if self.adlib.is_some() {
-            self.adlib = Some(Box::new(adlib::Adlib::new(self.rate)));
+        if let Some(adlib) = &mut self.adlib {
+            adlib.set_rate(self.rate);
         }
     }
 
@@ -934,7 +943,14 @@ impl Player {
         if quirks != self.quirks {
             self.forget_checkpoints();
         }
+        let by_register = protracker::by_register(&self.song.module, self.quirks);
         self.quirks = quirks;
+        if by_register != protracker::by_register(&self.song.module, quirks) && self.rows_begun > 0 && !self.ended {
+            // What one way of playing keeps track of, the other does not:
+            // it plays up to here for itself.
+            let left = self.frames_left as f64 / self.rate as f64 * self.tempo_factor;
+            self.seek_exact(self.seconds - left);
+        }
     }
 
     /// Which Amiga's sound chip and filters to imitate for MOD files, if
@@ -943,6 +959,13 @@ impl Player {
     pub fn set_amiga(&mut self, amiga: Amiga) {
         if amiga != self.amiga {
             self.forget_checkpoints();
+        }
+        if amiga == Amiga::Off {
+            // The chip's channels go on for ever, silent once their samples
+            // are over; without it those would be heard again.
+            for voice in self.voices.iter_mut().filter(|voice| voice.resting()) {
+                voice.active = false;
+            }
         }
         self.amiga = amiga;
     }
@@ -1075,7 +1098,9 @@ impl Player {
         self.rewind(seconds);
         while !self.ended && self.seconds < seconds {
             self.keep_checkpoint();
-            self.skip_tick();
+            let before = self.seconds;
+            let frames = self.skip_tick();
+            self.skip_adlib(frames, seconds - before);
         }
     }
 
@@ -1096,6 +1121,21 @@ impl Player {
             let past = (self.seconds - seconds) / self.tempo_factor * self.rate as f64;
             self.frames_left = (past.round().max(0.0) as u32).min(frames);
             self.skip_frames(&song, (frames - self.frames_left) as usize);
+            self.skip_adlib(frames - self.frames_left, seconds - self.seconds);
+        }
+    }
+
+    /// Has the AdLib chip play what is being skipped, unheard, once the place
+    /// sought is only `left` seconds of the song away: its notes swell and
+    /// die away by its own clock. (All of the way there would take long, and
+    /// by then a note has settled.)
+    fn skip_adlib(&mut self, frames: u32, left: f64) {
+        let Some(adlib) = self.adlib.as_deref_mut().filter(|adlib| adlib.used && left < ADLIB_RUN_UP) else { return };
+        let mut frames = frames as usize;
+        while frames > 0 {
+            let count = frames.min(CHUNK);
+            adlib.render(&mut self.scratch[..count], &mut self.scratch_right[..count]);
+            frames -= count;
         }
     }
 
@@ -1193,6 +1233,7 @@ impl Player {
             jump_order: self.jump_order,
             break_row: self.break_row,
             loop_jump: self.loop_jump,
+            again_to: self.again_to,
             scream_flow: self.scream_flow.clone(),
             protracker_flow: self.protracker_flow.clone(),
             digi_flow: self.digi_flow,
@@ -1263,7 +1304,7 @@ impl Player {
             self.clock_paula(song, 0);
             let count = self.frames_to_wave_change(song, frames);
             let count = self.frames_to_swap(song, count);
-            let count = self.poly_frames_to_start(count);
+            let count = self.frames_to_turn(count);
             self.advance_voices(count as u64);
             self.swap_samples(song, count);
             self.change_waves(song, count);
@@ -1307,6 +1348,7 @@ impl Player {
         self.jump_order = None;
         self.break_row = None;
         self.loop_jump = None;
+        self.again_to = None;
         self.scream_flow = Default::default();
         self.protracker_flow = Default::default();
         self.digi_flow = Default::default();
@@ -1331,6 +1373,7 @@ impl Player {
         self.seconds = 0.0;
         self.amiga_clock = 0;
         self.audition = None;
+        (self.random, self.scream_random, self.impulse_seed) = (RANDOM_SEED, 0, crate::tables::IMPULSE_SEED);
         // A fresh chip, as Scream Tracker sets it up to play.
         let adlib = module.format == Format::S3m
             && module.channel_settings.iter().any(|channel| channel.adlib.is_some())
@@ -1494,7 +1537,7 @@ impl Player {
             self.clock_paula(&song, 0);
             let count = self.frames_to_wave_change(&song, count);
             let count = self.frames_to_swap(&song, count);
-            let count = self.poly_frames_to_start(count);
+            let count = self.frames_to_turn(count);
             self.mix(&song, &mut left[produced..produced + count], &mut right[produced..produced + count], taps.as_deref_mut(), produced, frames);
             if let Some(adlib) = self.adlib.as_deref_mut().filter(|adlib| adlib.used) {
                 // Scream Tracker mixes the samples lower to make room for
@@ -1567,7 +1610,8 @@ impl Player {
             }
             let blocks = voice.block.filter(|_| paula);
             // A silent voice still moves, but need not be mixed.
-            if voice.gains.is_silent() && blocks.is_none() {
+            let settled = !paula || wave.is_stereo() || voice.paula.settled();
+            if voice.gains.is_silent() && blocks.is_none() && settled {
                 let heard = voice.foreground && !voice.dying && self.muted.get(voice.channel) != Some(&true);
                 let pan = song.module.channel_settings.get(voice.channel).map_or(128, |setting| setting.pan);
                 if let Some(pushed) = self.sound_blaster.filter(|_| heard).and_then(|mixing| mixing.at_rest(pan, separation)) {
@@ -1659,6 +1703,9 @@ impl Player {
                     voice.filter.process(scratch);
                     voice.filter.process_right(other);
                 }
+                if self.separation < 1.0 {
+                    mixer::narrow(scratch, other, self.separation);
+                }
                 mixer::accumulate_stereo(scratch, other, &mut voice.gains, left, right, tap);
                 produced
             } else {
@@ -1707,6 +1754,15 @@ impl Player {
         }
     }
 
+    /// How many of the next `frames` there are before a voice starts or takes
+    /// up a new pitch part of the way into a tick, as on a sound card told of
+    /// one voice after another.
+    fn frames_to_turn(&self, frames: usize) -> usize {
+        let voices = self.voices.iter().filter(|voice| voice.active);
+        let waits = voices.flat_map(|voice| [voice.wait, voice.turn]).filter(|&wait| wait > 0);
+        waits.min().map_or(frames, |wait| frames.min(wait as usize))
+    }
+
     /// Moves every voice on without mixing, for seeking.
     fn advance_voices(&mut self, frames: u64) {
         let song = self.song.clone();
@@ -1739,6 +1795,10 @@ impl Player {
                 mixer::advance(wave, &mut voice.cursor, frames)
             };
             if (voice.dying && voice.gains.is_silent()) || !left {
+                if voice.dying && voice.foreground && !voice.stopping && song.module.format == Format::It {
+                    // (As in the mix.)
+                    voice.cursor.position = 0;
+                }
                 voice.active = false;
             }
         }
@@ -1975,6 +2035,10 @@ impl Player {
                 feed(channel.loop_count as u64);
             }
         }
+        if let Some(last) = self.again_to {
+            looping = true;
+            feed(0x100 + last as u64);
+        }
         if let Some(state) = self.scream_flow.state() {
             looping = true;
             hash = (hash ^ state).wrapping_mul(0x0000_0100_0000_01B3);
@@ -2180,6 +2244,15 @@ impl Player {
     fn finish_row(&mut self, module: &Module) {
         self.row_started = false;
         self.tick = 0;
+        // A row delay may have an Impulse Tracker loop counted out as well as
+        // begun, on one row: it goes back all the same, with nothing left to
+        // tell the rows played again from the first time.
+        let back = !self.broke && self.next_order == self.order && self.next_row <= self.row;
+        if back && module.format == Format::It && self.channels.iter().any(|state| state.loop_row == self.row + 1) && self.loop_state() == 0 {
+            self.again_to = Some(self.row);
+        } else if self.next_order != self.order || self.again_to.is_some_and(|last| self.next_row > last) {
+            self.again_to = None;
+        }
         if (self.next_row == 0 || self.broke) && module.format == Format::S3m {
             for channel in &mut self.channels {
                 channel.loop_row = 0;
@@ -3427,7 +3500,8 @@ impl Player {
             // on unheard, for a later row to bring back.
             let lasting = module.format == Format::Xm && voice.foreground;
             let lasts = lasting && !fasttracker::exactly(module);
-            let fade = if (module.format == Format::It || lasts) && !voice.fading { 65536 } else { voice.fade };
+            let held = !voice.fading && voice.audition_fade == 0;
+            let fade = if (module.format == Format::It || lasts) && held { 65536 } else { voice.fade };
             let fade = faded_after.unwrap_or(fade);
             if fade <= 0 {
                 voice.fade = 0;
@@ -3529,7 +3603,7 @@ impl Player {
                 // pitch it had. (The trackers with a way of their own have
                 // given it no other.)
                 voice.cursor.increment
-            } else if let (true, Some(mix_rate)) = (scream && period >= 1.0 && self.pitch_factor == 1.0, module.mix_rate) {
+            } else if let (true, Some(mix_rate)) = (scream && period >= 1.0, module.mix_rate) {
                 // Scream Tracker's from a frequency in whole hertz, its
                 // clock over a whole period, then in sixteenths of sixteen
                 // bits at its own mixing rate: the pitch that comes out.
@@ -3539,9 +3613,9 @@ impl Player {
                 // million over 256 less its time constant, which in stereo
                 // falls short of the 22000 Hz Scream Tracker counts on.
                 let constant: u64 = if mix_rate == 22000 { 210 } else { 233 };
-                ((speed * 1_000_000) << (FRAC_BITS - 16)) / ((256 - constant) * self.rate as u64)
-            } else if let (true, Some(card)) = (scream && period >= 1.0 && self.pitch_factor == 1.0, module.ultrasound) {
-                ultrasound::increment(card, period as u32, voice.fresh, self.rate)
+                repitched(((speed * 1_000_000) << (FRAC_BITS - 16)) / ((256 - constant) * self.rate as u64), self.pitch_factor)
+            } else if let (true, Some(card)) = (scream && period >= 1.0, module.ultrasound) {
+                repitched(ultrasound::increment(card, period as u32, voice.fresh, self.rate), self.pitch_factor)
             } else if module.in_fasttracker()
                 && !self.quirks.has(Quirk::ModPlugPeriods)
                 && self.pitch_factor == 1.0
@@ -3697,9 +3771,12 @@ impl Player {
             };
             let amplitude = level * master / 32768.0;
             let (mut left, mut right) = (amplitude * pan_left, amplitude * pan_right);
+            // Surround is one side against the other, which come together as
+            // the listener narrows the sound: in mono it is in the middle.
+            let opposite = 1.0 - 2.0 * self.separation.min(1.0);
             if voice.surround {
                 left = amplitude * 0.5;
-                right = -amplitude * 0.5;
+                right = amplitude * 0.5 * opposite;
             }
             if module.format == Format::It && !own_way(module) && !self.quirks.has(Quirk::ModPlugLevels) && module.mix_volume > 0 && level > 0.0 {
                 // Impulse Tracker works out each side's volume in whole
@@ -3711,7 +3788,7 @@ impl Player {
                 let scale = master / 32768.0;
                 if voice.surround {
                     let side = ((volume * mix) >> 9) as f32 / full * scale;
-                    (left, right) = (side, -side);
+                    (left, right) = (side, side * opposite);
                 } else {
                     let pan = (position * 64.0).round() as i64;
                     left = (((64 - pan) * mix * volume) >> 14) as f32 / full * scale;
@@ -3877,7 +3954,9 @@ impl Player {
         let song = self.song.clone();
         let module = &song.module;
         if let Some(slot) = self.audition.take() {
-            if let Some(voice) = self.voices.get_mut(slot) {
+            // (If it is still there: a note of the song's may have taken the
+            // place since.)
+            if let Some(voice) = self.voices.get_mut(slot).filter(|voice| voice.channel == self.channels.len()) {
                 voice.dying = true;
             }
         }
@@ -3911,6 +3990,9 @@ impl Player {
             pitch_envelope_on: true,
             ..Voice::default()
         };
+        if module.format == Format::Xm {
+            voice.restart_envelopes(module.instruments.get(instrument.wrapping_sub(1)));
+        }
         // Looped sounds would ring for ever: let them fade.
         if song.waves[sample_index].main.loops() || voice.in_sustain {
             voice.audition_fade = 600;
@@ -3918,6 +4000,11 @@ impl Player {
         self.voices[slot] = voice;
         self.audition = Some(slot);
     }
+}
+
+/// A voice's step through its sample, at the listener's own pitch.
+fn repitched(increment: u64, factor: f64) -> u64 {
+    if factor == 1.0 { increment } else { (increment as f64 * factor) as u64 }
 }
 
 /// Stores a non-zero parameter and returns the one in effect.
@@ -4593,6 +4680,181 @@ mod tests {
             assert!((taps[index] - (left[index] + right[index]) * 0.5).abs() < 1e-6);
         }
         assert!(taps.iter().any(|sample| sample.abs() > 0.01));
+    }
+
+    /// The loudest of what comes next, `frames` of it.
+    fn loudest(player: &mut Player, frames: usize) -> f32 {
+        let (left, _) = render(player, frames);
+        left.iter().fold(0.0, |peak, sample| peak.max(sample.abs()))
+    }
+
+    #[test]
+    fn a_fasttracker_instrument_with_an_envelope_can_be_heard_by_itself() {
+        let mut quiet = module(Format::Xm, vec![Cell::default(); 64]);
+        quiet.use_instruments = true;
+        let points = [(0, 64), (10, 64)].map(|(tick, value)| crate::module::EnvelopePoint { tick, value }).to_vec();
+        let envelope = crate::module::Envelope { enabled: true, points, ..crate::module::Envelope::default() };
+        quiet.instruments.push(crate::module::Instrument { volume_envelope: envelope, keymap: vec![(61, 1); 120], ..crate::module::Instrument::default() });
+        let mut player = Player::new(Song::new(quiet), 48_000);
+        player.play_note(1, 61);
+        assert!(loudest(&mut player, 4800) > 0.01);
+    }
+
+    #[test]
+    fn a_looped_sound_heard_by_itself_fades() {
+        for format in [Format::It, Format::S3m] {
+            let mut player = Player::new(Song::new(module(format, vec![Cell::default(); 64])), 48_000);
+            player.play_note(1, 61);
+            assert!(loudest(&mut player, 4800) > 0.01, "{format:?}");
+            render(&mut player, 48_000 * 3);
+            assert_eq!(loudest(&mut player, 4800), 0.0, "{format:?}");
+        }
+    }
+
+    #[test]
+    fn the_pitch_control_raises_every_song_as_much() {
+        for (mix_rate, card) in [(Some(22000), false), (Some(43478), false), (None, true), (None, false)] {
+            let mut scream = module(Format::S3m, vec![note(61); 64]);
+            scream.mix_rate = mix_rate;
+            scream.ultrasound = card.then_some(crate::module::Ultrasound { voices: 24, stereo: true });
+            let song = Song::new(scream);
+            let rate = |factor: f64| {
+                let mut player = Player::new(song.clone(), 48_000);
+                player.set_pitch_factor(factor);
+                render(&mut player, 100);
+                player.channel_voice(0).unwrap().rate
+            };
+            assert!((rate(1.5) / rate(1.0) - 1.5).abs() < 0.002, "{mix_rate:?}: {} {}", rate(1.0), rate(1.5));
+        }
+    }
+
+    #[test]
+    fn a_sample_that_is_over_stays_so_without_the_amiga() {
+        let mut once = module(Format::Mod, vec![note(61)]);
+        (once.channels, once.channel_settings) = (4, vec![Default::default(); 4]);
+        once.patterns[0].cells.resize(64 * 4, Cell::default());
+        once.patterns[0].rows = 64;
+        once.samples[0].loop_ = Loop::default();
+        once.amiga = true;
+        (once.type_name, once.tracker, once.amiga_limits) = ("mod".into(), "NoiseTracker".into(), true);
+        once.quirks = Quirks::of(Format::Mod);
+        once.samples.resize(31, Sample::default());
+        assert!(protracker::by_register(&once, once.quirks));
+        let mut player = Player::new(Song::new(once), 48_000);
+        player.set_amiga(Amiga::A1200);
+        assert!(loudest(&mut player, 4800) > 0.01);
+        render(&mut player, 9600);
+        player.set_amiga(Amiga::Off);
+        assert!(loudest(&mut player, 4800) < 1e-3);
+    }
+
+    #[test]
+    fn a_cut_after_no_ticks_is_no_cut_in_scream_trackers_format() {
+        let mut cells = vec![Cell { effect: 0, ..note(61) }];
+        cells.resize(64, Cell::default());
+        cells[0].effect = 19;
+        cells[0].param = 0xC0;
+        let level = |tracker: &str| {
+            let mut scream = module(Format::S3m, cells.clone());
+            scream.tracker = tracker.into();
+            let mut player = Player::new(Song::new(scream), 48_000);
+            render(&mut player, 9600);
+            loudest(&mut player, 4800)
+        };
+        assert!(level("OpenMPT 1.30") > 0.01 && level("Scream Tracker 3.21") > 0.01);
+    }
+
+    #[test]
+    fn a_loop_and_a_delay_together_do_not_end_the_song() {
+        // SB1 in one channel beside SE1 in another on row 4: the delay counts
+        // the loop out, and it goes back once.
+        let mut looped = module(Format::It, vec![Cell::default(); 32]);
+        (looped.channels, looped.channel_settings) = (2, vec![Default::default(); 2]);
+        looped.patterns[0].rows = 16;
+        for (at, param) in [(8, 0xB1), (9, 0xE1)] {
+            looped.patterns[0].cells[at] = effect(19, param);
+        }
+        let mut endless = looped.clone();
+        endless.patterns[0].cells[0] = effect(19, 0xB0);
+        let rows = |module: Module| {
+            let mut player = Player::new(Song::new(module), 48_000);
+            player.set_repeat(false);
+            let mut rows = Vec::new();
+            while !player.ended() && rows.len() < 200 {
+                player.skip_tick();
+                if rows.last() != Some(&player.row()) && !player.ended() {
+                    rows.push(player.row());
+                }
+            }
+            rows
+        };
+        assert_eq!(rows(looped), [0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+        // With SB0 on row 0 it begins again each time round, for ever, which
+        // is an end.
+        assert!(rows(endless).len() < 20);
+    }
+
+    #[test]
+    fn an_adlib_note_is_where_it_should_be_after_a_seek() {
+        let mut scream = module(Format::S3m, vec![note(61)]);
+        scream.patterns[0].cells.resize(64, Cell::default());
+        scream.patterns[0].rows = 64;
+        scream.channel_settings[0].adlib = Some(0);
+        // A note that swells slowly.
+        scream.samples[0] = Sample {
+            adlib: Some([0x21, 0x21, 0x3F, 0x00, 0x30, 0x30, 0x00, 0x00, 0, 0, 0, 0]),
+            volume: 64,
+            c5_speed: 8363,
+            ..Sample::default()
+        };
+        let song = Song::new(scream);
+        let mut through = Player::new(song.clone(), 48_000);
+        render(&mut through, 48_000);
+        let (played, _) = render(&mut through, 9600);
+        assert!(played.iter().any(|sample| sample.abs() > 0.01));
+        for exact in [true, false] {
+            let mut sought = Player::new(song.clone(), 48_000);
+            if exact { sought.seek_exact(1.0) } else { sought.seek_seconds(1.0) }
+            let (heard, _) = render(&mut sought, 9600);
+            assert!(heard.iter().zip(&played).all(|(heard, played)| (heard - played).abs() < 1e-4));
+        }
+        // Nor does another output rate silence it.
+        through.set_rate(44_100);
+        assert!(loudest(&mut through, 4800) > 0.01);
+    }
+
+    #[test]
+    fn no_separation_is_mono() {
+        let mut wide = module(Format::It, vec![note(61); 64]);
+        wide.samples[0].right = wide.samples[0].data.iter().map(|value| value / 3).collect();
+        let mut around = module(Format::It, vec![note(61); 64]);
+        around.channel_settings[0].surround = true;
+        for song in [wide, around].map(Song::new) {
+            let mut player = Player::new(song, 48_000);
+            let sides = |player: &mut Player| {
+                let (mut left, mut right, mut taps) = (vec![0.0; 4800], vec![0.0; 4800], vec![0.0; 4800]);
+                player.render(&mut left, &mut right, Some(&mut taps));
+                assert!(left.iter().any(|sample| sample.abs() > 0.01));
+                // Either way it shows in the channel's scope.
+                assert!(taps.iter().any(|sample| sample.abs() > 0.01));
+                left.iter().zip(&right).map(|(left, right)| (left - right).abs()).fold(0.0, f32::max)
+            };
+            assert!(sides(&mut player) > 0.01);
+            player.set_stereo_separation(0);
+            player.seek(0, 0);
+            assert!(sides(&mut player) < 1e-6);
+        }
+    }
+
+    #[test]
+    fn a_song_plays_the_same_again_from_the_top() {
+        let mut swung = module(Format::It, vec![note(61); 64]);
+        swung.use_instruments = true;
+        swung.instruments.push(crate::module::Instrument { volume_swing: 60, pan_swing: 30, keymap: vec![(61, 1); 120], ..crate::module::Instrument::default() });
+        let mut player = Player::new(Song::new(swung), 48_000);
+        let first = render(&mut player, 48_000);
+        player.seek(0, 0);
+        assert!(first == render(&mut player, 48_000));
     }
 
     #[test]

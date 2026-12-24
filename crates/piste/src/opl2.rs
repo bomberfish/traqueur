@@ -522,6 +522,11 @@ impl Opl2 {
         }
     }
 
+    /// Renders at another rate from now on; the chip carries on as it was.
+    pub fn set_output_rate(&mut self, output_rate: u32) {
+        self.resampling_delta = Opl2::new(output_rate).resampling_delta;
+    }
+
     fn compute_key_scale_number(&mut self, ch: usize) {
         let c = &mut self.channels[ch];
         let lsb = (if self.g.note_sel {
