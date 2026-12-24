@@ -368,13 +368,15 @@ impl Scopes {
             self.middle.clear();
             self.middle.extend(self.samples.iter().zip(&self.samples_right).map(|(left, right)| (left + right) * 0.5));
             let both = [&self.samples[..], &self.samples_right[..]];
-            let sides = if stereo { &both[..] } else { &[&self.middle[..]][..] };
+            // (Opposite sides cancel out, and leave nothing between them to
+            // go by.)
+            let opposite = loudest(&self.middle) < 0.05 * loudest(&self.samples);
+            let middle = if opposite { &self.samples[..] } else { &self.middle[..] };
+            let sides = if stereo { &both[..] } else { &[middle][..] };
             // Both sides are held by one trigger and scaled by one gain, so
-            // that they can be compared. (Opposite sides cancel out, and
-            // leave nothing between them to go by.)
-            let opposite = stereo && loudest(&self.middle) < 0.05 * loudest(&self.samples);
+            // that they can be compared.
             let shown = ChannelView::analyse(
-                if opposite { &self.samples } else { &self.middle },
+                middle,
                 sides,
                 window_len,
                 &mut self.scratch,

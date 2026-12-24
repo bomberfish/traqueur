@@ -76,8 +76,7 @@ impl Job {
         let theme = Theme::build_for(config, palette, config.ui.font.clone().into(), false);
         let mut metadata = Metadata::from_song(&track.song);
         if metadata.title.is_empty() {
-            metadata.title =
-                track.path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
+            metadata.title = crate::track::stem(&track.path);
         }
         Job {
             song: track.song.clone(),

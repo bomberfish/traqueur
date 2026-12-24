@@ -400,8 +400,8 @@ mod tests {
         assert!(heights[0][1] < heights[1][0], "{heights:?}");
         assert!((tall(0) / tall(1) - 2.0).abs() < 0.1, "one gain for both: {heights:?}");
         assert!(heights[3][1] < heights[4][0] && (tall(3) - tall(4)).abs() < 1.0, "{heights:?}");
-        // Together, the opposite sides are silence.
-        assert_eq!(traces(false).len(), 2);
+        // Together, the opposite sides would be silence.
+        assert_eq!(traces(false).len(), 3);
     }
 
     #[test]

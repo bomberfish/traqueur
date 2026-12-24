@@ -366,7 +366,9 @@ impl Transition {
         let entry = if follows { self.plan.in_begin } else { self.plan.in_entry };
         if entry > 0.0 {
             incoming.set_tempo_factor(1.0);
-            incoming.seek_seconds(entry);
+            // (A little early: ticks may be a hair shorter here than where the
+            // times were taken, and it goes on to the first to start after.)
+            incoming.seek_seconds((entry - 0.004).max(0.0));
         }
         self.in_clock.origin = incoming.rows_begun() + 1;
         self.apply(incoming, self.in_tempo, self.in_pitch);
@@ -604,6 +606,9 @@ struct Mixing<T> {
     /// The outgoing song, from then until it has faded out.
     outgoing: Option<T>,
     transition: Transition,
+    /// Whether the incoming song is still to come next, should the
+    /// transition be called off: not once it has been taken out of the queue.
+    wanted: bool,
 }
 
 /// What a block brought about.
@@ -656,11 +661,17 @@ impl<T: Deck> Decks<T> {
     /// Queues the song to mix into when the current one nears its end.
     pub fn queue(&mut self, mut deck: T, plan: Plan) {
         self.restore(deck.player());
+        self.dequeue();
         self.queued = Some((deck, plan));
     }
 
+    /// Forgets the queued song. One being mixed into already takes over all
+    /// the same, but does not come back if the transition is called off.
     pub fn dequeue(&mut self) {
         self.queued = None;
+        if let Some(mixing) = &mut self.mixing {
+            mixing.wanted = false;
+        }
     }
 
     pub fn is_mixing(&self) -> bool {
@@ -707,7 +718,9 @@ impl<T: Deck> Decks<T> {
         if let Some(mut incoming) = mixing.incoming.take() {
             incoming.player().seek(0, 0);
             self.restore(incoming.player());
-            self.queued = Some((incoming, mixing.transition.plan));
+            if mixing.wanted {
+                self.queued = Some((incoming, mixing.transition.plan));
+            }
         }
         if let Some(mut current) = self.current.take() {
             self.restore(current.player());
@@ -719,6 +732,16 @@ impl<T: Deck> Decks<T> {
     /// the channel signals of the song on show at the start of the block.
     pub fn render(&mut self, frame: u64, rate: u32, left: &mut [f32], right: &mut [f32], taps: Option<&mut [f32]>) -> Rendered {
         let frames = left.len().min(right.len());
+        // The output may have changed its rate (another device, say). A
+        // transition is planned in frames of one length, so it starts over.
+        if self.mixing.as_ref().is_some_and(|mixing| mixing.transition.rate != rate as f64) {
+            self.cancel();
+        }
+        self.for_each(|player| {
+            if player.rate() != rate {
+                player.set_rate(rate);
+            }
+        });
         let Some(current) = self.current.as_mut() else { return Rendered::default() };
         let Some(mixing) = self.mixing.as_mut() else {
             let player = current.player();
@@ -730,7 +753,7 @@ impl<T: Deck> Decks<T> {
                 let mut transition = Transition::new(plan, bars, rate, self.user, player, frame + offset as u64);
                 if !transition.enter(incoming.player(), offset, left, right).incoming_ended {
                     rendered.started = true;
-                    self.mixing = Some(Mixing { incoming: Some(incoming), outgoing: None, transition });
+                    self.mixing = Some(Mixing { incoming: Some(incoming), outgoing: None, transition, wanted: true });
                 }
             }
             return rendered;
@@ -745,6 +768,8 @@ impl<T: Deck> Decks<T> {
         if let Some(incoming) = mixing.incoming.take_if(|_| step.handed_over) {
             mixing.outgoing = self.current.replace(incoming);
             rendered.handed_over = true;
+            // Whatever was queued meanwhile was to follow the other song.
+            self.queued = None;
         }
         if step.outgoing_done {
             mixing.outgoing = None;

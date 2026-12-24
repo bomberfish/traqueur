@@ -274,7 +274,7 @@ impl Traqueur {
             MenuItem::new("Collapse All", MenuCmd::CollapseAll(true)),
             MenuItem::new("Expand All", MenuCmd::CollapseAll(false)),
             MenuItem::separator(),
-            MenuItem::new("Move to Top Level", MenuCmd::Ungroup(folder.into())),
+            MenuItem::new("Ungroup", MenuCmd::Ungroup(folder.into())),
         ];
         #[cfg(not(target_family = "wasm"))]
         if let Some(directory) = self.directory_of(folder) {

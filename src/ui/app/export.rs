@@ -32,7 +32,8 @@ pub(super) fn chips() -> Div {
 
 /// What the export would be called, from the song's file name.
 pub(super) fn stem_of(track: &TrackInfo) -> String {
-    track.path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_else(|| "export".into())
+    let stem = track::stem(&track.path);
+    if stem.is_empty() { "export".into() } else { stem }
 }
 
 fn samples_to(count: usize, name: &str) -> String {
@@ -439,15 +440,23 @@ impl Traqueur {
         }
         let progress = Arc::new(Progress::default());
         self.exporting = Some((what, progress.clone()));
-        self.wake_until = Instant::now() + Duration::from_secs(3600);
+        self.wake_until = self.wake_until.max(Instant::now() + Duration::from_secs(3600));
         cx.notify();
         Some(progress)
+    }
+
+    /// The window need not keep drawing an export's progress any longer,
+    /// unless another is under way.
+    pub(super) fn rest_unless_exporting(&mut self) {
+        if self.exporting.is_none() && self.video_export.is_none() {
+            self.wake_until = Instant::now();
+        }
     }
 
     /// Says how an export went.
     fn export_ended(&mut self, result: Result<(String, f64), String>, cx: &mut Context<Self>) {
         let stopped = self.exporting.take().is_some_and(|(_, progress)| progress.cancelled());
-        self.wake_until = Instant::now();
+        self.rest_unless_exporting();
         match result {
             Ok((name, seconds)) => self.info(format!("exported {name} ({})", format_time(seconds))),
             Err(error) if stopped && error == "cancelled" => self.info("export cancelled"),

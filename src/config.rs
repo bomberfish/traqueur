@@ -207,7 +207,7 @@ impl Default for PlaybackConfig {
         PlaybackConfig {
             repeat: Repeat::default(),
             shuffle: false,
-            restore_session: false,
+            restore_session: true,
             automix: false,
             automix_bars: 8,
         }
@@ -736,7 +736,15 @@ fn write_text(path: &std::path::Path, text: &str) {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(path, text);
+        // Written beside it and then put in its place: a file half written
+        // would read as no settings, or no playlist.
+        let written = piste::export::Unfinished::new(path).and_then(|file| {
+            std::fs::write(file.path(), text)?;
+            file.keep()
+        });
+        if let Err(error) = written {
+            log::warn!("could not write {}: {error}", path.display());
+        }
     }
 }
 
@@ -750,6 +758,20 @@ pub struct ConfigFile {
     /// Something to tell the user about the file that did not stop it
     /// loading, such as settings that were set aside.
     pub note: Option<String>,
+    /// When the file was last changed, as of reading or writing it.
+    seen: Option<crate::time::SystemTime>,
+}
+
+/// When a file was last changed, if it is there. (What a browser keeps only
+/// the page changes.)
+fn modified(path: &Path) -> Option<crate::time::SystemTime> {
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = path;
+        None
+    }
+    #[cfg(not(target_family = "wasm"))]
+    std::fs::metadata(path).and_then(|file| file.modified()).ok()
 }
 
 /// Reads a config whose TOML is sound but some of whose values are not
@@ -795,6 +817,7 @@ fn lenient(text: &str) -> Option<(Config, Vec<String>)> {
 impl ConfigFile {
     pub fn load() -> ConfigFile {
         let path = config_dir().join("config.toml");
+        let seen = modified(&path);
         let (config, error) = match read_text(&path) {
             Some(text) => match toml::from_str::<Config>(&text) {
                 Ok(config) => (config, None),
@@ -803,28 +826,43 @@ impl ConfigFile {
                     // and the file can be written again.
                     Some((config, ignored)) => {
                         let note = format!("ignored {} (not understood), using defaults there", ignored.join(", "));
-                        return ConfigFile { path, config, error: None, note: Some(note) };
+                        return ConfigFile { seen, path, config, error: None, note: Some(note) };
                     }
                     None => (Config::default(), Some(error.message().to_string())),
                 },
             },
-            None => {
-                let mut config = Config::default();
-                config.playback.restore_session = true;
-                (config, None)
-            }
+            // (There, but not to be read as text.)
+            None if path.exists() => (Config::default(), Some("could not be read".to_string())),
+            None => (Config::default(), None),
         };
-        ConfigFile { path, config, error, note: None }
+        ConfigFile { seen, path, config, error, note: None }
+    }
+
+    /// Whether something else has written the file since it was last read or
+    /// written here.
+    pub fn changed_outside(&self) -> bool {
+        let now = modified(&self.path);
+        now.is_some() && now != self.seen
+    }
+
+    /// Reads the file again. One that cannot be made sense of changes
+    /// nothing, but is left alone until it can.
+    pub fn reread(&mut self) {
+        let read = ConfigFile::load();
+        let config = if read.error.is_some() { std::mem::take(&mut self.config) } else { read.config };
+        *self = ConfigFile { config, ..read };
     }
 
     /// Writes the config back. A file that failed to parse is left alone so
-    /// a typo never costs the user their settings.
-    pub fn save(&self) {
-        if self.error.is_some() {
+    /// a typo never costs the user their settings, and so is one changed by
+    /// hand and not read again yet.
+    pub fn save(&mut self) {
+        if self.error.is_some() || self.changed_outside() {
             return;
         }
         let Ok(text) = toml::to_string_pretty(&self.config) else { return };
         write_text(&self.path, &text);
+        self.seen = modified(&self.path);
     }
 }
 
@@ -832,6 +870,7 @@ impl ConfigFile {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Session {
+    #[serde(with = "paths")]
     pub playlist: Vec<PathBuf>,
     /// The folder of each entry of `playlist`, in step with it. Apart from
     /// it so that older builds still read the list.
@@ -840,7 +879,79 @@ pub struct Session {
     pub collapsed: Vec<String>,
     pub current: Option<usize>,
     /// Modules and folders opened lately, the latest first.
+    #[serde(with = "paths")]
     pub recent: Vec<PathBuf>,
+}
+
+/// Whether an entry of the last playlist is worth bringing back: its file is
+/// there, or its folder is gone with it, as from a disk that is not plugged
+/// in now.
+pub fn may_come_back(path: &Path) -> bool {
+    path.is_file() || path.parent().is_some_and(|folder| !folder.exists())
+}
+
+/// Paths as text, but for those that are not: old collections have names in
+/// other encodings, which are kept as numbers.
+mod paths {
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(untagged)]
+    enum Kept {
+        Text(String),
+        /// Bytes, or in Windows UTF-16.
+        Raw { raw: Vec<u16> },
+    }
+
+    #[cfg(windows)]
+    fn units(path: &Path) -> Vec<u16> {
+        std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str()).collect()
+    }
+
+    #[cfg(windows)]
+    fn from_units(units: Vec<u16>) -> OsString {
+        std::os::windows::ffi::OsStringExt::from_wide(&units)
+    }
+
+    #[cfg(unix)]
+    fn units(path: &Path) -> Vec<u16> {
+        std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).iter().map(|byte| *byte as u16).collect()
+    }
+
+    #[cfg(unix)]
+    fn from_units(units: Vec<u16>) -> OsString {
+        std::os::unix::ffi::OsStringExt::from_vec(units.into_iter().map(|unit| unit as u8).collect())
+    }
+
+    // (A browser's files do not outlast the page.)
+    #[cfg(not(any(unix, windows)))]
+    fn units(path: &Path) -> Vec<u16> {
+        path.to_string_lossy().encode_utf16().collect()
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn from_units(units: Vec<u16>) -> OsString {
+        String::from_utf16_lossy(&units).into()
+    }
+
+    pub fn serialize<S: Serializer>(paths: &[PathBuf], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(paths.iter().map(|path| match path.to_str() {
+            Some(text) => Kept::Text(text.into()),
+            None => Kept::Raw { raw: units(path) },
+        }))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<PathBuf>, D::Error> {
+        let kept = Vec::<Kept>::deserialize(deserializer)?;
+        let paths = kept.into_iter().map(|path| match path {
+            Kept::Text(text) => text.into(),
+            Kept::Raw { raw } => from_units(raw).into(),
+        });
+        Ok(paths.collect())
+    }
 }
 
 /// How many recently opened modules are remembered.
@@ -913,6 +1024,39 @@ mod tests {
         assert_eq!(config.ui.theme, "nord");
         assert_eq!(config.audio.separation, 40);
         assert_eq!(config.ui.font_size, UiConfig::default().font_size);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_keeps_names_in_any_encoding() {
+        use std::os::unix::ffi::OsStrExt;
+        let odd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/songs/caf\xE9.mod"));
+        let session = Session { playlist: vec!["/songs/a.mod".into(), odd.clone()], recent: vec![odd], ..Session::default() };
+        let text = serde_json::to_string(&session).unwrap();
+        assert!(text.contains(r#""/songs/a.mod""#), "{text}");
+        let back: Session = serde_json::from_str(&text).unwrap();
+        assert_eq!((back.playlist, back.recent), (session.playlist, session.recent));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_settings_file_changed_by_hand_is_not_written_over() {
+        let folder = std::env::temp_dir().join(format!("traqueur-config-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("config.toml");
+        let mut file = ConfigFile { path: path.clone(), config: Config::default(), error: None, note: None, seen: None };
+        file.save();
+        assert!(path.exists() && !file.changed_outside());
+        file.config.ui.font_size = 15.0;
+        file.save();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("font_size = 15"));
+        std::fs::write(&path, "[ui]\nfont_size = 20").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
+        assert!(file.changed_outside());
+        file.save();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[ui]\nfont_size = 20");
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

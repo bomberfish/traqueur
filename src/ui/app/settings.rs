@@ -174,7 +174,7 @@ impl Traqueur {
             .child(
                 line("text", t)
                     .child(stepper("size", format!("{:.0}", config.ui.font_size), t, cx, |config, delta| {
-                        config.ui.font_size = (config.ui.font_size + delta).clamp(8.0, 24.0);
+                        config.ui.font_size = (config.ui.font_size + delta).clamp(8.0, 40.0);
                     }))
                     .child(stepper(
                         "rows",

@@ -159,7 +159,8 @@ impl Traqueur {
             .on_action(cx.listener(|this, _: &ExpandFolder, _, cx| this.expand_at_cursor(cx)))
             .on_action(cx.listener(|this, _: &ClearSelection, window, cx| {
                 // A menu or panel over the window is what escape closes first.
-                if this.selection.is_empty() || this.context_menu.is_some() || this.show_help || this.show_settings {
+                let panel = this.show_help || this.show_settings || this.video_panel || this.export_panel.is_some();
+                if panel || this.context_menu.is_some() {
                     cx.propagate();
                     return;
                 }

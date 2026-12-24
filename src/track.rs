@@ -399,6 +399,19 @@ pub fn is_module(path: &Path) -> bool {
         || (name.contains('.') && EXTENSIONS.contains(&prefix.as_str()))
 }
 
+/// The name of a song's file without what says its format: the ending of
+/// `song.mod`, the start of `mod.song`.
+pub fn stem(path: &Path) -> String {
+    let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let known = |part: &str| EXTENSIONS.contains(&part.to_ascii_lowercase().as_str());
+    match (name.split_once('.'), name.rsplit_once('.')) {
+        (_, Some((stem, suffix))) if known(suffix) && !stem.is_empty() => stem.into(),
+        (Some((prefix, rest)), _) if known(prefix) && !rest.is_empty() => rest.into(),
+        (_, Some((stem, _))) if !stem.is_empty() => stem.into(),
+        _ => name,
+    }
+}
+
 /// Whether a file is named like the second file of a song, which has some of
 /// its sounds: `name.mod.nt`.
 pub fn is_companion(path: &Path) -> bool {
@@ -414,6 +427,13 @@ pub fn companions(path: &Path) -> impl Iterator<Item = PathBuf> {
         name.push(suffix);
         name.into()
     })
+}
+
+/// What was chosen, less the files that go with a song chosen too: its
+/// second file is no song itself.
+pub fn without_companions(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let whole = |path: &PathBuf| !(is_companion(path) && paths.contains(&path.with_extension("")));
+    paths.iter().filter(|path| whole(path)).cloned().collect()
 }
 
 /// How many folders down from the one opened modules are looked for.
@@ -444,15 +464,12 @@ pub fn collect_modules(paths: &[PathBuf]) -> Vec<PathBuf> {
     }
 
     let mut out = Vec::new();
-    for path in paths {
+    for path in &without_companions(paths.to_vec()) {
         if path.is_dir() {
             walk(path, 0, &mut out);
         } else if path.is_file() || is_held(path) {
-            // Explicitly chosen files are always tried, whatever their name,
-            // but for one that goes with a song chosen too.
-            if !(is_companion(path) && paths.contains(&path.with_extension(""))) {
-                out.push(path.clone());
-            }
+            // Explicitly chosen files are always tried, whatever their name.
+            out.push(path.clone());
         } else {
             // A folder from a browser: only modules were held from it, and
             // what goes with them.
@@ -465,6 +482,24 @@ pub fn collect_modules(paths: &[PathBuf]) -> Vec<PathBuf> {
 #[cfg(test)]
 mod duplicate_tests {
     use super::*;
+
+    #[test]
+    fn a_song_is_called_what_its_file_is_less_the_format() {
+        for (name, wanted) in [
+            ("song.mod", "song"), ("mod.axelf", "axelf"), ("MOD.Axel F v1.2", "Axel F v1.2"), ("mod.two.xm", "mod.two"),
+            ("a.b.it", "a.b"), ("song", "song"), ("song.zip", "song"), (".it", ".it"), ("mod.", "mod"),
+        ] {
+            assert_eq!(stem(Path::new(name)), wanted, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_songs_second_file_is_not_a_song() {
+        let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(without_companions(paths(&["a/x.mod.nt", "a/x.mod", "b.xm"])), paths(&["a/x.mod", "b.xm"]));
+        // By itself it was asked for.
+        assert_eq!(without_companions(paths(&["a/x.mod.nt"])), paths(&["a/x.mod.nt"]));
+    }
 
     #[test]
     fn copies_and_missing_files_are_found_by_content() {

@@ -345,10 +345,11 @@ pub fn analyse(song: &Arc<Song>, rate: u32) -> Analysis {
     let bpm_end = tempo(end - TEMPO_WINDOW, end).unwrap_or(bpm_start);
 
     // (A song that starts between bar lines, or with an upbeat, comes in on
-    // the bar line before.)
+    // the bar line before. The sound is only placed to a [`STEP`], so a bar
+    // line within that is taken to be where it is.)
     let entry = marks
         .iter()
-        .take_while(|mark| mark.seconds <= begin)
+        .take_while(|mark| mark.seconds < begin + STEP * 0.999)
         .filter(|mark| mark.row % rows_per_bar as usize == 0)
         .last()
         .map_or(0.0, |mark| mark.seconds);

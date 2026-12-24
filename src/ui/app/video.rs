@@ -479,18 +479,22 @@ impl Traqueur {
         Some(self.options_panel("export video", lines, t, cx))
     }
 
-    fn video_began(&mut self, cx: &mut Context<Self>) -> Arc<Progress> {
+    /// Notes that a video export has begun, unless one is under way.
+    fn video_began(&mut self, cx: &mut Context<Self>) -> Option<Arc<Progress>> {
+        if self.video_export.is_some() {
+            return None;
+        }
         let progress = Arc::new(Progress::default());
         self.video_export = Some(progress.clone());
-        self.wake_until = Instant::now() + Duration::from_secs(3600 * 4);
+        self.wake_until = self.wake_until.max(Instant::now() + Duration::from_secs(3600 * 4));
         cx.notify();
-        progress
+        Some(progress)
     }
 
     /// Says how a video export went: `result` is what to add of it.
     fn video_ended(&mut self, name: &str, result: Result<String, String>, cx: &mut Context<Self>) {
         self.video_export = None;
-        self.wake_until = Instant::now();
+        self.rest_unless_exporting();
         match result {
             Ok(how) => self.info(format!("exported {name} ({how})")),
             Err(error) if error == "cancelled" => self.info("video export cancelled"),
@@ -510,7 +514,7 @@ impl Traqueur {
         let settings = config.render_settings(self.tempo, 2f64.powf(self.pitch_semitones as f64 / 12.0));
         let job = Job::new(&track, config, settings, self.mutes.clone());
         let name = format!("{}.{}", super::export::stem_of(&track), config.video.container().extension());
-        let progress = self.video_began(cx);
+        let Some(progress) = self.video_began(cx) else { return };
         cx.spawn(async move |this, cx| {
             let started = Instant::now();
             let result = video::web::export(job, name.clone(), progress).await.map(|seconds| {
@@ -537,7 +541,7 @@ impl Traqueur {
             if let Some(format) = named.filter(|format| format.takes(job.options.codec)) {
                 job.options.format = format;
             }
-            let Ok(progress) = this.update(cx, |this, cx| this.video_began(cx)) else { return };
+            let Ok(Some(progress)) = this.update(cx, |this, cx| this.video_began(cx)) else { return };
             let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
             let result = cx
                 .background_executor()

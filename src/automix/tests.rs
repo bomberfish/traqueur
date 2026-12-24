@@ -360,6 +360,70 @@ fn a_cancelled_transition_queues_the_incoming_song_again_from_the_top() {
     }
 }
 
+/// Decks just into a transition, and the frame they have got to.
+fn mixing() -> (Decks<Player>, Plan, u64) {
+    let outgoing = song(6, 125, vec![chords(C_MAJOR, 1, false); 8]);
+    let incoming = song(6, 125, vec![chords(C_MAJOR, 1, false); 8]);
+    let (_, _, plan) = planned(&outgoing, &incoming, 4);
+    let mut decks: Decks<Player> = Decks::default();
+    let mut player = Player::new(outgoing, RATE);
+    player.seek_seconds(plan.start - 1.0);
+    decks.set_current(Some(player));
+    decks.queue(Player::new(incoming, RATE), plan.clone());
+    let (mut left, mut right, mut frame) = (vec![0.0f32; 256], vec![0.0f32; 256], 0);
+    while !decks.is_mixing() {
+        frame += decks.render(frame, RATE, &mut left, &mut right, None).frames as u64;
+    }
+    (decks, plan, frame)
+}
+
+#[test]
+fn a_song_taken_out_of_the_queue_does_not_come_back() {
+    let (mut decks, plan, _) = mixing();
+    decks.dequeue();
+    assert!(decks.is_mixing());
+    decks.cancel();
+    assert!(decks.queued.is_none());
+
+    // Nor in the place of one queued since.
+    let (mut decks, _, _) = mixing();
+    let other = song(6, 125, vec![chords(C_MAJOR, 1, false); 3]);
+    decks.queue(Player::new(other.clone(), RATE), plan.clone());
+    decks.cancel();
+    assert!(Arc::ptr_eq(decks.queued.as_mut().unwrap().0.song(), &other));
+
+    // One queued to follow the song on its way out does not follow the next.
+    let (mut decks, _, mut frame) = mixing();
+    decks.queue(Player::new(other, RATE), plan);
+    let (mut left, mut right) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    loop {
+        let rendered = decks.render(frame, RATE, &mut left, &mut right, None);
+        frame += rendered.frames as u64;
+        if rendered.handed_over {
+            break;
+        }
+    }
+    assert!(decks.queued.is_none());
+}
+
+#[test]
+fn every_song_follows_the_output_to_another_rate() {
+    let (mut decks, _, frame) = mixing();
+    let (mut left, mut right) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+    decks.render(frame, 44_100, &mut left, &mut right, None);
+    let mut rates = Vec::new();
+    decks.for_each(|player| rates.push(player.rate()));
+    assert_eq!(rates, [44_100; 2]);
+}
+
+#[test]
+fn a_song_that_starts_on_a_bar_line_after_silence_enters_there() {
+    let outgoing = song(6, 125, vec![chords(C_MAJOR, 1, false); 8]);
+    let incoming = song(6, 125, [vec![empty()], vec![chords(C_MAJOR, 1, false); 8]].concat());
+    let (_, into, _) = planned(&outgoing, &incoming, 4);
+    assert!((into.entry - PATTERN).abs() < 1e-6, "{}", into.entry);
+}
+
 #[test]
 fn a_bar_beginning_on_a_blocks_first_frame_is_not_missed() {
     // Rows of 4 ticks of 960 frames: every row begins on a block's first

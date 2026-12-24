@@ -173,6 +173,9 @@ impl Traqueur {
                 back.push((at, entry));
             }
         }
+        // Titles still being read at the time came to nothing.
+        let unread = back.iter().filter(|(_, entry)| entry.probe.is_none() && !entry.failed).map(|(_, entry)| entry.path.clone());
+        let unread: Vec<PathBuf> = unread.collect();
         let kept = self.playlist.len();
         let were_at: Vec<usize> = back.iter().map(|(at, _)| *at).collect();
         let current = removal.current.and_then(|current| were_at.iter().position(|&at| at == current));
@@ -194,6 +197,7 @@ impl Traqueur {
         self.settle(cx);
         self.playlist_edited(cx);
         self.info(format!("restored {}", plural(were_at.len(), "module")));
+        self.probe_entries(unread, cx);
     }
 
     /// Moves the selection to where it was dragged, into the folder there.
@@ -254,11 +258,13 @@ impl Traqueur {
         }
         let folder = |index: usize| self.playlist.get(index).map(|entry| &entry.folder);
         let home = self.current.and_then(folder);
-        let movable = moving.iter().all(|&index| home.is_none_or(|home| folder(index) == Some(home)));
+        let movable = moving.iter().all(|&index| home.is_some_and(|home| folder(index) == Some(home)));
         // Songs already noted down would still come first: join them.
         let noted = !movable || self.cfg.config.playback.shuffle || self.queued().is_some();
         self.up_next = if noted {
-            moving.iter().map(|&index| self.playlist[index].path.clone()).collect()
+            let chosen: Vec<PathBuf> = moving.iter().map(|&index| self.playlist[index].path.clone()).collect();
+            let before = self.up_next.iter().filter(|path| !chosen.contains(path)).cloned();
+            chosen.iter().cloned().chain(before).collect()
         } else {
             Vec::new()
         };

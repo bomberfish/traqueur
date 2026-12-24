@@ -134,11 +134,18 @@ impl Traqueur {
         .detach();
     }
 
-    /// Forgets everything automix had got ready: the song playing is being
-    /// replaced by hand.
+    /// Calls off what automix had got ready: the song playing is being
+    /// replaced by hand. (What it has begun to mix into still may take over
+    /// before the replacement has loaded, or if that fails.)
     pub(super) fn reset_automix(&mut self) {
-        self.automix.wanted = None;
+        if self.automix.wanted.take().is_some() {
+            self.engine.send(Command::Dequeue);
+        }
         self.automix.request = None;
+    }
+
+    /// The engine has dropped every song it had, for another.
+    pub(super) fn automix_replaced(&mut self) {
         self.automix.pending.clear();
     }
 

@@ -460,6 +460,13 @@ pub struct Traqueur {
     automix: automix::Automix,
     loading: bool,
     failures: usize,
+    /// The song being loaded was asked for as the one before: if it will not
+    /// load, so is the next one tried.
+    heading_back: bool,
+    /// Counts what the user has asked to hear.
+    asked: u64,
+    /// When the window was last drawn.
+    drawn: Instant,
     mutes: Vec<bool>,
     tempo: f64,
     pitch_semitones: i32,
@@ -579,17 +586,13 @@ impl Traqueur {
             .detach();
         }
 
-        // A page out of sight draws no frames, while its music and the
-        // browser's media controls go on: those are seen to from here.
-        #[cfg(target_family = "wasm")]
+        // A window out of sight (a page, or one covered or minimised) draws no
+        // frames, while its music and the system's media controls go on: those
+        // are seen to from here.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(500)).await;
-                let seen_to = this.update(cx, |this, _| {
-                    if crate::web::is_hidden() {
-                        this.keep_up_unseen();
-                    }
-                });
+                let seen_to = this.update(cx, |this, _| this.keep_up_unseen());
                 if seen_to.is_err() {
                     break;
                 }
@@ -654,6 +657,9 @@ impl Traqueur {
             automix: Default::default(),
             loading: false,
             failures: 0,
+            heading_back: false,
+            asked: 0,
+            drawn: now,
             mutes: Vec::new(),
             tempo: 1.0,
             pitch_semitones: 0,
@@ -719,10 +725,11 @@ impl Traqueur {
             this.error(format!("config.toml: {error}"));
         }
 
+        if this.cfg.config.playback.restore_session {
+            this.restore_session(Session::load(), cx);
+        }
         if !paths.is_empty() {
             this.add_paths(paths, true, cx);
-        } else if this.cfg.config.playback.restore_session {
-            this.restore_session(Session::load(), cx);
         }
 
         // Settings changed with the keyboard are written out lazily, and old
@@ -731,6 +738,7 @@ impl Traqueur {
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 let alive = this.update(cx, |this, cx| {
+                    this.reread_config(cx);
                     if std::mem::take(&mut this.cfg_dirty) {
                         this.cfg.save();
                     }
@@ -746,12 +754,15 @@ impl Traqueur {
         })
         .detach();
 
-        // Closing the window quits; make sure nothing is left unsaved.
+        // Closing the window quits; make sure nothing is left unsaved. (By
+        // the time of quitting, a closed window has no view left to ask.)
+        let view = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            view.update(cx, |this, _| this.save_all()).ok();
+            true
+        });
         cx.on_app_quit(|this, _| {
-            if std::mem::take(&mut this.cfg_dirty) {
-                this.cfg.save();
-            }
-            this.save_session();
+            this.save_all();
             async {}
         })
         .detach();
@@ -809,6 +820,33 @@ impl Traqueur {
         self.refresh_automix(cx);
     }
 
+    fn save_all(&mut self) {
+        if std::mem::take(&mut self.cfg_dirty) {
+            self.cfg.save();
+        }
+        self.save_session();
+    }
+
+    /// Takes up what was changed in the settings file by hand.
+    fn reread_config(&mut self, cx: &mut Context<Self>) {
+        if !self.cfg.changed_outside() {
+            return;
+        }
+        self.cfg.reread();
+        self.cfg_dirty = false;
+        if let Some(note) = self.cfg.note.take() {
+            self.error(format!("config.toml: {note}"));
+        }
+        match self.cfg.error.clone() {
+            Some(error) => self.error(format!("config.toml: {error}")),
+            None => {
+                self.apply_config(cx);
+                self.refresh_automix(cx);
+            }
+        }
+        cx.notify();
+    }
+
     fn save_session(&self) {
         Session {
             playlist: self.playlist.iter().map(|entry| entry.path.clone()).collect(),
@@ -852,21 +890,29 @@ impl Traqueur {
             }
             self.recent.truncate(crate::config::RECENT);
             self.save_session();
+            self.asked += 1;
         }
+        let asked = self.asked;
         cx.spawn(async move |this, cx| {
             // Each thing added by itself: a directory's songs go in a folder
             // of its name.
             let found = cx
                 .background_executor()
                 .spawn(async move {
-                    let found = paths.into_iter().map(|path| {
+                    let found = track::without_companions(paths).into_iter().map(|path| {
                         let root = track::is_dir(&path).then(|| path.clone());
                         (root, track::collect_modules(&[path]))
                     });
                     found.collect::<Vec<_>>()
                 })
                 .await;
-            this.update(cx, |this, cx| this.add_found(found, play, cx)).ok();
+            this.update(cx, |this, cx| {
+                // Reading a large folder takes a while, in which something
+                // else may have been asked for.
+                let play = play && this.asked == asked;
+                this.add_found(found, play, cx);
+            })
+            .ok();
         })
         .detach();
     }
@@ -923,7 +969,7 @@ impl Traqueur {
         // By path: entries gone since leave the others' places changed.
         let current = session.current.and_then(|index| session.playlist.get(index).cloned());
         let mut have = HashSet::new();
-        for (path, folder) in session.songs(|path| path.is_file()) {
+        for (path, folder) in session.songs(crate::config::may_come_back) {
             if have.insert(path.clone()) {
                 self.playlist.push(Entry::new(path, folder));
             }
@@ -975,8 +1021,12 @@ impl Traqueur {
 
     fn unload(&mut self, cx: &mut Context<Self>) {
         self.reset_automix();
+        self.automix_replaced();
         self.generation += 1;
         self.loading = false;
+        // There is nothing for these to export.
+        self.export_panel = None;
+        self.video_panel = false;
         self.track = None;
         self.overview = None;
         self.snap = Snapshot::default();
@@ -1000,7 +1050,7 @@ impl Traqueur {
         if count == 0 {
             return None;
         }
-        let Some(current) = self.current else { return Some(0) };
+        let Some(current) = self.current else { return self.queued().or(Some(0)) };
         if !forward {
             if self.cfg.config.playback.shuffle {
                 // The top of the history is the current track.
@@ -1042,6 +1092,10 @@ impl Traqueur {
         let Some(entry) = self.playlist.get(index) else { return };
         let path = entry.path.clone();
         self.reset_automix();
+        self.heading_back = false;
+        if flush {
+            self.asked += 1;
+        }
         self.up_next.retain(|next| *next != path);
         self.current = Some(index);
         self.history.push(index);
@@ -1086,7 +1140,13 @@ impl Traqueur {
         match result {
             Ok(track::Loaded { track, info }) => {
                 self.failures = 0;
+                self.automix_replaced();
                 self.engine.send(Command::Load { track, flush, play: true });
+                if index.is_some() && self.current != index {
+                    // Automix moved on to another meanwhile.
+                    self.current = index;
+                    self.save_session();
+                }
                 self.adopt(generation, index, info, cx);
                 self.refresh_automix(cx);
             }
@@ -1098,14 +1158,34 @@ impl Traqueur {
                 self.error(format!("{name}: {error}"));
                 self.failures += 1;
                 // Skip files that will not load, but not around in circles.
-                if self.failures < self.playlist.len().min(8) {
-                    if let Some(next) = self.neighbour(true, true) {
+                let back = self.heading_back;
+                let next = if self.failures < self.playlist.len().min(8) { self.neighbour(!back, true) } else { None };
+                match next {
+                    Some(next) => {
                         self.play_index(next, flush, cx);
+                        self.heading_back = back;
                     }
+                    None => self.nothing_loaded(cx),
                 }
             }
         }
         self.wake(cx);
+    }
+
+    /// None of what was asked for will load: the song that was playing is
+    /// still the current one, or over by now.
+    fn nothing_loaded(&mut self, cx: &mut Context<Self>) {
+        self.failures = 0;
+        let playing = self.track.as_ref().and_then(|track| self.position_of(&track.path));
+        if playing.is_some() && playing != self.current {
+            self.current = playing;
+            self.history.extend(playing);
+            self.save_session();
+        }
+        if self.shared.ended.load(std::sync::atomic::Ordering::Relaxed) {
+            self.engine.send(Command::Finish);
+        }
+        self.refresh_automix(cx);
     }
 
     /// Shows a song the engine is now playing (from playlist entry `index`,
@@ -1163,10 +1243,11 @@ impl Traqueur {
     fn engine_event(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
             Event::Finished(generation) => {
-                if self.track.as_ref().is_some_and(|track| track.generation == generation) {
+                // (While another is loading, that is what comes next.)
+                if !self.loading && self.track.as_ref().is_some_and(|track| track.generation == generation) {
                     match self.neighbour(true, true) {
                         Some(next) => self.play_index(next, false, cx),
-                        None => self.engine.send(Command::Stop),
+                        None => self.engine.send(Command::Finish),
                     }
                 }
             }
@@ -1193,6 +1274,8 @@ impl Traqueur {
     /// Acts on the system's media controls.
     fn media_request(&mut self, request: crate::media::Request, cx: &mut Context<Self>) {
         use crate::media::Request;
+        // (For where the song has got to.)
+        self.keep_up_unseen();
         match request {
             Request::Toggle => self.toggle_play(cx),
             Request::Play if !self.is_playing() => self.toggle_play(cx),
@@ -1207,16 +1290,16 @@ impl Traqueur {
         }
         // Answer at once rather than on the next frame.
         self.media_told = None;
-        #[cfg(target_family = "wasm")]
-        if crate::web::is_hidden() {
-            self.keep_up_unseen();
-        }
+        self.keep_up_unseen();
         cx.notify();
     }
 
-    /// What drawing a frame does besides drawing.
-    #[cfg(target_family = "wasm")]
+    /// What drawing a frame does besides drawing, if none has been drawn
+    /// lately.
     fn keep_up_unseen(&mut self) {
+        if self.drawn.elapsed() < Duration::from_millis(400) {
+            return;
+        }
         self.sync();
         self.tell_media();
     }
@@ -1269,7 +1352,7 @@ impl Traqueur {
                 self.engine.send(Command::Play);
             }
         } else if !self.playlist.is_empty() && !self.loading {
-            self.play_index(self.current.unwrap_or(0), true, cx);
+            self.play_index(self.current.or_else(|| self.queued()).unwrap_or(0), true, cx);
         }
         self.wake(cx);
     }
@@ -1287,6 +1370,7 @@ impl Traqueur {
         }
         if let Some(index) = self.neighbour(forward, false) {
             self.play_index(index, true, cx);
+            self.heading_back = !forward;
         }
     }
 
@@ -1855,7 +1939,7 @@ impl Traqueur {
     }
 
     fn on_font_bigger(&mut self, _: &FontBigger, _: &mut Window, cx: &mut Context<Self>) {
-        self.cfg.config.ui.font_size = (self.cfg.config.ui.font_size + 1.0).min(24.0);
+        self.cfg.config.ui.font_size = (self.cfg.config.ui.font_size + 1.0).min(40.0);
         self.config_changed(cx);
     }
 
@@ -1921,10 +2005,7 @@ impl Traqueur {
     }
 
     fn on_quit(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.cfg_dirty) {
-            self.cfg.save();
-        }
-        self.save_session();
+        self.save_all();
         cx.quit();
     }
 
@@ -2041,6 +2122,7 @@ impl Focusable for Traqueur {
 impl Render for Traqueur {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.frames.frame();
+        self.drawn = Instant::now();
 
         let square = self.cfg.config.ui.square_corners;
         if self.applied_square != Some(square) {

@@ -209,6 +209,9 @@ pub enum Command {
     Play,
     Pause,
     Stop,
+    /// The song is over and nothing follows: stop once its end has been
+    /// heard.
+    Finish,
     SeekSeconds(f64),
     /// The seek bar is being dragged, with the pointer at this time: while
     /// playing, the song is heard from there.
@@ -453,6 +456,9 @@ struct Renderer {
     /// Channel signals of the block being rendered, `channels` planes of
     /// `BLOCK` frames.
     taps: Vec<f32>,
+    /// Nothing follows the song that has ended: when to stop at the latest,
+    /// if its end has still not been heard.
+    finishing: Option<Instant>,
     load: f32,
 }
 
@@ -474,6 +480,7 @@ impl Renderer {
             left: vec![0.0; BLOCK],
             right: vec![0.0; BLOCK],
             taps: Vec::new(),
+            finishing: None,
             load: 0.0,
         }
     }
@@ -494,6 +501,7 @@ impl Renderer {
             self.handle(command);
         }
         self.settle();
+        self.wind_up();
         if maintain {
             self.maintain_output();
         }
@@ -517,6 +525,7 @@ impl Renderer {
             }
 
             self.settle();
+            self.wind_up();
             self.maintain_output();
 
             if self.wants_block() {
@@ -616,6 +625,14 @@ impl Renderer {
         }
     }
 
+    /// Stops after the last song, once all of it has been heard.
+    fn wind_up(&mut self) {
+        let heard = self.shared.read_frames.load(Ordering::Acquire) >= self.written;
+        if self.finishing.is_some_and(|latest| heard || Instant::now() >= latest) {
+            self.handle(Command::Stop);
+        }
+    }
+
     /// Whether a drag of the seek bar is to be heard.
     fn audible(&self) -> bool {
         self.output.is_some() && self.shared.is_playing() && self.decks.current().is_some()
@@ -640,6 +657,13 @@ impl Renderer {
         if !matches!(command, Command::Scrub(_)) {
             // It comes after any drag before it.
             self.settle();
+        }
+        let aside = matches!(
+            command,
+            Command::SetMutes(_) | Command::SetSettings(_) | Command::Queue { .. } | Command::Dequeue | Command::PlayNote { .. }
+        );
+        if !aside {
+            self.finishing = None;
         }
         match command {
             Command::Load { track, flush, play } => {
@@ -683,6 +707,10 @@ impl Renderer {
                 self.decks.cancel();
                 self.shared.playing.store(false, Ordering::Release);
                 self.seek(|player| player.seek(0, 0));
+            }
+            Command::Finish => {
+                // (Should the device not take it up, not for ever.)
+                self.finishing = Some(Instant::now() + Duration::from_secs(1));
             }
             Command::SeekSeconds(seconds) => self.seek(|player| player.seek_exact(seconds)),
             Command::Scrub(seconds) => self.scrub_to(seconds),

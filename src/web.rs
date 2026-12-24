@@ -341,11 +341,6 @@ pub fn intake() -> UnboundedReceiver<Vec<PathBuf>> {
     receiver
 }
 
-/// Whether the page is out of sight, where the browser asks for no frames.
-pub fn is_hidden() -> bool {
-    web_sys::window().and_then(|window| window.document()).is_some_and(|document| document.hidden())
-}
-
 /// Whether the browser is built on Chromium, by the name it gives. (Chrome on
 /// iOS, which is Safari inside, calls itself `CriOS`.) Its folder picker is no
 /// sign of it: some Chromium browsers turn that off.
